@@ -411,6 +411,9 @@ describe("P0-3 WebUI contact name resolution", () => {
             }),
           };
         }
+        if (u === "/api/svc/get_hidden_conversations") {
+          return { ok: true, status: 200, json: async () => ({ ok: true, data: { threads: [] } }) };
+        }
         return { ok: true, status: 200, json: async () => ({}) };
       },
     });

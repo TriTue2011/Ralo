@@ -976,3 +976,51 @@ test("12. redownload() and saveToDevice() on 503 media_processing show 'Ảnh đ
   const generic = await hook.api("/api/generic503", "GET");
   assert.equal(generic.error, "kho_nhan_tin_chua_san_sang");
 });
+
+test("15/12: video lỗi — máy chủ trả 404/410 ⇒ báo «tệp không còn», ẩn «Thử lại»; 504 ⇒ giữ «chậm, thử lại»", async () => {
+  for (const [status, gone] of [[404, true], [410, true], [504, false]]) {
+    const heads = [];
+    const { hook } = createSandbox({ fetch: async (url, init) => { heads.push([url, init && init.method]); return { status, ok: false, headers: { get: () => "" } }; } });
+    hook.S.uid = ACCOUNT;
+    hook.S.cur = GROUP_A;
+    const m = hook.normMsg({ id: "vid-gone-" + status, kind: "video", file_url: "https://video-stal.dlmd.me/old.mp4", thumb_url: "https://photo.zdn.vn/old_t.jpg" }, GROUP_A);
+    const wrap = hook.bubbleBody(m);
+    const vid = wrap.querySelector("video");
+    vid.load = () => {};
+    vid.dispatchEvent({ type: "error", bubbles: false });
+    vid.dispatchEvent({ type: "error", bubbles: false });
+    const notice = wrap.querySelector("div.media-retry");
+    assert.ok(notice);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(heads.some(([u, meth]) => meth === "HEAD" && /\/api\/file\/view\?/.test(u)), "phải hỏi mã lỗi thật bằng HEAD");
+    const btn = notice.querySelector("button.media-retry-btn");
+    if (gone) {
+      assert.equal(notice.querySelector(".media-retry-text").textContent, hook.MEDIA_GONE_MSG);
+      assert.equal(btn.hidden, true);
+    } else {
+      assert.equal(notice.querySelector(".media-retry-text").textContent, hook.MEDIA_SLOW_MSG);
+      assert.notEqual(btn.hidden, true);
+    }
+  }
+  assert.equal(hook0().mediaErrorTextForStatus(200), null);
+});
+function hook0() { return createSandbox().hook; }
+
+test("15/12: ảnh lỗi — HEAD trả 404 ⇒ báo «tệp không còn», ẩn «Thử lại» (dùng chung bước hỏi sẵn có, không hỏi thêm)", async () => {
+  let heads = 0;
+  const { hook, document } = createSandbox({ fetch: async (url, init) => { if (init && init.method === "HEAD") heads += 1; return { status: 404, ok: false, headers: { get: () => "" } }; } });
+  hook.S.uid = ACCOUNT;
+  hook.S.cur = GROUP_A;
+  const m = hook.normMsg({ id: "photo-gone-1", kind: "photo", file_url: "https://photo.zdn.vn/old.jpg" }, GROUP_A);
+  const a = hook.bubbleBody(m);
+  const box = document.createElement("div");
+  box.append(a);
+  const img = a.querySelector("img");
+  img.dispatchEvent({ type: "error", bubbles: false });
+  img.dispatchEvent({ type: "error", bubbles: false });
+  await new Promise((r) => setTimeout(r, 20));
+  const notice = box.querySelector("div.media-retry");
+  assert.equal(notice.querySelector(".media-retry-text").textContent, hook.MEDIA_GONE_MSG);
+  assert.equal(notice.querySelector("button.media-retry-btn").hidden, true);
+  assert.equal(heads, 1);
+});

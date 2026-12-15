@@ -192,6 +192,18 @@ pub struct VerifyQrStatusView {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MobileCloudSyncSummary {
+    pub fetched: usize,
+    pub added: usize,
+    pub enriched: usize,
+    pub has_more: bool,
+    pub last_msg_id: Option<String>,
+    pub last_cli_msg_id: Option<String>,
+    pub pages: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Clone)]
 struct ActiveSocket {
     session_gen: u64,
@@ -245,6 +257,8 @@ pub(crate) struct MobileRuntimeInner {
     voip_task: Mutex<Option<JoinHandle<()>>>,
     chat_ingress: Mutex<Option<Arc<crate::ingress::Ingress>>>,
     chat_hooks: Mutex<Option<Arc<crate::webhooks::Webhooks>>>,
+    chat_autoreply: Mutex<Option<tokio::sync::mpsc::Sender<crate::ai::autoreply::IncomingMessage>>>,
+    chat_file_downloads: Mutex<Option<tokio::sync::mpsc::Sender<crate::zalo::file_inbox::Attachment>>>,
     call_service: Mutex<Option<Arc<crate::calls::service::CallService>>>,
     contact_book: Arc<crate::zalo::contacts::ContactBook>,
     contacts_cache: Arc<contacts::MobileContacts>,
@@ -254,6 +268,7 @@ pub(crate) struct MobileRuntimeInner {
     file_inbox: Mutex<Option<(String, Arc<crate::zalo::file_inbox::FileInbox>)>>,
     chat_valid: Arc<std::sync::atomic::AtomicBool>,
     retention_task: Mutex<Option<JoinHandle<()>>>,
+    file_download_task: Mutex<Option<JoinHandle<()>>>,
     recall: Arc<crate::zalo::recall::RecallQueue>,
     recall_task: Mutex<Option<JoinHandle<()>>>,
     reconnect_task: Mutex<Option<JoinHandle<()>>>,
@@ -400,6 +415,7 @@ impl Drop for MobileRuntimeInner {
         if let Some(h) = self.chat_task.lock().unwrap().take() { h.abort(); }
         if let Some(h) = self.voip_task.lock().unwrap().take() { h.abort(); }
         if let Some(h) = self.retention_task.lock().unwrap().take() { h.abort(); }
+        if let Some(h) = self.file_download_task.lock().unwrap().take() { h.abort(); }
         if let Some(h) = self.recall_task.lock().unwrap().take() { h.abort(); }
         if let Some(h) = self.push_task.lock().unwrap().take() {
             h.abort();
@@ -516,6 +532,8 @@ impl MobileRuntime {
                 voip_task: Mutex::new(None),
                 chat_ingress: Mutex::new(None),
                 chat_hooks: Mutex::new(None),
+                chat_autoreply: Mutex::new(None),
+                chat_file_downloads: Mutex::new(None),
                 call_service: Mutex::new(None),
                 contact_book,
                 contacts_cache,
@@ -525,6 +543,7 @@ impl MobileRuntime {
                 file_inbox: Mutex::new(None),
                 chat_valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 retention_task: Mutex::new(None),
+                file_download_task: Mutex::new(None),
                 recall,
                 recall_task: Mutex::new(None),
                 reconnect_task: Mutex::new(None),
@@ -615,7 +634,12 @@ impl MobileRuntime {
     }
 
     pub fn set_call_service(&self, calls: Arc<crate::calls::service::CallService>) {
+        let calls_for_ingress = Arc::clone(&calls);
         let old = self.inner.call_service.lock().unwrap().replace(calls);
+        let ingress = self.inner.chat_ingress.lock().unwrap().clone();
+        if let Some(ing) = ingress {
+            ing.set_call_service(calls_for_ingress);
+        }
         if let Some(old_calls) = old {
             old_calls.shutdown();
         }
@@ -623,6 +647,10 @@ impl MobileRuntime {
 
     pub fn clear_call_service(&self) {
         let old = self.inner.call_service.lock().unwrap().take();
+        let ingress = self.inner.chat_ingress.lock().unwrap().clone();
+        if let Some(ing) = ingress {
+            ing.clear_call_service();
+        }
         if let Some(old_calls) = old {
             old_calls.shutdown();
         }
@@ -1161,7 +1189,14 @@ impl MobileRuntime {
                 return;
             }
         }
-        if self.inner.retention_task.lock().unwrap().is_some() {
+        if self
+            .inner
+            .retention_task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+        {
             return;
         }
         let hooks = self.inner.chat_hooks.lock().unwrap().clone();
@@ -1171,23 +1206,69 @@ impl MobileRuntime {
         let store = Arc::clone(&ingress.store);
         let valid = Arc::clone(&self.inner.chat_valid);
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
                 if !valid.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
+                let run_retention = tick_count % 12 == 0;
+                tick_count = tick_count.wrapping_add(1);
                 let st = Arc::clone(&store);
                 let ib = Arc::clone(&inbox);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = st.prune(crate::auth::now());
-                    ib.apply_policy(&st.retention());
+                    let now = crate::auth::now();
+                    let _ = st.purge_expired_zalo_ttl_if_enabled(now);
+                    if run_retention {
+                        let _ = st.prune(now);
+                        ib.apply_policy(&st.retention());
+                    }
                 })
                 .await;
             }
         });
         if let Some(prev) = self.inner.retention_task.lock().unwrap().replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub(crate) fn start_file_download_worker(
+        &self,
+        dir: &std::path::Path,
+        endpoints: crate::zalo::http::ZaloEndpoints,
+    ) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        {
+            let core = self.inner.core.lock().unwrap();
+            if core.reconnect_stopped || core.file.session.as_ref().is_none_or(|s| s.is_expired()) {
+                return;
+            }
+        }
+        let Some(inbox) = self.file_inbox(dir, endpoints) else { return; };
+        let mut task_guard = self.inner.file_download_task.lock().unwrap();
+        if task_guard
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+            && self.inner.chat_file_downloads.lock().unwrap().is_some()
+        {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::zalo::file_inbox::Attachment>(32);
+        self.set_chat_file_downloads(Some(tx));
+        let valid = Arc::clone(&self.inner.chat_valid);
+        let handle = tokio::spawn(async move {
+            while let Some(file) = rx.recv().await {
+                if !valid.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let _ = inbox.download(file).await;
+            }
+        });
+        if let Some(prev) = task_guard.replace(handle) {
             prev.abort();
         }
     }
@@ -2196,17 +2277,26 @@ impl MobileRuntime {
             core.reconnect_stopped = true;
             core.connected = false;
             core.auto_reconciled_gen = None;
+            self.inner.chat_valid.store(false, std::sync::atomic::Ordering::Release);
             let old_calls = self.inner.call_service.lock().unwrap().take();
             if let Some(task) = self.inner.reconnect_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.push_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.chat_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.voip_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.retention_task.lock().unwrap().take() { task.abort(); }
+            if let Some(task) = self.inner.file_download_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.auto_reconcile_task.lock().unwrap().take() { task.abort(); }
             if let Some(task) = self.inner.recall_task.lock().unwrap().take() { task.abort(); }
             let old_sock = socket.take().map(|active| active.sock);
             (old_sock, old_calls)
         };
+        *self.inner.chat_autoreply.lock().unwrap() = None;
+        *self.inner.chat_file_downloads.lock().unwrap() = None;
+        if let Some(ing) = self.chat_ingress() {
+            ing.clear_autoreply();
+            ing.set_file_downloads(None);
+            ing.clear_call_service();
+        }
         if let Some(calls) = old_calls {
             calls.shutdown();
         }
@@ -2275,11 +2365,14 @@ impl MobileRuntime {
             if let Some(h) = self.inner.chat_task.lock().unwrap().take() { h.abort(); }
             if let Some(h) = self.inner.voip_task.lock().unwrap().take() { h.abort(); }
             if let Some(h) = self.inner.retention_task.lock().unwrap().take() { h.abort(); }
+            if let Some(h) = self.inner.file_download_task.lock().unwrap().take() { h.abort(); }
             if let Some(h) = self.inner.auto_reconcile_task.lock().unwrap().take() { h.abort(); }
             if let Some(h) = self.inner.recall_task.lock().unwrap().take() { h.abort(); }
             let old_sock = sock_guard.take().map(|a| a.sock);
             (logout_gen, old_sock, old_calls)
         };
+        *self.inner.chat_autoreply.lock().unwrap() = None;
+        *self.inner.chat_file_downloads.lock().unwrap() = None;
         if let Some(calls) = old_calls {
             calls.shutdown();
         }
@@ -2437,12 +2530,23 @@ impl MobileRuntime {
         &self,
         expected_gen: u64,
         session: MobileSession,
-    ) -> MobileSession {
-        if session.service_hosts.contains_key("upload_config")
-            || session.service_host_lists.contains_key("upload_config")
-            || !session.needs_service_map_sync(now_ms())
-        {
-            return session;
+    ) -> Result<MobileSession, MobileError> {
+        let current_matching = || {
+            self.session_with_gen()
+                .filter(|(g, s)| *g == expected_gen && !s.is_expired())
+                .map(|(_, s)| s)
+                .ok_or_else(|| {
+                    MobileError::SafetyGate(
+                        "Phiên Điện thoại đã thay đổi trong lúc đồng bộ bảng máy chủ".into(),
+                    )
+                })
+        };
+        if !session.needs_service_map_sync(now_ms()) {
+            return current_matching();
+        }
+        let latest = current_matching()?;
+        if !latest.needs_service_map_sync(now_ms()) {
+            return Ok(latest);
         }
         #[cfg(test)]
         {
@@ -2452,17 +2556,64 @@ impl MobileRuntime {
                 .lock()
                 .unwrap()
                 .is_some();
-            let has_register_host = session.service_hosts.contains_key("register_talk_m_s")
-                || session.service_hosts.contains_key("register");
-            if !has_override && !has_register_host {
-                return session;
+            let has_loopback_register = latest
+                .resolved_service_hosts(&["register_talk_m_s", "register_talk_m", "register"], &[])
+                .iter()
+                .any(|u| service_map::is_loopback_http_url(u));
+            if !has_override && !has_loopback_register {
+                return Ok(latest);
             }
         }
-        log_service_map_sync("trước khi tải lên", &sync_service_map_inner(&self.inner, expected_gen, false).await);
-        self.session_with_gen()
-            .filter(|(g, _)| *g == expected_gen)
-            .map(|(_, s)| s)
-            .unwrap_or(session)
+        let sync_res = sync_service_map_inner(&self.inner, expected_gen, false).await;
+        log_service_map_sync("trước khi tải lên", &sync_res);
+        match sync_res {
+            Err(MobileError::SessionExpired { code, message }) => {
+                Err(MobileError::SessionExpired { code, message })
+            }
+            _ => current_matching(),
+        }
+    }
+
+    pub async fn persist_upload_target_cache(
+        &self,
+        expected_gen: u64,
+        upload_feature: u8,
+        entry: crate::mobile::session::CachedUploadTargets,
+    ) {
+        let _store_guard = self.inner.store_lock.lock().await;
+        let updated_at = now_ms();
+        let snapshot = {
+            let core = self.inner.core.lock().unwrap();
+            if core.session_gen != expected_gen || core.reconnect_stopped {
+                return;
+            }
+            let Some(ref s) = core.file.session else {
+                return;
+            };
+            if s.is_expired() {
+                return;
+            }
+            let mut snap_sess = s.clone();
+            snap_sess.set_upload_target_cache(upload_feature, entry.clone());
+            let mut snap = core.file.clone();
+            snap.session = Some(snap_sess);
+            snap.updated_at_ms = updated_at;
+            snap
+        };
+        if let Err(err) = self.inner.store.save_async(&snapshot).await {
+            eprintln!("[upload-cache] lưu cache listUrls thất bại: {err}");
+            return;
+        }
+        let mut core = self.inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
+            return;
+        }
+        if let Some(ref mut s) = core.file.session {
+            if !s.is_expired() {
+                s.set_upload_target_cache(upload_feature, entry);
+                core.file.updated_at_ms = updated_at;
+            }
+        }
     }
 
     pub async fn fetch_remote_settings(&self, keys_lv0: &[&str]) -> Result<Value, MobileError> {
@@ -2517,11 +2668,13 @@ impl MobileRuntime {
         session: &MobileSession,
         device: Option<&MobileDeviceIdentity>,
         client: &reqwest::Client,
-        host: &str,
+        hosts: &[String],
         path: &str,
         payload: &Value,
     ) -> Result<Value, MobileError> {
-        match personal::http_post_encrypted(client, session, device, host, path, payload).await {
+        match personal::http_post_encrypted_hosts(client, session, device, hosts, path, payload)
+            .await
+        {
             Ok(val) => Ok(val),
             Err(MobileError::SessionExpired { code, message }) => {
                 self.mark_session_expired_for_gen(start_gen, code, &message)
@@ -2628,14 +2781,14 @@ impl MobileRuntime {
         let (start_gen, session) = self.active_session_with_gen()?;
         let device = self.login_snapshot().device;
         let client = self.http_client()?;
-        let host = svc_common::resolve_mfetch_host(&session)?;
+        let hosts = svc_common::resolve_mfetch_hosts(&session)?;
         let payload = msg_ops::build_mfetch_payload(std::slice::from_ref(range))?;
         self.post_mfetch_payload(
             start_gen,
             &session,
             device.as_ref(),
             &client,
-            &host,
+            &hosts,
             "/api/cm/mfetch",
             &payload,
         )
@@ -2646,18 +2799,182 @@ impl MobileRuntime {
         let (start_gen, session) = self.active_session_with_gen()?;
         let device = self.login_snapshot().device;
         let client = self.http_client()?;
-        let host = svc_common::resolve_mfetch_host(&session)?;
+        let hosts = svc_common::resolve_mfetch_hosts(&session)?;
         let payload = msg_ops::build_preload_groups_payload(group_ids)?;
         self.post_mfetch_payload(
             start_gen,
             &session,
             device.as_ref(),
             &client,
-            &host,
+            &hosts,
             "/api/preload",
             &payload,
         )
         .await
+    }
+
+    pub async fn fetch_my_cloud_history_page(
+        &self,
+        last_cli_msg_id: i64,
+        last_global_msg_id: i64,
+        tracking_source: i32,
+    ) -> Result<msg_ops::CloudHistoryPage, MobileError> {
+        let (start_gen, mut session) = self.active_session_with_gen()?;
+        if !session.service_hosts.contains_key("fe_mc") && session.femc_host == DEFAULT_FEMC_HOST {
+            session = self.ensure_service_map_ready(start_gen, session).await?;
+        }
+        let device = self.login_snapshot().device;
+        let client = self.http_client()?;
+        let hosts = svc_common::resolve_femc_hosts(&session)?;
+        let payload = msg_ops::build_my_cloud_femc_payload(
+            last_cli_msg_id,
+            last_global_msg_id,
+            tracking_source,
+        );
+        let val = self
+            .post_mfetch_payload(
+                start_gen,
+                &session,
+                device.as_ref(),
+                &client,
+                &hosts,
+                msg_ops::MY_CLOUD_FEMC_PATH,
+                &payload,
+            )
+            .await?;
+        let page = msg_ops::parse_cloud_history_page(&val);
+        if page.error_code != 0 {
+            let err_msg = ["error_message", "message", "msg"]
+                .iter()
+                .find_map(|k| {
+                    val.get(*k).and_then(Value::as_str).or_else(|| {
+                        val.get("data")
+                            .and_then(|d| d.get(*k))
+                            .and_then(Value::as_str)
+                    })
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Lỗi máy chủ Cloud (mã {})", page.error_code));
+            if matches!(
+                page.error_code,
+                ERR_SESSION_EXPIRED | ERR_FEMC_INVALID_SESSION
+            ) {
+                self.mark_session_expired_for_gen(start_gen, page.error_code, &err_msg)
+                    .await;
+                return Err(MobileError::SessionExpired {
+                    code: page.error_code,
+                    message: err_msg,
+                });
+            }
+            return Err(MobileError::Server {
+                code: page.error_code,
+                message: err_msg,
+            });
+        }
+        Ok(page)
+    }
+
+    pub async fn sync_my_cloud_history(
+        &self,
+        ingress: &crate::ingress::Ingress,
+        canonical_cloud_tid: &str,
+        before_global_msg_id: Option<i64>,
+        before_cli_msg_id: Option<i64>,
+        max_pages: usize,
+        tracking_source: i32,
+    ) -> Result<MobileCloudSyncSummary, MobileError> {
+        let tid = canonical_cloud_tid.trim();
+        if tid.is_empty() {
+            return Err(MobileError::InvalidArgument(
+                "Thiếu mã hội thoại Cloud".into(),
+            ));
+        }
+        let (_, session) = self.active_session_with_gen()?;
+        let id_map = self.inner.id_map.clone();
+        let own_uid = ingress.own_uid();
+
+        let mut last_gmi = before_global_msg_id.unwrap_or(0_i64).max(0_i64);
+        let mut last_cmi = before_cli_msg_id.unwrap_or(0_i64).max(0_i64);
+        let mut seen_cursors: HashSet<(i64, i64)> = HashSet::new();
+        seen_cursors.insert((last_cmi, last_gmi));
+
+        let mut summary = MobileCloudSyncSummary::default();
+        for page_idx in 0..max_pages {
+            let page = match self
+                .fetch_my_cloud_history_page(last_cmi, last_gmi, tracking_source)
+                .await
+            {
+                Ok(page) => page,
+                Err(err @ MobileError::SessionExpired { .. }) => return Err(err),
+                Err(err) if page_idx == 0 => return Err(err),
+                Err(err) => {
+                    summary.error = Some(err.to_string());
+                    break;
+                }
+            };
+
+            let (raw_msgs, oldest_cursor) = chat::normalize_my_cloud_history_items(
+                &page.messages,
+                &session,
+                own_uid,
+                tid,
+                Some(&id_map),
+            );
+            summary.pages += 1;
+            summary.fetched += raw_msgs.len();
+
+            if !raw_msgs.is_empty() {
+                match ingress
+                    .ingest_server_history(json!({ "msgs": raw_msgs }))
+                    .await
+                {
+                    Ok(stats) => {
+                        summary.added += stats.added;
+                        summary.enriched += stats.enriched;
+                    }
+                    Err(err) => {
+                        let msg = format!("Lỗi lưu lịch sử Cloud: {err}");
+                        if page_idx == 0 {
+                            return Err(MobileError::Storage(msg));
+                        }
+                        summary.error = Some(msg);
+                        summary.has_more = page.has_more;
+                        break;
+                    }
+                }
+            }
+
+            let (next_cmi, next_gmi) = if page.last_global_msg_id > 0 {
+                let cmi = if page.last_cli_msg_id > 0 {
+                    page.last_cli_msg_id
+                } else {
+                    oldest_cursor.map(|(c, _)| c).unwrap_or(0_i64)
+                };
+                (cmi.max(0_i64), page.last_global_msg_id)
+            } else if let Some((old_cmi, old_gmi)) = oldest_cursor {
+                (old_cmi.max(0_i64), old_gmi)
+            } else {
+                (0_i64, 0_i64)
+            };
+
+            if next_gmi > 0 {
+                summary.last_msg_id = Some(next_gmi.to_string());
+                summary.last_cli_msg_id = (next_cmi > 0).then(|| next_cmi.to_string());
+            }
+
+            if !page.has_more || next_gmi <= 0 || !seen_cursors.insert((next_cmi, next_gmi)) {
+                summary.has_more = false;
+                break;
+            }
+
+            summary.has_more = true;
+            last_cmi = next_cmi;
+            last_gmi = next_gmi;
+        }
+
+        Ok(summary)
     }
 
     async fn enrich_mobile_user_msg_ids(
@@ -3076,6 +3393,7 @@ impl MobileRuntime {
                     core.pending_challenge = None;
                     core.notifications.clear();
                     self.inner.chat_valid.store(true, std::sync::atomic::Ordering::Release);
+                    *self.inner.file_inbox.lock().unwrap() = None;
                     if session.uid > 0 {
                         self.inner.contact_book.set_own_mobile_uid(&session.uid.to_string());
                     }
@@ -3095,6 +3413,9 @@ impl MobileRuntime {
                     }
                     if let Some(h) = self.inner.chat_task.lock().unwrap().take() { h.abort(); }
                     if let Some(h) = self.inner.voip_task.lock().unwrap().take() { h.abort(); }
+                    if let Some(h) = self.inner.retention_task.lock().unwrap().take() { h.abort(); }
+                    if let Some(h) = self.inner.file_download_task.lock().unwrap().take() { h.abort(); }
+                    if let Some(h) = self.inner.recall_task.lock().unwrap().take() { h.abort(); }
                     if let Some(h) = self.inner.auto_reconcile_task.lock().unwrap().take() { h.abort(); }
                     let old_sock = sock_guard.take().map(|a| a.sock);
                     let snapshot = core.file.clone();
@@ -3122,6 +3443,14 @@ impl MobileRuntime {
                     (None, snapshot, None)
                 }
             };
+            if installed_gen.is_some() {
+                *self.inner.chat_autoreply.lock().unwrap() = None;
+                *self.inner.chat_file_downloads.lock().unwrap() = None;
+                if let Some(ing) = self.chat_ingress() {
+                    ing.clear_autoreply();
+                    ing.set_file_downloads(None);
+                }
+            }
             if let Some(sock) = old_sock {
                 sock.close();
             }
@@ -3203,7 +3532,17 @@ async fn mark_session_expired_inner(
     expected_gen: Option<u64>,
 ) {
     let _store_guard = inner.store_lock.lock().await;
-    let (old_sock, old_calls, reconnect_task, push_task, auto_reconcile_task, snapshot) = {
+    let (
+        old_sock,
+        old_calls,
+        reconnect_task,
+        push_task,
+        auto_reconcile_task,
+        retention_task,
+        file_download_task,
+        recall_task,
+        snapshot,
+    ) = {
         let mut sock_guard = inner.socket.lock().await;
         let mut core = inner.core.lock().unwrap();
         if expected_gen.is_some_and(|g| g != core.session_gen) {
@@ -3233,10 +3572,14 @@ async fn mark_session_expired_inner(
             .lock()
             .unwrap()
             .trip("session_expired");
+        inner.chat_valid.store(false, std::sync::atomic::Ordering::Release);
         let old_calls = inner.call_service.lock().unwrap().take();
         let reconnect_task = inner.reconnect_task.lock().unwrap().take();
         let push_task = inner.push_task.lock().unwrap().take();
         let auto_reconcile_task = inner.auto_reconcile_task.lock().unwrap().take();
+        let retention_task = inner.retention_task.lock().unwrap().take();
+        let file_download_task = inner.file_download_task.lock().unwrap().take();
+        let recall_task = inner.recall_task.lock().unwrap().take();
         if let Some(h) = inner.chat_task.lock().unwrap().take() { h.abort(); }
         if let Some(h) = inner.voip_task.lock().unwrap().take() { h.abort(); }
         let cur_gen = core.session_gen;
@@ -3245,8 +3588,25 @@ async fn mark_session_expired_inner(
         } else {
             None
         };
-        (old_sock, old_calls, reconnect_task, push_task, auto_reconcile_task, core.file.clone())
+        (
+            old_sock,
+            old_calls,
+            reconnect_task,
+            push_task,
+            auto_reconcile_task,
+            retention_task,
+            file_download_task,
+            recall_task,
+            core.file.clone(),
+        )
     };
+    *inner.chat_autoreply.lock().unwrap() = None;
+    *inner.chat_file_downloads.lock().unwrap() = None;
+    if let Some(ing) = inner.chat_ingress.lock().unwrap().clone() {
+        ing.clear_autoreply();
+        ing.set_file_downloads(None);
+        ing.clear_call_service();
+    }
     if let Some(calls) = old_calls {
         calls.shutdown();
     }
@@ -3262,6 +3622,15 @@ async fn mark_session_expired_inner(
         h.abort();
     }
     if let Some(h) = auto_reconcile_task {
+        h.abort();
+    }
+    if let Some(h) = retention_task {
+        h.abort();
+    }
+    if let Some(h) = file_download_task {
+        h.abort();
+    }
+    if let Some(h) = recall_task {
         h.abort();
     }
 }
@@ -3470,40 +3839,54 @@ async fn try_refresh_session_key_set_with_client(
     client.refresh_key_set(&mut session).await?;
 
     let _store_guard = inner.store_lock.lock().await;
-    let snapshot = {
+    let (snapshot, merged_session) = {
         let core = inner.core.lock().unwrap();
         if core.session_gen != expected_gen || core.reconnect_stopped {
             return Err(MobileError::SafetyGate(
                 "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc làm mới".into(),
             ));
         }
-        if !core.file.session.as_ref().is_some_and(|s| s.uid == session.uid) {
-            return Err(MobileError::SafetyGate(
-                "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
-            ));
-        }
+        let current = core
+            .file
+            .session
+            .as_ref()
+            .filter(|s| s.uid == session.uid)
+            .ok_or_else(|| {
+                MobileError::SafetyGate(
+                    "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
+                )
+            })?;
+        let mut merged = current.clone();
+        merged.apply_refreshed_key_set(&session);
         let mut snap = core.file.clone();
-        snap.session = Some(session.clone());
+        snap.session = Some(merged.clone());
         snap.updated_at_ms = now_ms();
-        snap
+        (snap, merged)
     };
     inner.store.save_async(&snapshot).await?;
-    {
+    let updated_session = {
         let mut core = inner.core.lock().unwrap();
         if core.session_gen != expected_gen || core.reconnect_stopped {
             return Err(MobileError::SafetyGate(
                 "Phiên mobile đã đăng xuất hoặc thay đổi trong lúc làm mới".into(),
             ));
         }
-        if !core.file.session.as_ref().is_some_and(|s| s.uid == session.uid) {
-            return Err(MobileError::SafetyGate(
-                "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
-            ));
-        }
-        core.file.session = Some(session.clone());
+        let current = core
+            .file
+            .session
+            .as_mut()
+            .filter(|s| s.uid == session.uid)
+            .ok_or_else(|| {
+                MobileError::SafetyGate(
+                    "Phiên mobile đã thay đổi người dùng trong lúc làm mới".into(),
+                )
+            })?;
+        current.apply_refreshed_key_set(&merged_session);
+        let ret = current.clone();
         core.file.updated_at_ms = snapshot.updated_at_ms;
-    }
-    Ok(session)
+        ret
+    };
+    Ok(updated_session)
 }
 
 async fn ensure_connected_inner(inner: &Arc<MobileRuntimeInner>) -> Result<(), MobileError> {
@@ -4184,6 +4567,7 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -4329,6 +4713,111 @@ mod tests {
         );
         assert!(rt.session_snapshot().is_none());
         assert!(rt.inner.store.load().unwrap().session.is_none());
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_key_set_preserves_concurrent_upload_target_cache() {
+        let root = Fixture::new();
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let zcid = dev.zcid.clone();
+
+        let mut sess_a = test_session(100_000_001, &zcid);
+        sess_a.access_token = Some("tok_a".into());
+        sess_a.login_phone = Some("+84912345678".into());
+
+        let store = MobileSessionStore::new(&root.0);
+        store
+            .save(&MobileStateFile {
+                device: Some(dev),
+                session: Some(sess_a),
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let app = Router::new().route(
+            "/api/helper/getKeySet",
+            post({
+                let arrived = Arc::clone(&arrived);
+                let release = Arc::clone(&release);
+                let zcid = zcid.clone();
+                move || {
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    let zcid = zcid.clone();
+                    async move {
+                        arrived.notify_one();
+                        release.notified().await;
+                        let payload = json!({
+                            "keySet": {
+                                "keySetId": "ks_refreshed_123456",
+                                "keySetValue": STANDARD.encode([0x77_u8; 32]),
+                            }
+                        });
+                        Json(json!({
+                            "error_code": 0,
+                            "data": encrypt_zcid_params(&payload, &zcid).unwrap(),
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        );
+        let base = format!("http://{addr}");
+        let client = MobileLoginClient::with_hosts(&base, &base, None).unwrap();
+        let inner = Arc::clone(&rt.inner);
+        let expected_gen = rt.current_gen();
+
+        let refresh_task = tokio::spawn(async move {
+            try_refresh_session_key_set_with_client(&inner, expected_gen, &client).await
+        });
+
+        arrived.notified().await;
+        let entry = crate::mobile::session::CachedUploadTargets {
+            list_urls: vec![
+                "https://a-photo-stal-30.zdn.vn/upload".into(),
+                "https://a-photo-stal-15.zdn.vn/upload".into(),
+            ],
+            chunk_size: Some(2 * 1024 * 1024),
+            fetched_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_086_400_000,
+        };
+        rt.persist_upload_target_cache(expected_gen, 1, entry.clone())
+            .await;
+        release.notify_one();
+
+        let ret = refresh_task.await.unwrap().unwrap();
+        assert_eq!(ret.key_set_id.as_deref(), Some("ks_refreshed_123456"));
+        assert_eq!(ret.get_upload_target_cache(1), Some(&entry));
+
+        let mem_sess = rt.session_with_gen().unwrap().1;
+        assert_eq!(mem_sess.key_set_id.as_deref(), Some("ks_refreshed_123456"));
+        assert_eq!(mem_sess.get_upload_target_cache(1), Some(&entry));
+
+        let persisted = MobileSessionStore::new(&root.0)
+            .load()
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(persisted.key_set_id.as_deref(), Some("ks_refreshed_123456"));
+        assert_eq!(persisted.get_upload_target_cache(1), Some(&entry));
 
         srv_task.abort();
     }
@@ -6094,6 +6583,443 @@ mod tests {
             Some("https://uploadcfg.zaloapp.com/api/v1/video/upload-config")
         );
         assert!(persisted.service_map_synced_at_ms > 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_service_map_ready_refreshes_expired_table_even_when_upload_config_present() {
+        use axum::routing::get;
+
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let zcid = dev.zcid.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mut sess = test_session(100, &zcid);
+        let expired_ts = now_ms() - DEFAULT_SERVICE_MAP_SYNC_TTL_MS - 1_000;
+        sess.service_hosts.insert(
+            "upload_config".to_owned(),
+            "https://old-uploadcfg.example/old".to_owned(),
+        );
+        sess.service_host_lists.insert(
+            "upload_config".to_owned(),
+            vec!["https://old-uploadcfg.example/old".to_owned()],
+        );
+        sess.service_hosts
+            .insert("register_talk_m_s".to_owned(), base_url.clone());
+        sess.service_host_lists
+            .insert("register_talk_m_s".to_owned(), vec![base_url.clone()]);
+        sess.service_map_synced_at_ms = expired_ts;
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev,
+            &LoginOutcome::Authenticated {
+                session: sess.clone(),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (session_gen, stored_sess) = rt.session_with_gen().unwrap();
+
+        let bin_payload = json!({
+            "photo_talk": ["https://photo-new.example"],
+            "register_talk_m_s": [&base_url]
+        });
+        let bin_hex = service_map::encrypt_service_map_bin(&bin_payload);
+        let settings_enc = encrypt_zcid_params(
+            &json!({
+                "settings": {
+                    "uploadConfig": {
+                        "api_url": "https://new-uploadcfg.example/api/v1/video/upload-config"
+                    }
+                }
+            }),
+            &zcid,
+        )
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/service_map_all.bin",
+                get(move || {
+                    let body = bin_hex.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/api/settings/getListZaloSettings",
+                post(move || {
+                    let data = settings_enc.clone();
+                    async move { Json(json!({ "error_code": 0, "data": data })) }
+                }),
+            );
+
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        rt.set_service_map_mirrors_for_test(vec![format!("{base_url}/service_map_all.bin")]);
+        let refreshed = rt
+            .ensure_service_map_ready(session_gen, stored_sess)
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed.service_hosts.get("upload_config").map(String::as_str),
+            Some("https://new-uploadcfg.example/api/v1/video/upload-config")
+        );
+        assert!(refreshed.service_map_synced_at_ms > expired_ts);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_service_map_ready_aborts_when_session_gen_changes_during_sync() {
+        use axum::routing::get;
+
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
+        let dev1 = MobileDeviceIdentity::generate_new().unwrap();
+        let sess1 = test_session(100, &dev1.zcid);
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev1,
+            &LoginOutcome::Authenticated { session: sess1 },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (gen1, stored_sess1) = rt.session_with_gen().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let bin_hex = service_map::encrypt_service_map_bin(&json!({
+            "photo_talk": ["https://photo.example"]
+        }));
+
+        let app = Router::new().route(
+            "/service_map_all.bin",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let body = bin_hex.clone();
+                move || {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let body = body.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        body
+                    }
+                }
+            }),
+        );
+
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        rt.set_service_map_mirrors_for_test(vec![format!("{base_url}/service_map_all.bin")]);
+
+        let ensure_fut = rt.ensure_service_map_ready(gen1, stored_sess1);
+        let switch_fut = async {
+            entered.notified().await;
+            let dev2 = MobileDeviceIdentity::generate_new().unwrap();
+            let sess2 = test_session(100, &dev2.zcid);
+            rt.persist_login_step(
+                gen1,
+                dev2,
+                &LoginOutcome::Authenticated { session: sess2 },
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            release.notify_one();
+        };
+
+        let (res, ()) = tokio::join!(ensure_fut, switch_fut);
+        assert!(matches!(res, Err(MobileError::SafetyGate(_))));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_service_map_ready_aborts_when_session_logs_out_during_sync() {
+        use axum::routing::get;
+
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
+        let dev1 = MobileDeviceIdentity::generate_new().unwrap();
+        let sess1 = test_session(100, &dev1.zcid);
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev1,
+            &LoginOutcome::Authenticated { session: sess1 },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (gen1, stored_sess1) = rt.session_with_gen().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let bin_hex = service_map::encrypt_service_map_bin(&json!({
+            "photo_talk": ["https://photo.example"]
+        }));
+
+        let app = Router::new().route(
+            "/service_map_all.bin",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let body = bin_hex.clone();
+                move || {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let body = body.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        body
+                    }
+                }
+            }),
+        );
+
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        rt.set_service_map_mirrors_for_test(vec![format!("{base_url}/service_map_all.bin")]);
+
+        let ensure_fut = rt.ensure_service_map_ready(gen1, stored_sess1);
+        let logout_fut = async {
+            entered.notified().await;
+            rt.logout().await.unwrap();
+            release.notify_one();
+        };
+
+        let (res, ()) = tokio::join!(ensure_fut, logout_fut);
+        assert!(matches!(res, Err(MobileError::SafetyGate(_))));
+        assert!(rt.session_with_gen().is_none());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn persist_upload_target_cache_survives_store_reload() {
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let session = test_session(100, &dev.zcid);
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev,
+            &LoginOutcome::Authenticated { session },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let (session_gen, _) = rt.session_with_gen().unwrap();
+        let entry = crate::mobile::session::CachedUploadTargets {
+            list_urls: vec![
+                "https://a-photo-stal-30.zdn.vn/upload".into(),
+                "https://a-photo-stal-15.zdn.vn/upload".into(),
+            ],
+            chunk_size: Some(2 * 1024 * 1024),
+            fetched_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_086_400_000,
+        };
+        rt.persist_upload_target_cache(session_gen, 0, entry.clone()).await;
+
+        let (_, mem_sess) = rt.session_with_gen().unwrap();
+        assert_eq!(mem_sess.get_upload_target_cache(0), Some(&entry));
+
+        let reloaded = MobileSessionStore::new(&root.0)
+            .load()
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(reloaded.get_upload_target_cache(0), Some(&entry));
+    }
+
+    #[tokio::test]
+    async fn sync_my_cloud_history_paginates_ingests_and_stops_on_repeated_cursor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events.clone(), None);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let zcid = dev.zcid.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mut session = test_session(100, &zcid);
+        session.femc_host = base_url.clone();
+        session.service_hosts.insert("fe_mc".into(), base_url);
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev,
+            &LoginOutcome::Authenticated { session },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_srv = call_count.clone();
+        let zcid_srv = zcid.clone();
+        let app = Router::new().route(
+            "/api/cm/femc",
+            post(move || {
+                let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
+                let z = zcid_srv.clone();
+                async move {
+                    let payload = match n {
+                        0 => json!({
+                            "hasMore": true,
+                            "lastClientMsgId": 100,
+                            "lastGlobalMsgId": 900,
+                            "msg": [
+                                { "globalMsgId": 902, "cliMsgId": 102, "fromU": 100, "ts": 1_730_538_920_000_i64, "msgType": "webchat", "msg": "Trang 1 tin A" },
+                                { "globalMsgId": 901, "cliMsgId": 101, "fromU": 23683521, "ts": 1_730_538_919_000_i64, "msgType": "chat.file", "attach": { "fileName": "tep.pdf" } }
+                            ]
+                        }),
+                        1 => json!({
+                            "hasMore": true,
+                            "lastClientMsgId": 100,
+                            "lastGlobalMsgId": 900,
+                            "msg": [
+                                { "globalMsgId": 899, "cliMsgId": 99, "fromU": 100, "ts": 1_730_538_918_000_i64, "msgType": "webchat", "msg": "Trang 2 lap cursor" }
+                            ]
+                        }),
+                        _ => json!({ "hasMore": false, "msg": [] }),
+                    };
+                    let enc = encrypt_zcid_params(&payload, &z).unwrap();
+                    Json(json!({ "error_code": 0, "data": enc }))
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let hooks = crate::webhooks::Webhooks::open(&root.0, &json!({}));
+        let store = Arc::new(crate::store::Store::open(&root.0, "100").unwrap());
+        let ingress = crate::ingress::Ingress::new(store.clone(), events, hooks, "100".into());
+
+        let summary = rt
+            .sync_my_cloud_history(
+                &ingress,
+                "23683521",
+                None,
+                None,
+                5,
+                msg_ops::MY_CLOUD_TRACKING_MANUAL,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(summary.pages, 2);
+        assert_eq!(summary.fetched, 3);
+        assert_eq!(summary.added, 3);
+        assert!(!summary.has_more);
+        assert_eq!(summary.last_msg_id.as_deref(), Some("900"));
+        assert_eq!(summary.last_cli_msg_id.as_deref(), Some("100"));
+        assert!(summary.error.is_none());
+
+        let (hist, _) = store.history("user", "23683521", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 3);
+        assert!(hist.iter().any(|m| m["id"] == "901" && m["kind"] == "file"));
+        assert!(hist.iter().any(|m| m["id"] == "899" && m["global_msg_id"] == "899"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_my_cloud_history_page_marks_session_expired_on_femc_invalid_session() {
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let zcid = dev.zcid.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mut session = test_session(100, &zcid);
+        session.femc_host = base_url.clone();
+        session.service_hosts.insert("fe_mc".into(), base_url);
+
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev,
+            &LoginOutcome::Authenticated { session },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let app = Router::new().route(
+            "/api/cm/femc",
+            post(|| async {
+                Json(json!({
+                    "error_code": ERR_FEMC_INVALID_SESSION,
+                    "error_message": "Phien het han"
+                }))
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let err = rt
+            .fetch_my_cloud_history_page(0, 0, msg_ops::MY_CLOUD_TRACKING_MANUAL)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MobileError::SessionExpired {
+                code: ERR_FEMC_INVALID_SESSION,
+                ..
+            }
+        ));
+        assert!(rt.session_with_gen().unwrap().1.is_expired());
 
         srv.abort();
     }

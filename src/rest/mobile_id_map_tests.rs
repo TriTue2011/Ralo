@@ -28,8 +28,8 @@ use crate::{
         id_map::{
             FILENAME as ID_MAP_FILENAME, IdKind, IdMapStore, MappingEntry, MatchSource,
             MobileEntity, PcEntity, PcGroupEntity, ReconcileResult, SCHEMA_VERSION,
-            build_pc_entities_from_evidence, extract_mobile_candidates, load_pc_profile_names,
-            load_pc_profile_sync, reconcile_candidates,
+            UnmappedRecord, build_pc_entities_from_evidence, extract_mobile_candidates,
+            load_pc_profile_names, load_pc_profile_sync, reconcile_candidates,
         },
         session::{MobileSession, MobileSessionStore, MobileStateFile, SocketServerEntry},
         x25519::x25519_public_key,
@@ -533,13 +533,13 @@ async fn mobile_conversations_merges_pc_and_mobile_threads_without_mutating_sqli
                 &json!({
                     "id": format!("pc-msg-{}", idx + 1),
                     "sender_id": sender,
-                    "sender_name": if is_self { "Tôi" } else { "Lê Văn Thử (PC)" },
+                    "sender_name": if is_self { "Tôi" } else { "Nguyễn Thử (PC)" },
                     "text": text,
                     "time": ts,
                     "is_self": is_self,
                     "raw": {
                         "msgId": format!("pc-msg-{}", idx + 1),
-                        "dName": "Lê Văn Thử",
+                        "dName": "Nguyễn Thử",
                         "phoneNumber": "0909111222",
                         "avt": "https://s120.zadn.vn/viet_avt_99887766.jpg?v=1"
                     }
@@ -554,7 +554,7 @@ async fn mobile_conversations_merges_pc_and_mobile_threads_without_mutating_sqli
             &json!({
                 "id": "mob-msg-1",
                 "sender_id": mobile_id,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin Mobile mới nhất",
                 "time": 200.0_f64,
                 "is_self": false,
@@ -572,7 +572,7 @@ async fn mobile_conversations_merges_pc_and_mobile_threads_without_mutating_sqli
         json!([
             {
                 "userId": mobile_id,
-                "displayName": "Lê Văn Thử",
+                "displayName": "Nguyễn Thử",
                 "phoneNumber": "+84909111222",
                 "avatar": "https://cdn.zdn.vn/viet_avt_99887766.png"
             }
@@ -620,7 +620,7 @@ async fn mobile_conversations_merges_pc_and_mobile_threads_without_mutating_sqli
     let row = viet_rows[0];
     assert_eq!(row["thread_id"], pc_id);
     assert_eq!(row["stranger"], false);
-    assert_eq!(row["name"], "Lê Văn Thử");
+    assert_eq!(row["name"], "Nguyễn Thử");
     assert_eq!(row["count"], 4_u64);
     assert_eq!(row["unread"], 3_u64);
     assert_eq!(row["legacy_thread_ids"], json!([mobile_id]));
@@ -648,7 +648,7 @@ async fn seamless_history_dedup_mark_read_search_export_and_reactions() {
             &json!({
                 "id": "m-pc-1",
                 "sender_id": pc_id,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin cũ PC một",
                 "time": 100.0_f64,
                 "is_self": false,
@@ -664,7 +664,7 @@ async fn seamless_history_dedup_mark_read_search_export_and_reactions() {
                 "id": "m-pc-dup",
                 "global_msg_id": "900001",
                 "sender_id": pc_id,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin trùng Hà Nội",
                 "time": 200.0_f64,
                 "is_self": false,
@@ -680,7 +680,7 @@ async fn seamless_history_dedup_mark_read_search_export_and_reactions() {
                 "id": "900001",
                 "global_msg_id": "900001",
                 "sender_id": mobile_id,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin trùng Hà Nội",
                 "time": 200.0_f64,
                 "is_self": false,
@@ -695,7 +695,7 @@ async fn seamless_history_dedup_mark_read_search_export_and_reactions() {
             &json!({
                 "id": "m-mob-3",
                 "sender_id": mobile_id,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin mới Mobile Sài Gòn",
                 "time": 300.0_f64,
                 "is_self": false,
@@ -922,7 +922,7 @@ async fn incoming_mobile_ingest_and_outgoing_send_keep_single_conversation_and_b
             &json!({
                 "id": "m-pc-init",
                 "sender_id": pc_mapped,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin cũ PC",
                 "time": 100.0_f64,
                 "is_self": false,
@@ -2698,10 +2698,10 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "id": "8559107037606",
                 "global_msg_id": "8559107037606",
                 "sender_id": pc_u2,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin 2",
                 "time": 101.0_f64,
-                "raw": { "msgId": "8559107037606", "dName": "Lê Văn Thử", "phoneNumber": "0909000002" }
+                "raw": { "msgId": "8559107037606", "dName": "Nguyễn Thử", "phoneNumber": "0909000002" }
             }),
         )
         .unwrap();
@@ -2730,10 +2730,10 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "id": "8559107099998",
                 "global_msg_id": "8559107099998",
                 "sender_id": pc_u2,
-                "sender_name": "Lê Văn Thử",
+                "sender_name": "Nguyễn Thử",
                 "text": "Tin thứ 2",
                 "time": 103.0_f64,
-                "raw": { "msgId": "8559107099998", "dName": "Lê Văn Thử" }
+                "raw": { "msgId": "8559107099998", "dName": "Nguyễn Thử" }
             }),
         )
         .unwrap();
@@ -2828,7 +2828,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
     let zcid = "1_ABCDEF0123456789ABCDEF0123456789";
     let members_json = json!([
         { "id": mob_u1, "displayName": "Bot Thử" },
-        { "id": mob_u2, "displayName": "Lê Văn Thử" }
+        { "id": mob_u2, "displayName": "Nguyễn Thử" }
     ]);
     let (fake_http, _http_calls) = spawn_fake_mobile_http(zcid, move |path, q, _post| {
         if path == "/api/friend/loginfriend" {
@@ -2838,7 +2838,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                     "error_code": 0,
                     "data": [
                         { "userId": mob_u1, "displayName": "Bot Thử", "phoneNumber": "0909000001" },
-                        { "userId": mob_u2, "displayName": "Lê Văn Thử", "phoneNumber": "0909000002" }
+                        { "userId": mob_u2, "displayName": "Nguyễn Thử", "phoneNumber": "0909000002" }
                     ]
                 }),
             )
@@ -2850,12 +2850,12 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                     "isNoised": 0,
                     "data": {
                         "data": [
-                            { "groupId": mob_g_1, "name": "Nhóm Học Thử", "currentMems": members_json, "totalMembers": 2 },
+                            { "groupId": mob_g_1, "name": "AI học hỏi", "currentMems": members_json, "totalMembers": 2 },
                             { "groupId": mob_g_2, "name": "Docker, Calendar, Weather", "avt": "https://grp.zadn.vn/docker.jpg", "currentMems": members_json, "totalMembers": 2 },
                             { "groupId": mob_g_3, "name": "Homeassistant", "currentMems": members_json, "totalMembers": 2 },
                             { "groupId": mob_g_4, "name": "Double take", "currentMems": members_json, "totalMembers": 2 },
                             { "groupId": mob_g_5, "name": "n8n automation", "currentMems": members_json, "totalMembers": 2 },
-                            { "groupId": mob_g_6, "name": "Nhóm Camera Thử", "currentMems": members_json, "totalMembers": 2 }
+                            { "groupId": mob_g_6, "name": "AI Camera", "currentMems": members_json, "totalMembers": 2 }
                         ],
                         "hasMoreList": false
                     }
@@ -2996,11 +2996,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
     assert_eq!(row_amb["unmapped_pc_group"], true);
     assert_eq!(row_amb["unmapped_reason"], "msg_ids_ambiguous");
     assert_ne!(row_amb["name"], "Nhóm Ralo");
-    let amb_name = row_amb["name"].as_str().unwrap();
-    assert!(
-        amb_name.contains("Bot Thử") && amb_name.contains("Lê Văn Thử"),
-        "expected sender-based fallback name, got {amb_name}"
-    );
+    assert_eq!(row_amb["name"], crate::zalo::contacts::UNNAMED_GROUP_NAME);
 
     let row_unmapped = threads
         .iter()
@@ -3008,7 +3004,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
         .expect("pc_g_unmapped missing in conversations");
     assert_eq!(row_unmapped["unmapped_pc_group"], true);
     assert_eq!(row_unmapped["unmapped_reason"], "only_self_or_no_senders");
-    assert_eq!(row_unmapped["name"], "Nhóm (Bạn) #0202");
+    assert_eq!(row_unmapped["name"], crate::zalo::contacts::UNNAMED_GROUP_NAME);
 
     // Kiểm tra /api/svc/get_group_chat_history chế độ cloud nhận mã PC -> dịch sang mobile và phân trang 1853 -> 1854
     let (c_hist1, _, hist1) = send(
@@ -3687,7 +3683,7 @@ async fn group_reconcile_stops_immediately_on_http_429_preserves_verified_and_de
     assert_eq!(old_entry["source"], "message_ids");
 
     // 14/12: mã tin toàn cục chỉ thuộc một hội thoại ⇒ trùng duy nhất trong phần đã quét trước 429 là đủ để ghép,
-    // không hoãn (hoãn từng làm mất cặp Lê Văn Thử ⇒ hai hội thoại trùng tên).
+    // không hoãn (hoãn từng làm mất cặp Nguyễn Thử ⇒ hai hội thoại trùng tên).
     let new_entry = entries
         .iter()
         .find(|e| e["kind"] == "group" && e["pc_id"] == pc_g_new)
@@ -3863,4 +3859,99 @@ async fn user_1to1_reconcile_by_message_ids_socket_user_type_5() {
     );
 
     peer.abort();
+}
+
+#[tokio::test]
+async fn unmapped_pc_groups_with_single_ambiguous_mobile_candidate_keep_unnamed_placeholder() {
+    let own_uid_num = 900_000_038_i64;
+    let own_uid = "900000038";
+    let pc_g_1 = "8000000000000000731";
+    let pc_g_2 = "8000000000000000732";
+    let mob_g = "985";
+
+    let root = Fixture::new();
+    let store = Store::open(&root.0, own_uid).unwrap();
+    for (idx, (pc_g, msg_id, ts)) in [
+        (pc_g_1, "8559107073101", 100.0_f64),
+        (pc_g_2, "8559107073201", 101.0_f64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .record(
+                "group",
+                pc_g,
+                &json!({
+                    "id": msg_id,
+                    "global_msg_id": msg_id,
+                    "sender_id": own_uid,
+                    "is_self": true,
+                    "text": format!("Tin nhóm {}", idx + 1),
+                    "time": ts,
+                    "raw": { "msgId": msg_id }
+                }),
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    IdMapStore::open(&root.0)
+        .apply_reconcile(
+            ReconcileResult {
+                entries: Vec::new(),
+                unmapped: vec![
+                    UnmappedRecord {
+                        kind: IdKind::Group,
+                        pc_id: pc_g_1.to_owned(),
+                        reason: "msg_ids_ambiguous".to_owned(),
+                        candidate_mobile_ids: vec![mob_g.into()],
+                        pc_name: None,
+                    },
+                    UnmappedRecord {
+                        kind: IdKind::Group,
+                        pc_id: pc_g_2.to_owned(),
+                        reason: "msg_ids_ambiguous".to_owned(),
+                        candidate_mobile_ids: vec![mob_g.into()],
+                        pc_name: None,
+                    },
+                ],
+            },
+            100.0_f64,
+        )
+        .unwrap();
+
+    let fake = spawn_fake_mobile_contacts(
+        json!([]),
+        json!({
+            "data": [{ "groupId": mob_g, "name": "AI Camera" }],
+            "hasMoreList": false
+        }),
+    )
+    .await;
+
+    let mut session = sample_mobile_session(own_uid_num);
+    attach_fake_contacts_hosts(&mut session, fake.addr);
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c_contacts, _, contacts_body) = send(&app, "GET", "/api/contacts", &cookie, "").await;
+    assert_eq!(c_contacts, 200, "{contacts_body}");
+
+    let (c_conv, _, conv) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(c_conv, 200, "{conv}");
+    let threads = conv["threads"].as_array().unwrap();
+    for pc_g in [pc_g_1, pc_g_2] {
+        let row = threads
+            .iter()
+            .find(|r| r["thread_type"] == "group" && r["thread_id"] == pc_g)
+            .unwrap_or_else(|| panic!("{pc_g} missing in conversations: {conv}"));
+        assert_eq!(row["unmapped_pc_group"], true);
+        assert_eq!(row["unmapped_reason"], "msg_ids_ambiguous");
+        assert_eq!(row["candidate_mobile_ids"], json!([mob_g]));
+        assert_ne!(row["name"], "AI Camera");
+        assert_eq!(row["name"], crate::zalo::contacts::UNNAMED_GROUP_NAME);
+    }
 }

@@ -299,6 +299,10 @@ impl BandwidthProfileManager {
         self.profiles[self.cur_idx]
     }
 
+    pub fn max_profile(&self) -> BandwidthProfile {
+        self.profiles[self.max_idx]
+    }
+
     pub fn estimate(&mut self, target_kbps: u32, now: Instant) -> Option<BandwidthProfile> {
         let cur = self.profiles[self.cur_idx];
         let margin = (self.num_decreases.min(3u32) + 1u32).saturating_mul(200u32);
@@ -721,6 +725,13 @@ fn passthrough_limits_from_env() -> PassthroughLimits {
     )
 }
 
+const MIN_PROBED_TRANSCODE_WIDTH: u32 = 160;
+const MIN_PROBED_TRANSCODE_HEIGHT: u32 = 120;
+
+fn probe_has_usable_size(probe: &VideoProbe) -> bool {
+    probe.width >= MIN_PROBED_TRANSCODE_WIDTH && probe.height >= MIN_PROBED_TRANSCODE_HEIGHT
+}
+
 fn can_passthrough_with_limits(probe: &VideoProbe, target: Profile, limits: PassthroughLimits) -> bool {
     if !probe.codec_name.eq_ignore_ascii_case("h264") {
         return false;
@@ -739,7 +750,7 @@ fn can_passthrough_with_limits(probe: &VideoProbe, target: Profile, limits: Pass
     if probe.has_b_frames != 0 {
         return false;
     }
-    if probe.width == 0 || probe.height == 0 || probe.width % 2 != 0 || probe.height % 2 != 0 {
+    if !probe_has_usable_size(probe) || probe.width % 2 != 0 || probe.height % 2 != 0 {
         return false;
     }
     let default_max_w: u32 = target.width.saturating_mul(9) / 8;
@@ -817,13 +828,36 @@ fn decide_video_mode(
     decide_video_mode_with_limits(probe, profile, encoder, passthrough_enabled, PassthroughLimits::default())
 }
 
+pub(crate) fn fixed_canvas_profile(profile: Profile, max_short_edge: Option<u32>) -> Profile {
+    let base_w: u32 = (profile.width & !1u32).max(2u32);
+    let base_h: u32 = (profile.height & !1u32).max(2u32);
+    let Some(limit) = max_short_edge.filter(|&e| e >= 2u32) else {
+        return Profile { width: base_w, height: base_h, ..profile };
+    };
+    let short: u32 = base_w.min(base_h);
+    if short <= limit {
+        return Profile { width: base_w, height: base_h, ..profile };
+    }
+    let scale: f64 = f64::from(limit) / f64::from(short);
+    let even = |n: u32| -> u32 {
+        ((f64::from(n) * scale / 2.0).round_ties_even().max(1.0) as u32) * 2u32
+    };
+    Profile {
+        width: even(base_w).min(base_w).max(2u32),
+        height: even(base_h).min(base_h).max(2u32),
+        ..profile
+    }
+}
+
 fn effective_transcode_size(profile: Profile, probe: Option<&VideoProbe>) -> (u32, u32) {
+    let prof_w: u32 = (profile.width & !1u32).max(2u32);
+    let prof_h: u32 = (profile.height & !1u32).max(2u32);
     if let Some(p) = probe {
-        if p.width > 0 && p.height > 0 && p.width <= profile.width && p.height <= profile.height {
+        if probe_has_usable_size(p) && p.width <= prof_w && p.height <= prof_h {
             return ((p.width & !1u32).max(2u32), (p.height & !1u32).max(2u32));
         }
     }
-    (profile.width, profile.height)
+    (prof_w, prof_h)
 }
 
 fn resolved_source_info(
@@ -850,11 +884,12 @@ fn resolved_source_info(
             pli_restarts,
         },
         _ => {
-            let (width, height) = probe.map(|_| effective_transcode_size(profile, probe)).unwrap_or((0, 0));
+            // Leave width/height at (0, 0) until `update_encoded_size` parses actual H.264 SPS
+            // from the encoder output so `stage=video_source` reports real output geometry.
             super::media::VideoSourceInfo {
                 passthrough: false,
-                width,
-                height,
+                width: 0u32,
+                height: 0u32,
                 fps: profile.fps,
                 kbps: Some(profile.bitrate),
                 level,
@@ -875,12 +910,15 @@ fn same_aspect_ratio(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
 }
 
 fn build_video_filter(profile: Profile, probe: Option<&VideoProbe>) -> String {
-    if probe.is_none() {
-        let Profile { width, height, fps, .. } = profile;
-        // Pad only oversized sources before scaling, retaining the original dimensions
-        // for the decision. Small sources keep their own canvas without upscaling.
+    if probe.is_none_or(|p| !probe_has_usable_size(p)) {
+        let width: u32 = (profile.width & !1u32).max(2u32);
+        let height: u32 = (profile.height & !1u32).max(2u32);
+        let fps: u32 = profile.fps;
+        // Live unprobed (or tiny-placeholder) sources lock to a fixed output canvas
+        // (scale + pad, preserving aspect ratio) so persistent yuv4mpegpipe never gets
+        // stuck at a placeholder size or breaks on mid-stream resolution changes.
         return format!(
-            "pad=w='if(gt(iw,{width})+gt(ih,{height}),ceil(max(iw,ih*{width}/{height})/2)*2,iw)':h='if(gt(iw,{width})+gt(ih,{height}),ceil(max(ih,iw*{height}/{width})/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps={fps},format=yuv420p"
+            "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p"
         );
     }
     let (width, height) = effective_transcode_size(profile, probe);
@@ -1431,6 +1469,10 @@ pub async fn source_with_bwe(
     let mut current_target = initial_target;
 
     let first_key_sent = AtomicBool::new(false);
+    let max_canvas_short_edge: Option<u32> = bwe_mgr
+        .as_ref()
+        .map(|mgr| mgr.max_profile().short_edge)
+        .filter(|&edge| edge > 0u32);
     let initial_level = if bwe_mgr.is_some() {
         usize::from(initial_target.rung.id)
     } else {
@@ -1446,6 +1488,7 @@ pub async fn source_with_bwe(
         &source_info,
         initial_level,
         bwe_mgr.is_some(),
+        max_canvas_short_edge,
         &first_key_sent,
         &key_req,
         target_rx,
@@ -1769,6 +1812,7 @@ async fn write_pli_idr_burst(
 
 // Keep capture/RTSP, decoding, and persistent encoder alive across PLI and bitrate changes.
 // A watch slot bounds buffering to the latest decoded frame.
+#[allow(clippy::too_many_arguments)]
 async fn run_transcoder(
     source: Source,
     profile: Profile,
@@ -1776,6 +1820,7 @@ async fn run_transcoder(
     allow_loopback: bool,
     encoder: VideoEncoder,
     probe: Option<&VideoProbe>,
+    max_canvas_short_edge: Option<u32>,
     tx: &tokio_mpsc::Sender<VideoFrame>,
     first_key_sent: &AtomicBool,
     key_req: &KeyRequest,
@@ -1784,16 +1829,21 @@ async fn run_transcoder(
     encoder_metrics: &Arc<Mutex<EncoderMetrics>>,
 ) -> (Result<(), VideoError>, u64) {
     let result = async {
+        let capture_profile = if probe.is_some_and(probe_has_usable_size) {
+            profile
+        } else {
+            fixed_canvas_profile(profile, max_canvas_short_edge)
+        };
         let mut input = source::Input::prepare(source, allow_loopback).await.map_err(|_| VideoError::Failed)?;
         let input_args = if input.test {
             vec!["-re".into(), "-f".into(), "lavfi".into(), "-i".into(),
-                format!("testsrc2=size={}x{}:rate={}", profile.width, profile.height, profile.fps)]
+                format!("testsrc2=size={}x{}:rate={}", capture_profile.width, capture_profile.height, capture_profile.fps)]
         } else { std::mem::take(&mut input.args) };
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1", "-max_alloc", "16777216"]
             .into_iter().map(str::to_owned).collect();
         args.extend(input_args);
         args.extend(["-an", "-sws_flags", "fast_bilinear", "-vf"].into_iter().map(str::to_owned));
-        args.push(build_video_filter(profile, probe));
+        args.push(build_video_filter(capture_profile, probe));
         args.extend(["-threads:v", "1", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "-flush_packets", "1", "pipe:1"].into_iter().map(str::to_owned));
         let mut capture = input.spawn_io(args).map_err(ffmpeg_spawn_error)?;
         let stdin = capture.stdin.take();
@@ -1807,7 +1857,7 @@ async fn run_transcoder(
         let dimension = |prefix: char| text.split_whitespace().find_map(|v| v.strip_prefix(prefix)?.parse::<usize>().ok());
         let (width, height) = (dimension('W').ok_or(VideoError::Failed)?, dimension('H').ok_or(VideoError::Failed)?);
         if !text.starts_with("YUV4MPEG2 ") || width == 0 || height == 0
-            || width > profile.width as usize || height > profile.height as usize {
+            || width > capture_profile.width as usize || height > capture_profile.height as usize {
             return Err(VideoError::Failed);
         }
         let frame_size = width * height * 3 / 2;
@@ -1834,7 +1884,11 @@ async fn run_transcoder(
             m.encoder_restarts = 0u32;
         }
         let max_kbps = profile.bitrate.max(30u32);
-        let mut enc_profile = profile;
+        let mut enc_profile = Profile {
+            width: capture_profile.width,
+            height: capture_profile.height,
+            ..profile
+        };
         loop {
             let enc_kbps = enc_profile.bitrate.max(30u32);
             first_key_sent.store(false, Ordering::Release);
@@ -2248,13 +2302,14 @@ fn update_encoded_size(
 ) {
     if let Some((width, height)) = encoded_size(bytes) {
         if let Some((_, info)) = source_info.lock().unwrap_or_else(|e| e.into_inner())
-            .as_mut().filter(|(g, info)| *g == generation && !info.passthrough) {
+            .as_mut().filter(|(g, _)| *g == generation) {
             info.width = width;
             info.height = height;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_once(
     source: Source,
     profile: Profile,
@@ -2262,6 +2317,7 @@ async fn run_ffmpeg_once(
     allow_loopback: bool,
     mode: VideoMode,
     probe: Option<&VideoProbe>,
+    max_canvas_short_edge: Option<u32>,
     tx: &tokio_mpsc::Sender<VideoFrame>,
     first_key_sent: &AtomicBool,
     key_req: &KeyRequest,
@@ -2272,7 +2328,7 @@ async fn run_ffmpeg_once(
     if let VideoMode::Transcode(encoder) = mode {
         if let (Some(target_rx), Some(encoder_metrics)) = (target_rx, encoder_metrics) {
             return run_transcoder(source, profile, generation, allow_loopback, encoder, probe,
-                tx, first_key_sent, key_req, source_info, target_rx, encoder_metrics).await;
+                max_canvas_short_edge, tx, first_key_sent, key_req, source_info, target_rx, encoder_metrics).await;
         }
         return (Err(VideoError::Failed), 0u64);
     }
@@ -2319,6 +2375,7 @@ async fn run_ffmpeg_once(
                 .map_err(|_| VideoError::Failed)?;
             buffer.extend_from_slice(&chunk[..n]);
             for frame in access_units(&mut buffer, n == 0, generation) {
+                update_encoded_size(source_info, generation, &frame.bytes);
                 let key = frame.key;
                 tx.send(frame).await.map_err(|_| VideoError::Failed)?;
                 if key {
@@ -2337,6 +2394,7 @@ async fn run_ffmpeg_once(
     (result.map(|_| ()), emitted)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn encode(
     source: Source,
     profile: Profile,
@@ -2347,6 +2405,7 @@ async fn encode(
     source_info: &Arc<Mutex<Option<(u64, super::media::VideoSourceInfo)>>>,
     level: usize,
     use_bwe_rung_info: bool,
+    max_canvas_short_edge: Option<u32>,
     first_key_sent: &AtomicBool,
     key_req: &KeyRequest,
     target_rx: watch::Receiver<ActiveEncoderTarget>,
@@ -2398,6 +2457,7 @@ async fn encode(
             allow_loopback,
             VideoMode::Passthrough,
             probe.as_ref(),
+            None,
             tx,
             first_key_sent,
             key_req,
@@ -2435,6 +2495,7 @@ async fn encode(
                 allow_loopback,
                 fallback_mode,
                 probe.as_ref(),
+                max_canvas_short_edge,
                 tx,
                 first_key_sent,
                 key_req,
@@ -2455,6 +2516,7 @@ async fn encode(
         allow_loopback,
         mode,
         probe.as_ref(),
+        max_canvas_short_edge,
         tx,
         first_key_sent,
         key_req,
@@ -3940,7 +4002,7 @@ mod tests {
         let disabled=source_args_with_probe(input.clone(),profile,VideoEncoder::Libx264,Some(&eligible),false);
         assert!(disabled.windows(2).any(|w|w==["-c:v","libx264"]));
         let no_probe=source_args_with_probe(input,profile,VideoEncoder::Libx264,None,true);
-        assert!(no_probe.windows(2).any(|w|w==["-vf","pad=w='if(gt(iw,640)+gt(ih,360),ceil(max(iw,ih*640/360)/2)*2,iw)':h='if(gt(iw,640)+gt(ih,360),ceil(max(ih,iw*360/640)/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min(640,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15,format=yuv420p"]));
+        assert!(no_probe.windows(2).any(|w|w==["-vf","scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=15,format=yuv420p"]));
     }
 
     #[test]
@@ -4464,17 +4526,17 @@ mod tests {
 
         let expected_transcode = super::super::media::VideoSourceInfo {
             passthrough: false,
-            width: 640,
-            height: 360,
-            fps: 15,
-            kbps: Some(300),
-            level: 2,
-            restarts: 3,
-            pli_restarts: 1,
+            width: 0u32,
+            height: 0u32,
+            fps: 15u32,
+            kbps: Some(300u32),
+            level: 2u8,
+            restarts: 3u32,
+            pli_restarts: 1u32,
         };
         assert_eq!(
             resolved_source_info(VideoMode::Passthrough, profile, None, 2, 3, 1),
-            super::super::media::VideoSourceInfo { width: 0, height: 0, ..expected_transcode }
+            expected_transcode
         );
         assert_eq!(
             resolved_source_info(VideoMode::Transcode(VideoEncoder::Libx264), profile, Some(&probe), 2, 3, 1),
@@ -4482,7 +4544,7 @@ mod tests {
         );
         assert_eq!(
             resolved_source_info(VideoMode::Transcode(VideoEncoder::H264VideoToolbox), profile, None, 2, 3, 1),
-            super::super::media::VideoSourceInfo { width: 0, height: 0, ..expected_transcode }
+            expected_transcode
         );
 
         let large_profile = Profile {
@@ -4509,15 +4571,16 @@ mod tests {
             ),
             super::super::media::VideoSourceInfo {
                 passthrough: false,
-                width: 640,
-                height: 360,
-                fps: 24,
-                kbps: Some(900),
-                level: 0,
-                restarts: 1,
-                pli_restarts: 1,
+                width: 0u32,
+                height: 0u32,
+                fps: 24u32,
+                kbps: Some(900u32),
+                level: 0u8,
+                restarts: 1u32,
+                pli_restarts: 1u32,
             }
         );
+        assert_eq!(effective_transcode_size(large_profile, Some(&smaller_probe)), (640u32, 360u32));
     }
 
     #[test]
@@ -5192,15 +5255,26 @@ mod tests {
     }
 
     #[test]
-    fn build_video_filter_without_probe_only_pads_oversized_sources() {
+    fn build_video_filter_without_probe_fixes_output_canvas_with_scale_and_pad() {
         let profile = Profile {
             width: 1280,
             height: 720,
             fps: 24,
             bitrate: 900,
         };
-        let expected = "pad=w='if(gt(iw,1280)+gt(ih,720),ceil(max(iw,ih*1280/720)/2)*2,iw)':h='if(gt(iw,1280)+gt(ih,720),ceil(max(ih,iw*720/1280)/2)*2,ih)':x=(ow-iw)/2:y=(oh-ih)/2,scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24,format=yuv420p";
+        let expected = "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p";
         assert_eq!(build_video_filter(profile, None), expected);
+        let tiny_probe = VideoProbe {
+            codec_name: "mjpeg".into(),
+            profile: String::new(),
+            has_b_frames: 0,
+            width: 64,
+            height: 36,
+            fps: Some(20.0),
+            bit_rate_kbps: None,
+            pix_fmt: None,
+        };
+        assert_eq!(build_video_filter(profile, Some(&tiny_probe)), expected);
         for encoder in [VideoEncoder::Libx264, VideoEncoder::H264VideoToolbox] {
             let args = source_args_with_probe(
                 vec!["-i".to_owned(), "pipe:0".to_owned()],
@@ -5589,10 +5663,16 @@ mod tests {
     #[test]
     fn encoded_sps_reports_unprobed_geometry_and_preserves_padding() {
         let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 900 };
-        for (width, height, expected) in [(640, 360, (640, 360)), (480, 640, (480, 640)), (1920, 1440, (1280, 720))] {
+        for (width, height, probed_expected) in [
+            (64u32, 36u32, (1280u32, 720u32)),
+            (640u32, 360u32, (640u32, 360u32)),
+            (480u32, 640u32, (480u32, 640u32)),
+            (1920u32, 1440u32, (1280u32, 720u32)),
+        ] {
             let probe = VideoProbe { codec_name: "mjpeg".into(), profile: String::new(), has_b_frames: 0,
                 width, height, fps: Some(24.0), bit_rate_kbps: None, pix_fmt: None };
             for measured in [None, Some(&probe)] {
+                let expected = if measured.is_none() { (1280u32, 720u32) } else { probed_expected };
                 let mut args = source_args_for_mode(
                     vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=size={width}x{height}:rate=24:duration=0.15")],
                     profile, VideoMode::Transcode(VideoEncoder::Libx264), measured);
@@ -5600,15 +5680,37 @@ mod tests {
                 let output = std::process::Command::new(ffmpeg_bin()).args(args).output().expect("FFmpeg required");
                 assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
                 assert_eq!(encoded_size(&output.stdout), Some(expected), "source={width}x{height}, probe={}", measured.is_some());
-                let info = Mutex::new(Some((7, resolved_source_info(VideoMode::Transcode(VideoEncoder::Libx264), profile, measured, 0, 0, 0))));
-                update_encoded_size(&info, 7, &output.stdout);
+                let info = Mutex::new(Some((7u64, resolved_source_info(VideoMode::Transcode(VideoEncoder::Libx264), profile, measured, 0, 0, 0))));
+                update_encoded_size(&info, 7u64, &output.stdout);
                 let actual = info.lock().unwrap().unwrap().1;
                 assert_eq!((actual.width, actual.height), expected);
-                info.lock().unwrap().as_mut().unwrap().1.width = 123;
-                update_encoded_size(&info, 8, &output.stdout); // stale generations cannot overwrite live info
-                assert_eq!(info.lock().unwrap().unwrap().1.width, 123);
+                info.lock().unwrap().as_mut().unwrap().1.width = 123u32;
+                update_encoded_size(&info, 8u64, &output.stdout); // stale generations cannot overwrite live info
+                assert_eq!(info.lock().unwrap().unwrap().1.width, 123u32);
             }
         }
+        // Passthrough mode also updates width/height from actual output SPS when active generation matches.
+        let mut pt_args = source_args_for_mode(
+            vec!["-f".into(), "lavfi".into(), "-i".into(), "testsrc2=size=640x360:rate=24:duration=0.15".into()],
+            profile, VideoMode::Transcode(VideoEncoder::Libx264), None);
+        pt_args.splice(pt_args.len()-1..pt_args.len()-1, ["-frames:v".into(), "2".into()]);
+        let pt_out = std::process::Command::new(ffmpeg_bin()).args(pt_args).output().expect("FFmpeg required");
+        assert!(pt_out.status.success(), "{}", String::from_utf8_lossy(&pt_out.stderr));
+        let pt_probe = VideoProbe {
+            codec_name: "h264".into(),
+            profile: "Baseline".into(),
+            has_b_frames: 0,
+            width: 640,
+            height: 360,
+            fps: Some(24.0),
+            bit_rate_kbps: Some(400),
+            pix_fmt: Some("yuv420p".into()),
+        };
+        let pt_info = Mutex::new(Some((9u64, resolved_source_info(VideoMode::Passthrough, profile, Some(&pt_probe), 0, 0, 0))));
+        update_encoded_size(&pt_info, 9u64, &pt_out.stdout);
+        let pt_actual = pt_info.lock().unwrap().unwrap().1;
+        assert_eq!((pt_actual.width, pt_actual.height), (1280u32, 720u32));
+
         assert_eq!(encoded_size(&[]), None);
         assert_eq!(encoded_size(&[0, 0, 1, 0x67, 0x42]), None);
     }
@@ -5736,6 +5838,281 @@ mod tests {
         assert!(!bitrate_severely_mismatched(500u32, 800u32, 800u32));
         assert!(bitrate_severely_mismatched(600u32, 350u32, 800u32));
         assert!(!bitrate_severely_mismatched(450u32, 350u32, 800u32));
+    }
+
+    #[test]
+    fn fixed_canvas_profile_and_tiny_probe_guard() {
+        let p720 = Profile { width: 1280, height: 720, fps: 24, bitrate: 900 };
+        assert_eq!(fixed_canvas_profile(p720, Some(360u32)), Profile { width: 640, height: 360, ..p720 });
+        assert_eq!(fixed_canvas_profile(p720, None), p720);
+        assert_eq!(fixed_canvas_profile(p720, Some(0u32)), p720);
+        assert_eq!(fixed_canvas_profile(p720, Some(240u32)), Profile { width: 426, height: 240, ..p720 });
+
+        let p320 = Profile { width: 320, height: 180, fps: 15, bitrate: 200 };
+        assert_eq!(fixed_canvas_profile(p320, Some(240u32)), p320);
+
+        let portrait = Profile { width: 720, height: 1280, fps: 24, bitrate: 900 };
+        assert_eq!(fixed_canvas_profile(portrait, Some(360u32)), Profile { width: 360, height: 640, ..portrait });
+
+        let odd = Profile { width: 641, height: 361, fps: 24, bitrate: 500 };
+        assert_eq!(fixed_canvas_profile(odd, None), Profile { width: 640, height: 360, ..odd });
+
+        assert_eq!(BandwidthProfileManager::new(false, 800u32, 900u32).max_profile().short_edge, 360u32);
+        assert_eq!(BandwidthProfileManager::new(true, 900u32, 900u32).max_profile().short_edge, 0u32);
+
+        let tiny = VideoProbe {
+            codec_name: "h264".into(),
+            profile: "Baseline".into(),
+            has_b_frames: 0,
+            width: 64,
+            height: 36,
+            fps: Some(20.0),
+            bit_rate_kbps: Some(50),
+            pix_fmt: Some("yuv420p".into()),
+        };
+        assert!(!probe_has_usable_size(&tiny));
+        assert!(!can_passthrough(&tiny, p720));
+        assert_eq!(effective_transcode_size(p720, Some(&tiny)), (1280u32, 720u32));
+    }
+
+    fn synthetic_mjpeg_frame(width: u32, height: u32) -> Vec<u8> {
+        let output = std::process::Command::new(ffmpeg_bin())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={width}x{height}:rate=15"),
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-q:v",
+                "8",
+                "-f",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .expect("FFmpeg required");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.stdout.len() >= 4 && output.stdout[..2] == [0xFF, 0xD8] && output.stdout[output.stdout.len() - 2..] == [0xFF, 0xD9]);
+        output.stdout
+    }
+
+    #[tokio::test]
+    async fn browser_source_placeholder_64x36_then_640x480_and_1280x720_keeps_fixed_canvas() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 900 };
+        let encoder = detect_video_encoder_cached(&ffmpeg_bin(), cfg!(target_os = "macos")).unwrap();
+        let hw = matches!(encoder, VideoEncoder::H264VideoToolbox);
+        let max_edge = BandwidthProfileManager::new(hw, 800u32, profile.bitrate).max_profile().short_edge;
+        let expected_profile = fixed_canvas_profile(profile, (max_edge > 0u32).then_some(max_edge));
+        let expected_canvas = (expected_profile.width, expected_profile.height);
+        assert_ne!(expected_canvas, (64u32, 36u32));
+
+        let feed = super::super::browser_cam::BrowserFeed::new();
+        feed.push(&synthetic_mjpeg_frame(64u32, 36u32)).unwrap();
+
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 800u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let task = tokio::spawn(source_with_bwe(
+            Source::Browser(feed.clone()),
+            profile,
+            1u64,
+            false,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req.clone(),
+            Some(bwe_rx),
+            encoder_metrics.clone(),
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed before first keyframe");
+        })
+        .await
+        .expect("timed out waiting for first keyframe");
+        assert_eq!(encoded_size(&first.bytes), Some(expected_canvas));
+        let info1 = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info1.1.width, info1.1.height), expected_canvas);
+
+        // Push 640x480 real camera frame -> must stay on fixed canvas, never 64x36.
+        feed.push(&synthetic_mjpeg_frame(640u32, 480u32)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while rx.try_recv().is_ok() {}
+        key_req.request();
+        let after_640 = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed after 640x480 frame");
+        })
+        .await
+        .expect("timed out waiting for keyframe after 640x480");
+        assert_eq!(encoded_size(&after_640.bytes), Some(expected_canvas));
+        let info2 = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info2.1.width, info2.1.height), expected_canvas);
+
+        // Mid-stream switch 640x480 -> 1280x720 must not stall or restart persistent encoder.
+        feed.push(&synthetic_mjpeg_frame(1280u32, 720u32)).unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        while rx.try_recv().is_ok() {}
+        let active_frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for frame after 1280x720 switch")
+            .expect("video source closed after 1280x720 switch");
+        assert!(!active_frame.bytes.is_empty());
+        key_req.request();
+        let after_720 = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed after 1280x720 key_req");
+        })
+        .await
+        .expect("timed out waiting for keyframe after 1280x720");
+        assert_eq!(encoded_size(&after_720.bytes), Some(expected_canvas));
+
+        let metrics = *encoder_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(metrics.encoder_spawns, 1u32);
+        assert_eq!(metrics.encoder_restarts, 0u32);
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn http_mjpeg_source_resolution_change_keeps_fixed_canvas_and_reports_output_size() {
+        let f64x36 = Arc::new(synthetic_mjpeg_frame(64u32, 36u32));
+        let f640x480 = Arc::new(synthetic_mjpeg_frame(640u32, 480u32));
+        let f1280x720 = Arc::new(synthetic_mjpeg_frame(1280u32, 720u32));
+        let (frame_tx, frame_rx) = watch::channel(f64x36);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/mjpeg", listener.local_addr().unwrap())).unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let rx = frame_rx.clone();
+                tokio::spawn(async move {
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let jpeg = rx.borrow().clone();
+                        let header = format!(
+                            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            jpeg.len()
+                        );
+                        if socket.write_all(header.as_bytes()).await.is_err()
+                            || socket.write_all(&jpeg).await.is_err()
+                            || socket.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }));
+
+        let profile = Profile { width: 640, height: 360, fps: 15, bitrate: 400 };
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 400u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let task = tokio::spawn(source_with_bwe(
+            Source::Network(url),
+            profile,
+            2u64,
+            true,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req.clone(),
+            Some(bwe_rx),
+            encoder_metrics.clone(),
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("http mjpeg source closed before first keyframe");
+        })
+        .await
+        .expect("timed out waiting for first http mjpeg keyframe");
+        assert_eq!(encoded_size(&first.bytes), Some((640u32, 360u32)));
+        let info1 = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info1.1.width, info1.1.height), (640u32, 360u32));
+
+        let _ = frame_tx.send(f640x480);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        while rx.try_recv().is_ok() {}
+        key_req.request();
+        let after_480 = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("http mjpeg source closed after 640x480");
+        })
+        .await
+        .expect("timed out waiting for keyframe after 640x480");
+        assert_eq!(encoded_size(&after_480.bytes), Some((640u32, 360u32)));
+
+        let _ = frame_tx.send(f1280x720);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        while rx.try_recv().is_ok() {}
+        let active_frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for frame after 1280x720")
+            .expect("http mjpeg source closed after 1280x720");
+        assert!(!active_frame.bytes.is_empty());
+        key_req.request();
+        let after_720 = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("http mjpeg source closed after 1280x720 key_req");
+        })
+        .await
+        .expect("timed out waiting for keyframe after 1280x720");
+        assert_eq!(encoded_size(&after_720.bytes), Some((640u32, 360u32)));
+
+        let metrics = *encoder_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(metrics.encoder_spawns, 1u32);
+        assert_eq!(metrics.encoder_restarts, 0u32);
+
+        task.abort();
+        let _ = task.await;
     }
 
 }

@@ -291,7 +291,7 @@ test("1. Dựng dải từ MAU-get_list_pin_topics.json: 3 mục, mục đầu l
 
   const senderEl = pinBar.querySelector(".pin-sender");
   assert.ok(senderEl, "phải có .pin-sender");
-  assert.match(senderEl.textContent, /Tin nhắn của Lê Văn Thử/, "tên người gửi hiển thị đúng");
+  assert.match(senderEl.textContent, /Tin nhắn của Nguyễn Thử/, "tên người gửi hiển thị đúng");
 
   const moreBtn = pinBar.querySelector(".pin-btn-more");
   assert.ok(moreBtn, "phải có nút '+N' khi > 1 mục");

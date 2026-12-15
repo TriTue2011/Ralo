@@ -273,6 +273,10 @@
     var qHex = strictHex(v.c_quote);
     if (qHex) st.setProperty("--u-quote-rgb", hexToRgbStr(qHex));
     else st.removeProperty("--u-quote-rgb");
+    // Nhãn trong bong bóng (thời hạn tin…) theo «màu chữ phụ» người dùng đặt; không đặt thì giữ màu của chủ đề.
+    var mHex = strictHex(v.c_meta);
+    if (mHex) { st.setProperty("--u-meta-rgb", hexToRgbStr(mHex)); root.dataset.umeta = "1"; }
+    else { st.removeProperty("--u-meta-rgb"); delete root.dataset.umeta; }
     if (bstyle === "glass") {
       var tInfo = THEME_MIX[effectiveTheme(v.theme)];
       var effIn = strictHex(v.c_bubble_in) || tInfo.bubbleIn;

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -75,15 +75,15 @@ pub(super) async fn options(State(app): State<Arc<App>>, request: Request) -> Re
         "hoi_thoai_ngay_apk": [0, 1, 7, 30],
         "che_do": ["auto", "hai_phia", "phia_toi", "thu_hoi"],
         "mo_ta_che_do": {
-            "auto": "Tự động (xoá cho mọi người nếu là quản trị, không thì chỉ phía tôi)",
-            "hai_phia": "Hai phía (không được thì giữ tin)",
+            "auto": "Tự động (xoá cho mọi người trong nhóm, không được thì chỉ phía tôi)",
+            "hai_phia": "Hai phía (xoá cho mọi người trong nhóm, không được thì giữ tin)",
             "phia_toi": "Chỉ phía tôi",
             "thu_hoi": "Thu hồi (người khác thấy \"đã thu hồi\")"
         },
         "mac_dinh_quy_tac": "phia_toi",
         "mac_dinh_hen": "auto",
         "luc": "Unix timestamp (giây)",
-        "gioi_han": "Zalo quyết định; Ralo không đặt trần thời lượng"
+        "gioi_han": "Máy chủ quyết định; Ralo không đặt trần thời lượng"
     }))
     .into_response()
 }
@@ -371,4 +371,156 @@ pub(super) async fn action(
         Ok(Err(e)) => send::bad(&e),
         Err(e) => super::error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+fn resolve_thread_kind_and_aliases(
+    app: &App,
+    kind_raw: Option<&str>,
+    id_raw: &str,
+) -> Result<(&'static str, String, Vec<String>), Response> {
+    let t = id_raw.trim();
+    if t.is_empty() {
+        return Err(send::bad("Thiếu thread_id"));
+    }
+    let k = match kind_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("user") => "user",
+        Some("group") => "group",
+        Some(_) => return Err(send::bad("type phai la user|group")),
+    };
+    let (canonical, aliases) = if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        let id_map = app.zalo.mobile.id_map();
+        let id_kind = if k == "group" {
+            crate::mobile::id_map::IdKind::Group
+        } else {
+            crate::mobile::id_map::IdKind::User
+        };
+        let canonical = id_map.canonical_id(id_kind, t);
+        let canonical = if canonical.is_empty() {
+            t.to_owned()
+        } else {
+            canonical
+        };
+        let mut aliases = id_map.alias_ids(id_kind, t);
+        if !aliases.iter().any(|a| a == t) {
+            aliases.push(t.to_owned());
+        }
+        if !aliases.iter().any(|a| a == &canonical) {
+            aliases.push(canonical.clone());
+        }
+        (canonical, aliases)
+    } else {
+        (t.to_owned(), vec![t.to_owned()])
+    };
+    Ok((k, canonical, aliases))
+}
+
+pub(super) async fn get_keep(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let ingress = match super::receive::local_ingress(&app, &headers) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let params = super::receive::query(&uri);
+    let (k, canonical, aliases) = match resolve_thread_kind_and_aliases(
+        &app,
+        params.get("type").map(String::as_str),
+        &id,
+    ) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let store = ingress.store.clone();
+    let k2 = k.to_owned();
+    let canonical2 = canonical.clone();
+    let keep = match tokio::task::spawn_blocking(move || {
+        store.ralo_auto_delete_keep_many(&k2, &canonical2, &aliases)
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) | Err(_) => return super::error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "type": k,
+            "thread_id": canonical,
+            "giu_ban_luu": keep,
+        })),
+    )
+        .into_response()
+}
+
+pub(super) async fn set_keep(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let ingress = match super::receive::local_ingress(&app, request.headers()) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let uri = request.uri().clone();
+    let b = match send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let params = super::receive::query(&uri);
+    if params
+        .get("type")
+        .is_none_or(|s| s.trim().is_empty())
+        && b.get("type").is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        return send::bad("type phai la user|group");
+    }
+    let kind_raw = params
+        .get("type")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| b.get("type").and_then(Value::as_str));
+    let (k, canonical, aliases) = match resolve_thread_kind_and_aliases(&app, kind_raw, &id) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(want) = b.get("giu_ban_luu").and_then(Value::as_bool) else {
+        return super::error(StatusCode::BAD_REQUEST, "giu_ban_luu_khong_hop_le");
+    };
+    let now = crate::auth::now();
+    let store = ingress.store.clone();
+    let k2 = k.to_owned();
+    let canonical2 = canonical.clone();
+    // Hàm kho trả `true` = đã lưu; giá trị hiệu lực là `want` (đã lưu nguyên giá trị đó).
+    let saved = match tokio::task::spawn_blocking(move || {
+        store.set_ralo_auto_delete_keep_many(&k2, &canonical2, &aliases, want, now)
+    })
+    .await
+    {
+        Ok(Ok(_)) => want,
+        Ok(Err(_)) | Err(_) => return super::error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
+    };
+    ingress.events.publish_for(
+        ingress.account(),
+        json!({
+            "type": "auto_delete_keep",
+            "thread_type": k,
+            "thread_id": canonical,
+            "giu_ban_luu": saved,
+            "at": now,
+        }),
+    );
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "type": k,
+            "thread_id": canonical,
+            "giu_ban_luu": saved,
+        })),
+    )
+        .into_response()
 }

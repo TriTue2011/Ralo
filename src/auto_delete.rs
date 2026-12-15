@@ -65,7 +65,7 @@ pub fn preview_for_message(kind: &str, own: bool, _msg_ts: Option<f64>, _at: f64
             "phia_toi",
             "phia_toi",
             false,
-            "Chỉ phía tôi: xoá phía bạn trên Zalo (onlyMe) và xoá khỏi kho tin Ralo.",
+            "Chỉ phía tôi: xoá phía bạn trên máy chủ (onlyMe) và xoá khỏi kho tin Ralo.",
         ),
         "thu_hoi" => {
             if own {
@@ -73,7 +73,7 @@ pub fn preview_for_message(kind: &str, own: bool, _msg_ts: Option<f64>, _at: f64
                     "thu_hoi",
                     "thu_hoi",
                     true,
-                    "Thu hồi: thu hồi tin của bạn trên cả hai phía (trong hạn Zalo cho phép; người khác sẽ thấy \"Tin nhắn đã được thu hồi\"). Nếu quá hạn hoặc Zalo từ chối sẽ giữ nguyên tin.",
+                    "Thu hồi: thu hồi tin của bạn trên cả hai phía (trong hạn máy chủ cho phép; người khác sẽ thấy \"Tin nhắn đã được thu hồi\"). Nếu quá hạn hoặc máy chủ từ chối sẽ giữ nguyên tin.",
                 )
             } else {
                 (
@@ -90,7 +90,7 @@ pub fn preview_for_message(kind: &str, own: bool, _msg_ts: Option<f64>, _at: f64
                     "co_the_hai_phia",
                     "xoa_moi_nguoi",
                     true,
-                    "Hai phía: thử xoá cho mọi người trong nhóm (nếu bạn là quản trị); nếu không đủ quyền hoặc Zalo từ chối sẽ giữ nguyên tin.",
+                    "Hai phía: thử xoá cho mọi người trong nhóm; nếu máy chủ từ chối sẽ giữ nguyên tin.",
                 )
             } else {
                 (
@@ -107,14 +107,14 @@ pub fn preview_for_message(kind: &str, own: bool, _msg_ts: Option<f64>, _at: f64
                     "co_the_hai_phia",
                     "xoa_moi_nguoi",
                     true,
-                    "Tự động: thử xoá cho mọi người trong nhóm (nếu bạn là quản trị); nếu Zalo từ chối sẽ hạ xuống chỉ phía tôi.",
+                    "Tự động: thử xoá cho mọi người trong nhóm; nếu máy chủ từ chối sẽ hạ xuống chỉ phía tôi.",
                 )
             } else {
                 (
                     "phia_toi",
                     "phia_toi",
                     false,
-                    "Chỉ phía tôi: chat riêng chỉ xoá phía bạn trên Zalo (onlyMe) và xoá khỏi kho tin Ralo.",
+                    "Chỉ phía tôi: chat riêng chỉ xoá phía bạn (onlyMe) và xoá khỏi kho tin Ralo.",
                 )
             }
         }
@@ -216,12 +216,12 @@ pub fn preview_for_rule(
         if co_the_hai_phia > 0 {
             if mode == "hai_phia" {
                 parts.push(format!(
-                    "tối đa {} tin có thể xoá cho mọi người nếu bạn là quản trị (không đủ quyền sẽ giữ nguyên)",
+                    "tối đa {} tin có thể xoá cho mọi người (nếu máy chủ từ chối sẽ giữ nguyên)",
                     format_count_vi(co_the_hai_phia)
                 ));
             } else {
                 parts.push(format!(
-                    "tối đa {} tin có thể xoá cho mọi người nếu bạn là quản trị",
+                    "tối đa {} tin có thể xoá cho mọi người",
                     format_count_vi(co_the_hai_phia)
                 ));
             }
@@ -234,7 +234,7 @@ pub fn preview_for_rule(
         }
         if thu_hoi_duoc > 0 {
             parts.push(format!(
-                "{} tin thu hồi được (trong hạn Zalo cho phép)",
+                "{} tin thu hồi được (trong hạn máy chủ cho phép)",
                 format_count_vi(thu_hoi_duoc)
             ));
         }
@@ -1261,10 +1261,10 @@ fn build_seen(snapshot: &Value) -> HashSet<(String, String, String)> {
 
 pub fn preview(mode: &str) -> &'static str {
     match mode {
-        "phia_toi" => "Chỉ phía tôi: Zalo onlyMe và kho Ralo",
-        "hai_phia" => "Hai phía: xoá cho mọi người trong nhóm (cần quyền quản trị); thất bại sẽ giữ tin",
-        "thu_hoi" => "Thu hồi: thu hồi tin của bạn trên cả hai phía (trong hạn Zalo cho phép); thất bại sẽ giữ tin",
-        _ => "Tự động: thử xoá cho mọi người trong nhóm (nếu là quản trị), không thì chỉ phía tôi",
+        "phia_toi" => "Chỉ phía tôi: xoá phía bạn trên máy chủ và kho Ralo",
+        "hai_phia" => "Hai phía: xoá cho mọi người trong nhóm; thất bại sẽ giữ tin",
+        "thu_hoi" => "Thu hồi: thu hồi tin của bạn trên cả hai phía (trong hạn máy chủ cho phép); thất bại sẽ giữ tin",
+        _ => "Tự động: thử xoá cho mọi người trong nhóm, không thì chỉ phía tôi",
     }
 }
 
@@ -1301,6 +1301,108 @@ fn is_protocol_refusal(e: &Error) -> bool {
         e,
         Error::Crypto(CryptoError::Inner(Some(_)) | CryptoError::Outer(Some(_)))
     )
+}
+
+fn pc_server_error_code(e: &Error) -> Option<i64> {
+    match e {
+        Error::Crypto(CryptoError::Inner(Some(c)) | CryptoError::Outer(Some(c))) => Some(*c),
+        _ => None,
+    }
+}
+
+fn mobile_server_error_code(e: &crate::mobile::login::MobileError) -> Option<i64> {
+    match e {
+        crate::mobile::login::MobileError::Server { code, .. } => Some(i64::from(*code)),
+        _ => None,
+    }
+}
+
+fn is_explicit_expired_detail(code: Option<i64>, low: &str) -> bool {
+    code.is_some()
+        && code != Some(-219)
+        && [
+            "expire",
+            "quá hạn",
+            "hết hạn",
+            "overdue",
+            "max_time",
+            "time_limit",
+            "timeout_delete",
+            "undo_time",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+}
+
+fn format_code_suffix(code: Option<i64>) -> String {
+    code.map(|c| format!(" (mã {c})")).unwrap_or_default()
+}
+
+fn format_recall_error(code: Option<i64>, detail: &str) -> String {
+    let low = detail.to_lowercase();
+    let suffix = format_code_suffix(code);
+    if code == Some(-105) {
+        format!(
+            "Không thu hồi được tin nhắn: phía người nhận không hỗ trợ thu hồi (mã -105): {detail}"
+        )
+    } else if code == Some(-219) {
+        format!(
+            "Không thu hồi được tin nhắn: dữ liệu gửi lên không hợp lệ (mã -219): {detail}"
+        )
+    } else if is_explicit_expired_detail(code, &low) {
+        format!(
+            "Không thu hồi được tin nhắn: đã quá hạn thu hồi của máy chủ{suffix}: {detail}"
+        )
+    } else if let Some(c) = code {
+        format!("Không thu hồi được tin nhắn: máy chủ từ chối (mã {c}): {detail}")
+    } else {
+        format!("Không thu hồi được tin nhắn: {detail}")
+    }
+}
+
+fn format_admin_delete_error(code: Option<i64>, detail: &str) -> String {
+    let low = detail.to_lowercase();
+    let suffix = format_code_suffix(code);
+    if code == Some(114)
+        || [
+            "permission",
+            "admin",
+            "quyền",
+            "quản trị",
+            "not allow",
+            "denied",
+            "forbidden",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+    {
+        format!(
+            "Không xoá được cho mọi người trong nhóm: không đủ quyền quản trị{suffix}: {detail}"
+        )
+    } else if code == Some(-219)
+        || ["invalid data", "invalid param", "dữ liệu"]
+            .iter()
+            .any(|kw| low.contains(kw))
+    {
+        format!(
+            "Không xoá được cho mọi người trong nhóm: dữ liệu tin nhắn không hợp lệ hoặc máy chủ từ chối{suffix}: {detail}"
+        )
+    } else if is_explicit_expired_detail(code, &low) {
+        format!(
+            "Không xoá được cho mọi người trong nhóm: đã quá hạn xoá cho mọi người của máy chủ{suffix}: {detail}"
+        )
+    } else if let Some(c) = code {
+        format!("Không xoá được cho mọi người trong nhóm: máy chủ từ chối (mã {c}): {detail}")
+    } else {
+        format!("Không xoá được cho mọi người trong nhóm: {detail}")
+    }
+}
+
+fn format_only_me_error(code: Option<i64>, detail: &str) -> String {
+    match code {
+        Some(c) => format!("Không xoá được phía tôi (mã {c}): {detail}"),
+        None => format!("Không xoá được phía tôi: {detail}"),
+    }
 }
 
 fn is_auth_error(e: &Error) -> bool {
@@ -1472,6 +1574,34 @@ fn resolve_mobile_actor_i64(
         .unwrap_or(0)
 }
 
+async fn pc_delete_only_me(chat: &Chat, k: &str, t: &str, m: &Value) -> Result<&'static str, ExecError> {
+    delete(chat, k, t, m, true)
+        .await
+        .map(|()| "phia_toi")
+        .map_err(|e| {
+            map_exec_err(e, |e| {
+                format_only_me_error(pc_server_error_code(e), &e.to_string())
+            })
+        })
+}
+
+async fn pc_recall(
+    chat: &Chat,
+    k: &str,
+    t: &str,
+    gid: &str,
+    cid: &str,
+) -> Result<&'static str, ExecError> {
+    chat.undo_message(k, t, gid, cid.parse::<u64>().ok())
+        .await
+        .map(|_| "thu_hoi")
+        .map_err(|e| {
+            map_exec_err(e, |e| {
+                format_recall_error(pc_server_error_code(e), &e.to_string())
+            })
+        })
+}
+
 async fn execute_pc_web(
     chat: &Chat,
     k: &str,
@@ -1489,32 +1619,25 @@ async fn execute_pc_web(
                     "Chỉ thu hồi được tin của bạn".into(),
                 ));
             }
-            chat.undo_message(k, t, gid, cid.parse::<u64>().ok())
-                .await
-                .map(|_| "thu_hoi")
-                .map_err(|e| map_exec_err(e, |e| format!("Không thu hồi được tin nhắn: {e}")))
+            pc_recall(chat, k, t, gid, cid).await
         }
-        "phia_toi" => delete(chat, k, t, m, true)
-            .await
-            .map(|()| "phia_toi")
-            .map_err(|e| map_exec_err(e, |e| format!("Không xoá được phía tôi: {e}"))),
+        "phia_toi" => pc_delete_only_me(chat, k, t, m).await,
         "hai_phia" => {
             if k != "group" {
-                return Err(ExecError::Permanent(
+                Err(ExecError::Permanent(
                     "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi"
                         .into(),
-                ));
-            }
-            delete(chat, k, t, m, false)
-                .await
-                .map(|()| "xoa_moi_nguoi")
-                .map_err(|e| {
-                    map_exec_err(e, |e| {
-                        format!(
-                            "Không xoá được cho mọi người trong nhóm (cần quyền quản trị): {e}"
-                        )
+                ))
+            } else {
+                delete(chat, k, t, m, false)
+                    .await
+                    .map(|()| "xoa_moi_nguoi")
+                    .map_err(|e| {
+                        map_exec_err(e, |e| {
+                            format_admin_delete_error(pc_server_error_code(e), &e.to_string())
+                        })
                     })
-                })
+            }
         }
         _ => {
             if k == "group" {
@@ -1524,21 +1647,148 @@ async fn execute_pc_web(
                     Err(e) if !is_protocol_refusal(&e) => {
                         Err(ExecError::Transient(e.to_string()))
                     }
-                    Err(_) => delete(chat, k, t, m, true)
-                        .await
-                        .map(|()| "phia_toi")
-                        .map_err(|e| {
-                            map_exec_err(e, |e| format!("Không xoá được phía tôi: {e}"))
-                        }),
+                    Err(_) => pc_delete_only_me(chat, k, t, m).await,
                 }
             } else {
-                delete(chat, k, t, m, true)
-                    .await
-                    .map(|()| "phia_toi")
-                    .map_err(|e| map_exec_err(e, |e| format!("Không xoá được phía tôi: {e}")))
+                pc_delete_only_me(chat, k, t, m).await
             }
         }
     }
+}
+
+struct MobileExecCtx<'a> {
+    mobile: &'a crate::mobile::MobileRuntime,
+    is_group: bool,
+    tid: i64,
+    session_uid: i64,
+    send_to_me_id: i64,
+    own: bool,
+    own_uid: &'a str,
+    eff_owner: &'a str,
+    eff_gid: &'a str,
+    eff_cid: &'a str,
+    wire_mt: i32,
+}
+
+async fn run_mobile_recall(ctx: &MobileExecCtx<'_>) -> Result<&'static str, ExecError> {
+    let gmi = ctx
+        .eff_gid
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            ExecError::Permanent("Không thu hồi được tin nhắn: thiếu msg_id hợp lệ".into())
+        })?;
+    let mut cmi = ctx.eff_cid.parse::<i64>().ok().filter(|&v| v > 0).unwrap_or(0);
+    if cmi <= 0 {
+        cmi = gmi;
+    }
+    let sender_id = if ctx.own {
+        ctx.session_uid
+    } else {
+        let sid = resolve_mobile_actor_i64(ctx.mobile, ctx.own_uid, ctx.session_uid, ctx.eff_owner);
+        if sid > 0 { sid } else { ctx.session_uid }
+    };
+    if sender_id <= 0 {
+        return Err(ExecError::Permanent("sender_id mobile không hợp lệ".into()));
+    }
+    let recall_tid = if !ctx.is_group && ctx.tid == ctx.session_uid && ctx.send_to_me_id > 0 {
+        ctx.send_to_me_id
+    } else {
+        ctx.tid
+    };
+    ctx.mobile
+        .recall_message(ctx.is_group, recall_tid, cmi, gmi, ctx.wire_mt, sender_id)
+        .await
+        .map(|_| "thu_hoi")
+        .map_err(|e| {
+            map_mobile_exec_err(e, |e| {
+                format_recall_error(mobile_server_error_code(e), &e.to_string())
+            })
+        })
+}
+
+fn wire_mt_from_raw(raw: &Value, kind_fallback: Option<&str>) -> Option<i32> {
+    if let Some(s) = raw["msgType"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(crate::mobile::chat::wire_server_msg_type(s));
+    }
+    if let Some(n) = raw["msgType"]
+        .as_i64()
+        .filter(|&n| n > 0 && n <= i64::from(i32::MAX))
+    {
+        return Some(n as i32);
+    }
+    kind_fallback
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::mobile::chat::wire_server_msg_type)
+}
+
+async fn run_mobile_delete(
+    ctx: &MobileExecCtx<'_>,
+    only_me: bool,
+) -> Result<&'static str, ExecError> {
+    let has_cid = !ctx.eff_cid.is_empty() && ctx.eff_cid != "0";
+    let has_gid = !ctx.eff_gid.is_empty() && ctx.eff_gid != "0";
+    if !has_cid && (!only_me || !has_gid) {
+        return Err(ExecError::Permanent("Thiếu mã tin nhắn để xoá".into()));
+    }
+    let wire_cid = if has_cid { ctx.eff_cid } else { "" };
+    // APK iqv.java:47 & bb20.java:69: gmi rỗng khi chưa có globalMsgId tách biệt khỏi cliMsgId.
+    let wire_gmi = if !has_gid || (has_cid && ctx.eff_gid == ctx.eff_cid) {
+        ""
+    } else {
+        ctx.eff_gid
+    };
+    let owner_id = if ctx.own
+        || ctx.eff_owner.is_empty()
+        || ctx.eff_owner == "0"
+        || ctx.eff_owner == "me"
+    {
+        if ctx.own {
+            ctx.session_uid
+        } else if !ctx.is_group {
+            ctx.tid
+        } else {
+            0
+        }
+    } else {
+        let oid = resolve_mobile_actor_i64(ctx.mobile, ctx.own_uid, ctx.session_uid, ctx.eff_owner);
+        if oid > 0 {
+            oid
+        } else if !ctx.is_group {
+            ctx.tid
+        } else {
+            0
+        }
+    };
+    if owner_id <= 0 {
+        return Err(ExecError::Permanent(
+            "Không xác định được owner_id mobile để xoá tin nhắn".into(),
+        ));
+    }
+    ctx.mobile
+        .delete_message(
+            ctx.is_group,
+            ctx.tid,
+            owner_id,
+            wire_cid,
+            wire_gmi,
+            ctx.wire_mt,
+            only_me,
+        )
+        .await
+        .map(|_| if only_me { "phia_toi" } else { "xoa_moi_nguoi" })
+        .map_err(|e| {
+            map_mobile_exec_err(e, |e| {
+                let code = mobile_server_error_code(e);
+                let detail = e.to_string();
+                if only_me {
+                    format_only_me_error(code, &detail)
+                } else {
+                    format_admin_delete_error(code, &detail)
+                }
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1562,7 +1812,8 @@ async fn execute_mobile(
     }
     if mode == "hai_phia" && k != "group" {
         return Err(ExecError::Permanent(
-            "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi".into(),
+            "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi"
+                .into(),
         ));
     }
     let Some(session) = mobile.session_snapshot().filter(|s| !s.is_expired()) else {
@@ -1591,17 +1842,33 @@ async fn execute_mobile(
     let mut eff_gid = gid.trim().to_owned();
     let mut eff_cid = cid.trim().to_owned();
     let mut eff_owner = owner.trim().to_owned();
-    let mut wire_mt = m["raw"]["msgType"]
-        .as_str()
-        .or_else(|| m["kind"].as_str())
-        .map(crate::mobile::chat::wire_server_msg_type)
-        .unwrap_or(1);
+    let mut wire_mt = wire_mt_from_raw(&m["raw"], m["kind"].as_str()).unwrap_or(1);
 
     let mut aliases = id_map.alias_ids(id_kind, t.trim());
     if !aliases.iter().any(|a| a == t.trim()) {
         aliases.push(t.trim().to_owned());
     }
+    if (eff_gid.is_empty() || eff_gid == "0" || eff_gid == eff_cid)
+        && !eff_cid.is_empty()
+        && eff_cid != "0"
+    {
+        let store = ingress.store.clone();
+        let kind_owned = k.to_owned();
+        let aliases_for_resolve = aliases.clone();
+        let target_cmi = eff_cid.clone();
+        if let Ok(Ok(Some(resolved))) = tokio::task::spawn_blocking(move || {
+            store.resolve_msg_id_many(&kind_owned, &aliases_for_resolve, &target_cmi)
+        })
+        .await
+        {
+            let resolved = resolved.trim().to_owned();
+            if !resolved.is_empty() && resolved != "0" && resolved != eff_cid {
+                eff_gid = resolved;
+            }
+        }
+    }
     if eff_gid.is_empty()
+        || eff_gid == "0"
         || eff_gid == eff_cid
         || eff_cid.is_empty()
         || m["raw"]["msgType"].is_null()
@@ -1641,16 +1908,24 @@ async fn execute_mobile(
                         }
                     }
                 }
-                let server_mid = crate::zalo::cursor::text(&found["raw"]["msgId"]).trim().to_owned();
+                let server_mid = [
+                    &found["raw"]["msgId"],
+                    &found["raw"]["globalMsgId"],
+                    &found["raw"]["gmi"],
+                    &found["global_msg_id"],
+                    &found["id"],
+                ]
+                .into_iter()
+                .map(|v| crate::zalo::cursor::text(v).trim().to_owned())
+                .find(|s| !s.is_empty() && s != "0" && s.as_str() != eff_cid)
+                .unwrap_or_default();
                 if !server_mid.is_empty()
-                    && server_mid != "0"
-                    && server_mid != eff_cid
                     && (eff_gid.is_empty() || eff_gid == "0" || eff_gid == eff_cid)
                 {
                     eff_gid = server_mid;
                 }
-                if let Some(mt) = found["raw"]["msgType"].as_str() {
-                    wire_mt = crate::mobile::chat::wire_server_msg_type(mt);
+                if let Some(mt) = wire_mt_from_raw(&found["raw"], None) {
+                    wire_mt = mt;
                 }
                 if eff_owner.is_empty() || eff_owner == "0" {
                     let s = crate::store::first(&found["raw"], &["uidFrom", "fromUid", "si"]);
@@ -1665,127 +1940,36 @@ async fn execute_mobile(
         wire_mt = 1;
     }
 
-    if mode == "thu_hoi" {
-        let gmi = eff_gid
-            .parse::<i64>()
-            .ok()
-            .filter(|&v| v > 0)
-            .ok_or_else(|| {
-                ExecError::Permanent("Không thu hồi được tin nhắn: thiếu msg_id hợp lệ".into())
-            })?;
-        let mut cmi = eff_cid.parse::<i64>().ok().filter(|&v| v > 0).unwrap_or(0);
-        if cmi <= 0 {
-            cmi = gmi;
-        }
-        let sender_id = if own {
-            session.uid
-        } else {
-            let sid = resolve_mobile_actor_i64(mobile, own_uid, session.uid, &eff_owner);
-            if sid > 0 { sid } else { session.uid }
-        };
-        if sender_id <= 0 {
-            return Err(ExecError::Permanent("sender_id mobile không hợp lệ".into()));
-        }
-        let recall_tid = if !is_group && tid == session.uid && session.send_to_me_id > 0 {
-            session.send_to_me_id
-        } else {
-            tid
-        };
-        mobile
-            .recall_message(is_group, recall_tid, cmi, gmi, wire_mt, sender_id)
-            .await
-            .map(|_| ("thu_hoi", eff_gid, eff_cid))
-            .map_err(|e| map_mobile_exec_err(e, |e| format!("Không thu hồi được tin nhắn: {e}")))
-    } else {
-        if eff_gid.is_empty() && eff_cid.is_empty() {
-            return Err(ExecError::Permanent("Thiếu mã tin nhắn để xoá".into()));
-        }
-        let owner_id = if own || eff_owner.is_empty() || eff_owner == "0" || eff_owner == "me" {
-            if own {
-                session.uid
-            } else if !is_group {
-                tid
-            } else {
-                0
-            }
-        } else {
-            let oid = resolve_mobile_actor_i64(mobile, own_uid, session.uid, &eff_owner);
-            if oid > 0 {
-                oid
-            } else if !is_group {
-                tid
-            } else {
-                0
-            }
-        };
-        if owner_id <= 0 {
-            return Err(ExecError::Permanent(
-                "Không xác định được owner_id mobile để xoá tin nhắn".into(),
-            ));
-        }
-
-        let strategy = match mode {
-            "phia_toi" => mobile
-                .delete_message(is_group, tid, owner_id, &eff_cid, &eff_gid, wire_mt, true)
-                .await
-                .map(|_| "phia_toi")
-                .map_err(|e| map_mobile_exec_err(e, |e| format!("Không xoá được phía tôi: {e}")))?,
-            "hai_phia" => mobile
-                .delete_message(is_group, tid, owner_id, &eff_cid, &eff_gid, wire_mt, false)
-                .await
-                .map(|_| "xoa_moi_nguoi")
-                .map_err(|e| {
-                    map_mobile_exec_err(e, |e| {
-                        format!(
-                            "Không xoá được cho mọi người trong nhóm (cần quyền quản trị): {e}"
-                        )
-                    })
-                })?,
-            _ => {
-                if is_group {
-                    match mobile
-                        .delete_message(is_group, tid, owner_id, &eff_cid, &eff_gid, wire_mt, false)
-                        .await
-                    {
-                        Ok(_) => "xoa_moi_nguoi",
-                        Err(e) => {
-                            let mapped = map_mobile_exec_err(e, |e| e.to_string());
-                            match mapped {
-                                ExecError::NotReady => return Err(ExecError::NotReady),
-                                ExecError::Transient(msg) => return Err(ExecError::Transient(msg)),
-                                ExecError::Permanent(_) => mobile
-                                    .delete_message(
-                                        is_group,
-                                        tid,
-                                        owner_id,
-                                        &eff_cid,
-                                        &eff_gid,
-                                        wire_mt,
-                                        true,
-                                    )
-                                    .await
-                                    .map(|_| "phia_toi")
-                                    .map_err(|e2| {
-                                        map_mobile_exec_err(e2, |e2| {
-                                            format!("Không xoá được phía tôi: {e2}")
-                                        })
-                                    })?,
-                            }
-                        }
-                    }
-                } else {
-                    mobile
-                        .delete_message(is_group, tid, owner_id, &eff_cid, &eff_gid, wire_mt, true)
-                        .await
-                        .map(|_| "phia_toi")
-                        .map_err(|e| {
-                            map_mobile_exec_err(e, |e| format!("Không xoá được phía tôi: {e}"))
-                        })?
+    let ctx = MobileExecCtx {
+        mobile,
+        is_group,
+        tid,
+        session_uid: session.uid,
+        send_to_me_id: session.send_to_me_id,
+        own,
+        own_uid,
+        eff_owner: &eff_owner,
+        eff_gid: &eff_gid,
+        eff_cid: &eff_cid,
+        wire_mt,
+    };
+    let strategy = match mode {
+        "thu_hoi" => run_mobile_recall(&ctx).await?,
+        "phia_toi" => run_mobile_delete(&ctx, true).await?,
+        "hai_phia" => run_mobile_delete(&ctx, false).await?,
+        _ => {
+            if is_group {
+                match run_mobile_delete(&ctx, false).await {
+                    Ok(s) => s,
+                    Err(ExecError::Permanent(_)) => run_mobile_delete(&ctx, true).await?,
+                    Err(e) => return Err(e),
                 }
+            } else {
+                run_mobile_delete(&ctx, true).await?
             }
-        };
-        Ok((strategy, eff_gid, eff_cid))
-    }
+        }
+    };
+    Ok((strategy, eff_gid, eff_cid))
 }
 
 #[cfg(test)]
@@ -1824,23 +2008,44 @@ async fn execute_with_target(
     let ids = json!({"msgId": eff_gid, "cliMsgId": eff_cid});
     let store = ingress.store.clone();
     let k2 = k.to_owned();
+    let mode2 = mode.to_owned();
     let (event_thread, threads) = target.resolve_thread_aliases(k, t);
-    let changed = tokio::task::spawn_blocking(move || {
-        store.change_message_many(&k2, &threads, &ids, is_delete)
+    let event_thread_q = event_thread.clone();
+    let deleted_at = crate::auth::now();
+    let (changed, keep) = tokio::task::spawn_blocking(move || {
+        let keep = store.ralo_auto_delete_keep_many(&k2, &event_thread_q, &threads)?;
+        let changed = if keep {
+            store.mark_ralo_deleted_many(&k2, &threads, &ids, deleted_at, &mode2, strategy)?
+        } else {
+            store.change_message_many(&k2, &threads, &ids, is_delete)?
+        };
+        Ok::<_, crate::store::Error>((changed, keep))
     })
     .await
     .map_err(|e| ExecError::Transient(e.to_string()))?
     .map_err(|e| ExecError::Transient(e.to_string()))?;
-    ingress.events.publish_for(
-        &own_uid,
+    let sse = if keep {
+        json!({
+            "type": "delete",
+            "thread_type": k,
+            "thread_id": event_thread,
+            "msg_ids": changed,
+            "kept": true,
+            "ralo_deleted": true,
+            "mode": mode,
+            "result": strategy,
+            "at": deleted_at,
+        })
+    } else {
         json!({
             "type": if is_delete { "delete" } else { "recall" },
             "thread_type": k,
             "thread_id": event_thread,
             "msg_ids": changed,
-            "at": crate::auth::now(),
-        }),
-    );
+            "at": deleted_at,
+        })
+    };
+    ingress.events.publish_for(&own_uid, sse);
     Ok(strategy.into())
 }
 
@@ -1906,12 +2111,16 @@ mod tests {
             assert_eq!(p["scope"], exp_scope, "{mode}/{kind}/{own}");
             assert_eq!(p["strategy"], exp_strategy, "{mode}/{kind}/{own}");
             assert_eq!(p["two_sided"], exp_two_sided, "{mode}/{kind}/{own}");
-            assert!(
-                p["summary"].as_str().is_some_and(|s| !s.is_empty()),
-                "{mode}/{kind}/{own}"
-            );
+            let sum = p["summary"].as_str().unwrap();
+            assert!(!sum.is_empty(), "{mode}/{kind}/{own}");
+            assert!(!sum.to_ascii_lowercase().contains("zalo"), "{mode}/{kind}/{own}: {sum}");
         }
 
+        for m in ["auto", "hai_phia", "phia_toi", "thu_hoi"] {
+            let text = preview(m).to_ascii_lowercase();
+            assert!(!text.contains("zalo"), "{m}");
+            assert!(!text.contains("quản trị"), "{m}");
+        }
         assert!(!preview("auto").to_ascii_lowercase().contains("thu hồi"));
         assert!(!preview("hai_phia").to_ascii_lowercase().contains("thu hồi"));
         assert!(!preview("phia_toi").to_ascii_lowercase().contains("thu hồi"));
@@ -2523,8 +2732,11 @@ mod tests {
                 assert!(summary.contains("1.234"), "{summary}");
                 assert!(summary.contains("1 giờ"), "{summary}");
                 if kind == "user" && mode == "hai_phia" {
-                    assert_eq!(exp_giu, 1234u64);
+                    assert_eq!(exp_giu, 1234_u64);
                     assert!(summary.contains("giữ nguyên"), "{summary}");
+                }
+                if kind == "group" && mode == "hai_phia" {
+                    assert_eq!(exp_co_the, 1234_u64);
                 }
                 if mode == "thu_hoi" {
                     assert_eq!(exp_thu_hoi, 1200u64);
@@ -2542,8 +2754,8 @@ mod tests {
             crate::store::DeletionCandidateCounts {
                 total: 5u64,
                 own_within_24h: 0u64,
-                own_over_24h: 2u64,
-                other: 3u64,
+                own_over_24h: 0u64,
+                other: 5u64,
             },
         );
         assert_eq!(all_kept["giu_nguyen"], 5u64);
@@ -2861,13 +3073,122 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn error_formatting_helpers() {
+        assert_eq!(
+            pc_server_error_code(&Error::Crypto(CryptoError::Inner(Some(-219)))),
+            Some(-219)
+        );
+        assert_eq!(
+            pc_server_error_code(&Error::Crypto(CryptoError::Outer(Some(114)))),
+            Some(114)
+        );
+        assert_eq!(pc_server_error_code(&Error::LoggedOut), None);
+        assert_eq!(
+            mobile_server_error_code(&crate::mobile::login::MobileError::Server {
+                code: -105,
+                message: "nope".into(),
+            }),
+            Some(-105)
+        );
+        assert_eq!(
+            mobile_server_error_code(&crate::mobile::login::MobileError::Timeout("t".into())),
+            None
+        );
+
+        let r105 = format_recall_error(Some(-105), "inner error_code=-105");
+        assert!(r105.contains("phía người nhận không hỗ trợ thu hồi (mã -105)"), "{r105}");
+        let rexp = format_recall_error(Some(120), "undo_time exceeded");
+        assert!(rexp.contains("đã quá hạn thu hồi của máy chủ (mã 120)"), "{rexp}");
+        let rexp_none = format_recall_error(None, "Quá hạn thu hồi");
+        assert_eq!(rexp_none, "Không thu hồi được tin nhắn: Quá hạn thu hồi");
+        let r_timeout_none = format_recall_error(None, "operation timed out");
+        assert_eq!(
+            r_timeout_none,
+            "Không thu hồi được tin nhắn: operation timed out"
+        );
+        assert!(!r_timeout_none.contains("quá hạn"), "{r_timeout_none}");
+        let r_time_word = format_recall_error(Some(120), "Recall timeout exceeded");
+        assert_eq!(
+            r_time_word,
+            "Không thu hồi được tin nhắn: máy chủ từ chối (mã 120): Recall timeout exceeded"
+        );
+        let r219_exp = format_recall_error(Some(-219), "expire");
+        assert_eq!(
+            r219_exp,
+            "Không thu hồi được tin nhắn: dữ liệu gửi lên không hợp lệ (mã -219): expire"
+        );
+        let r219 = format_recall_error(Some(-219), "inner error_code=-219");
+        assert!(r219.contains("dữ liệu gửi lên không hợp lệ (mã -219)"), "{r219}");
+        let r114 = format_recall_error(Some(114), "inner error_code=114");
+        assert!(r114.contains("máy chủ từ chối (mã 114)"), "{r114}");
+        assert_eq!(
+            format_recall_error(None, "network"),
+            "Không thu hồi được tin nhắn: network"
+        );
+
+        let a219 = format_admin_delete_error(Some(-219), "inner error_code=-219");
+        assert!(
+            a219.contains("dữ liệu tin nhắn không hợp lệ hoặc máy chủ từ chối (mã -219)"),
+            "{a219}"
+        );
+        assert!(!a219.contains("quyền quản trị"), "{a219}");
+        let a219_exp = format_admin_delete_error(Some(-219), "expire");
+        assert!(
+            a219_exp.contains("dữ liệu tin nhắn không hợp lệ hoặc máy chủ từ chối (mã -219)"),
+            "{a219_exp}"
+        );
+        let a114 = format_admin_delete_error(Some(114), "inner error_code=114");
+        assert!(a114.contains("không đủ quyền quản trị (mã 114)"), "{a114}");
+        let a_perm = format_admin_delete_error(Some(1), "permission denied");
+        assert!(a_perm.contains("không đủ quyền quản trị (mã 1)"), "{a_perm}");
+        let a_exp = format_admin_delete_error(Some(2), "delete time_limit");
+        assert!(
+            a_exp.contains("đã quá hạn xoá cho mọi người của máy chủ (mã 2)"),
+            "{a_exp}"
+        );
+        let a_timeout_none = format_admin_delete_error(None, "operation timed out");
+        assert_eq!(
+            a_timeout_none,
+            "Không xoá được cho mọi người trong nhóm: operation timed out"
+        );
+        assert!(!a_timeout_none.contains("quá hạn"), "{a_timeout_none}");
+        let a_other = format_admin_delete_error(Some(99), "unknown");
+        assert!(a_other.contains("máy chủ từ chối (mã 99)"), "{a_other}");
+        assert!(!a_other.contains("quyền quản trị"), "{a_other}");
+        assert_eq!(
+            format_admin_delete_error(None, "other"),
+            "Không xoá được cho mọi người trong nhóm: other"
+        );
+
+        assert_eq!(
+            format_only_me_error(Some(500), "fail"),
+            "Không xoá được phía tôi (mã 500): fail"
+        );
+        assert_eq!(
+            format_only_me_error(None, "fail"),
+            "Không xoá được phía tôi: fail"
+        );
+
+        assert_eq!(
+            wire_mt_from_raw(&json!({"msgType": "chat.photo"}), None),
+            Some(32)
+        );
+        assert_eq!(wire_mt_from_raw(&json!({"msgType": 36}), None), Some(36));
+        assert_eq!(
+            wire_mt_from_raw(&json!({"msgType": 0}), Some("sticker")),
+            Some(36)
+        );
+        assert_eq!(wire_mt_from_raw(&json!({}), None), None);
+    }
+
     #[tokio::test]
     async fn execute_matrix_success_cases() {
         let h = Harness::new().await;
         let cases: [(&str, bool, &str, Vec<(axum::http::StatusCode, Value)>, &[(&str, Option<i64>)], &str, bool, &str); 14] = [
             ("group", true, "auto", vec![], &[("/api/group/deletemsg", Some(0))], "xoa_moi_nguoi", true, "delete"),
             ("group", false, "auto", vec![], &[("/api/group/deletemsg", Some(0))], "xoa_moi_nguoi", true, "delete"),
-            ("group", true, "auto", vec![inner_error_reply(114)], &[("/api/group/deletemsg", Some(0)), ("/api/group/deletemsg", Some(1))], "phia_toi", true, "delete"),
+            ("group", true, "auto", vec![inner_error_reply(-219)], &[("/api/group/deletemsg", Some(0)), ("/api/group/deletemsg", Some(1))], "phia_toi", true, "delete"),
             ("group", false, "auto", vec![inner_error_reply(114)], &[("/api/group/deletemsg", Some(0)), ("/api/group/deletemsg", Some(1))], "phia_toi", true, "delete"),
             ("user", true, "auto", vec![], &[("/api/message/delete", Some(1))], "phia_toi", true, "delete"),
             ("user", false, "auto", vec![], &[("/api/message/delete", Some(1))], "phia_toi", true, "delete"),
@@ -2949,15 +3270,18 @@ mod tests {
     #[tokio::test]
     async fn execute_matrix_refusals_zero_call_guards_and_retry_errors() {
         let h = Harness::new().await;
-        let permanent_cases: [(&str, bool, &str, Vec<(axum::http::StatusCode, Value)>, &[(&str, i64)], &str, bool); 8] = [
+        let permanent_cases: [(&str, bool, &str, Vec<(axum::http::StatusCode, Value)>, &[(&str, i64)], &str, bool); 11] = [
             ("user", true, "hai_phia", vec![], &[], "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi", true),
             ("user", false, "hai_phia", vec![], &[], "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi", true),
-            ("group", true, "hai_phia", vec![inner_error_reply(114)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm (cần quyền quản trị): ", false),
-            ("group", false, "hai_phia", vec![inner_error_reply(114)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm (cần quyền quản trị): ", false),
+            ("group", true, "hai_phia", vec![inner_error_reply(114)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm: không đủ quyền quản trị (mã 114): ", false),
+            ("group", false, "hai_phia", vec![inner_error_reply(114)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm: không đủ quyền quản trị (mã 114): ", false),
+            ("group", true, "hai_phia", vec![inner_error_reply(-219)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm: dữ liệu tin nhắn không hợp lệ hoặc máy chủ từ chối (mã -219): ", false),
+            ("group", false, "hai_phia", vec![inner_error_reply(-219)], &[("/api/group/deletemsg", 0)], "Không xoá được cho mọi người trong nhóm: dữ liệu tin nhắn không hợp lệ hoặc máy chủ từ chối (mã -219): ", false),
             ("group", false, "thu_hoi", vec![], &[], "Chỉ thu hồi được tin của bạn", true),
             ("user", false, "thu_hoi", vec![], &[], "Chỉ thu hồi được tin của bạn", true),
-            ("group", true, "thu_hoi", vec![inner_error_reply(114)], &[("/api/group/undomsg", -1)], "Không thu hồi được tin nhắn: ", false),
-            ("user", true, "thu_hoi", vec![inner_error_reply(114)], &[("/api/message/undo", -1)], "Không thu hồi được tin nhắn: ", false),
+            ("group", true, "thu_hoi", vec![inner_error_reply(114)], &[("/api/group/undomsg", -1)], "Không thu hồi được tin nhắn: máy chủ từ chối (mã 114): ", false),
+            ("user", true, "thu_hoi", vec![inner_error_reply(-105)], &[("/api/message/undo", -1)], "Không thu hồi được tin nhắn: phía người nhận không hỗ trợ thu hồi (mã -105): ", false),
+            ("user", true, "thu_hoi", vec![inner_error_reply(-219)], &[("/api/message/undo", -1)], "Không thu hồi được tin nhắn: dữ liệu gửi lên không hợp lệ (mã -219): ", false),
         ];
 
         for (idx, (kind, own, mode, replies, expected_calls, expected_err, exact_err)) in
@@ -3009,6 +3333,9 @@ mod tests {
                 assert_eq!(res_str, expected_err, "perm case {idx}");
             } else {
                 assert!(res_str.starts_with(expected_err), "perm case {idx}: {res_str}");
+            }
+            if expected_err.contains("-219") {
+                assert!(!res_str.contains("quản trị"), "perm case {idx}: {res_str}");
             }
 
             let hist = h.ingress.store.history(kind, &thread, 10, 0, None).unwrap().0;
@@ -3080,5 +3407,154 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn execute_keep_archive_matrix_and_isolation() {
+        let h = Harness::new().await;
+        let keep_cases: [(&str, bool, &str, Vec<(axum::http::StatusCode, Value)>, &str); 5] = [
+            ("user", true, "phia_toi", vec![], "phia_toi"),
+            ("group", false, "hai_phia", vec![], "xoa_moi_nguoi"),
+            ("group", true, "thu_hoi", vec![], "thu_hoi"),
+            ("user", true, "thu_hoi", vec![], "thu_hoi"),
+            ("group", true, "auto", vec![inner_error_reply(114)], "phia_toi"),
+        ];
+
+        for (idx, (kind, own, mode, replies, expected_result)) in keep_cases.into_iter().enumerate() {
+            let thread = format!("keep-t-{idx}");
+            let mid = format!("km-{idx}");
+            let cid = format!("{}", 4000 + idx);
+            let msg = test_msg(&mid, &cid, own);
+            h.ingress.store.record(kind, &thread, &msg).unwrap();
+            h.ingress
+                .store
+                .set_ralo_auto_delete_keep(kind, &thread, true, 100.0_f64)
+                .unwrap();
+
+            {
+                let mut q = h.fake_state.replies.lock().unwrap();
+                q.clear();
+                q.extend(replies);
+            }
+            h.fake_state.calls.lock().unwrap().clear();
+            let sub = h.ingress.events.subscribe(Some("fake-own".into())).unwrap();
+
+            let job = h
+                .scheduler
+                .add_for_own(kind, &thread, msg, 0.0_f64, mode, own)
+                .unwrap();
+            h.scheduler.tick(&h.chat, &h.ingress).await.unwrap();
+
+            let snap = h.scheduler.list();
+            let saved = snap["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["id"] == job["id"])
+                .unwrap();
+            assert_eq!(saved["status"], "done", "keep case {idx}");
+            assert_eq!(saved["result"], expected_result, "keep case {idx}");
+
+            // Default history hides the kept archive message.
+            assert!(
+                h.ingress.store.history(kind, &thread, 10, 0, None).unwrap().0.is_empty(),
+                "keep case {idx} must hide from default history"
+            );
+
+            // Split visibility & include_expired=true both expose the preserved original message.
+            let vis = crate::store::ExpiredVisibility {
+                include_server_ttl: false,
+                include_ralo_deleted: true,
+            };
+            let kept_hist = h
+                .ingress
+                .store
+                .history_with_visibility(kind, &thread, 10, 0, None, vis)
+                .unwrap()
+                .0;
+            assert_eq!(kept_hist.len(), 1, "keep case {idx}");
+            assert_eq!(kept_hist[0]["id"], mid, "keep case {idx}");
+            assert_eq!(kept_hist[0]["text"], "noi dung thu", "keep case {idx}");
+            assert_ne!(kept_hist[0]["recalled"], true, "keep case {idx}");
+            assert_eq!(kept_hist[0]["ralo_deleted"], true, "keep case {idx}");
+            assert_eq!(kept_hist[0]["ralo_deleted_mode"], mode, "keep case {idx}");
+            assert_eq!(kept_hist[0]["ralo_deleted_result"], expected_result, "keep case {idx}");
+            assert!(
+                kept_hist[0]["ralo_deleted_at"].as_f64().is_some_and(|t| t > 0.0_f64),
+                "keep case {idx}"
+            );
+
+            let inc_hist = h
+                .ingress
+                .store
+                .history_with_options(kind, &thread, 10, 0, None, true)
+                .unwrap()
+                .0;
+            assert_eq!(inc_hist.len(), 1, "keep case {idx}");
+            assert_eq!(inc_hist[0]["ralo_deleted"], true, "keep case {idx}");
+
+            // SSE payload includes kept archive metadata and uses type="delete" even for thu_hoi.
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(1), sub.next())
+                .await
+                .unwrap();
+            assert_eq!(ev["type"], "delete", "keep case {idx}");
+            assert_eq!(ev["thread_type"], kind, "keep case {idx}");
+            assert_eq!(ev["thread_id"], thread, "keep case {idx}");
+            assert_eq!(ev["msg_ids"], json!([mid]), "keep case {idx}");
+            assert_eq!(ev["kept"], true, "keep case {idx}");
+            assert_eq!(ev["ralo_deleted"], true, "keep case {idx}");
+            assert_eq!(ev["mode"], mode, "keep case {idx}");
+            assert_eq!(ev["result"], expected_result, "keep case {idx}");
+            assert!(ev["at"].as_f64().is_some_and(|t| t > 0.0_f64), "keep case {idx}");
+        }
+
+        // Per-thread isolation: sibling thread without keep=true still deletes physically.
+        let sibling_msg = test_msg("sib-1", "4100", true);
+        h.ingress.store.record("user", "sibling-off", &sibling_msg).unwrap();
+        let sub_sib = h.ingress.events.subscribe(Some("fake-own".into())).unwrap();
+        h.scheduler
+            .add_for_own("user", "sibling-off", sibling_msg, 0.0_f64, "phia_toi", true)
+            .unwrap();
+        h.scheduler.tick(&h.chat, &h.ingress).await.unwrap();
+        assert!(
+            h.ingress
+                .store
+                .history_with_options("user", "sibling-off", 10, 0, None, true)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let ev_sib = tokio::time::timeout(std::time::Duration::from_secs(1), sub_sib.next())
+            .await
+            .unwrap();
+        assert_eq!(ev_sib["type"], "delete");
+        assert!(ev_sib.get("kept").is_none());
+        assert!(ev_sib.get("ralo_deleted").is_none());
+
+        // Per-account isolation: separate harness/account with keep=false on the same thread id deletes normally.
+        let h_other = Harness::new().await;
+        let other_msg = test_msg("other-1", "4200", true);
+        h_other.ingress.store.record("user", "keep-t-0", &other_msg).unwrap();
+        assert!(!h_other.ingress.store.ralo_auto_delete_keep("user", "keep-t-0").unwrap());
+        let sub_other = h_other.ingress.events.subscribe(Some("fake-own".into())).unwrap();
+        h_other
+            .scheduler
+            .add_for_own("user", "keep-t-0", other_msg, 0.0_f64, "thu_hoi", true)
+            .unwrap();
+        h_other.scheduler.tick(&h_other.chat, &h_other.ingress).await.unwrap();
+        let other_hist = h_other
+            .ingress
+            .store
+            .history_with_options("user", "keep-t-0", 10, 0, None, true)
+            .unwrap()
+            .0;
+        assert_eq!(other_hist.len(), 1);
+        assert_eq!(other_hist[0]["recalled"], true);
+        assert!(other_hist[0].get("ralo_deleted").is_none());
+        let ev_other = tokio::time::timeout(std::time::Duration::from_secs(1), sub_other.next())
+            .await
+            .unwrap();
+        assert_eq!(ev_other["type"], "recall");
+        assert!(ev_other.get("kept").is_none());
     }
 }

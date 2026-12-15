@@ -43,6 +43,17 @@
     mau_thanh_tieu_de_khong_hop_le: "Màu thanh tiêu đề của chủ đề không hợp lệ.",
     khong_tai_duoc_hinh_nen_zalo: "Không tải được bộ hình nền có sẵn từ Zalo.",
     dia_chi_anh_chu_de_khong_duoc_phep: "Địa chỉ ảnh hình nền không thuộc máy chủ Zalo.",
+    chinh_sach_tin_het_han_khong_hop_le: "Tuỳ chọn xử lý tin hết hạn không hợp lệ.",
+    khong_luu_duoc_chinh_sach_tin_het_han: "Không lưu được cài đặt xử lý tin hết hạn trên máy chủ.",
+    da_gui_nhung_chua_dat_duoc_lich: "Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo.",
+    giu_ban_luu_khong_hop_le: "Giá trị giữ bản lưu khi tự xoá phải là bật hoặc tắt.",
+    thieu_so_dien_thoai: "Hãy nhập số điện thoại.",
+    so_dien_thoai_khong_hop_le: "Hãy nhập số điện thoại.",
+    qua_han_tai_cloud: "Hết thời gian chờ tải lịch sử Cloud từ máy chủ. Vui lòng thử lại.",
+    loi_may_chu_cloud: "Máy chủ Cloud báo lỗi khi tải lịch sử tin nhắn. Vui lòng thử lại.",
+    loi_giai_ma_cloud: "Không giải mã được dữ liệu lịch sử Cloud từ máy chủ.",
+    loi_tai_lich_su_cloud: "Không tải được lịch sử Cloud từ máy chủ. Vui lòng thử lại.",
+    phien_dien_thoai_chua_san_sang: "Phiên Điện thoại chưa sẵn sàng. Vui lòng đăng nhập lại.",
   });
   const BARE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
   const HAS_VI_ACCENT_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/;

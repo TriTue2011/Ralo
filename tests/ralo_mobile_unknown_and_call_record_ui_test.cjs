@@ -562,7 +562,8 @@ test("3. Nhật ký cuộc gọi thoại nhỡ, video nhỡ và video đã nghe 
   assert.equal(built[2].classList.contains("sysmsg"), true);
   assert.equal(built[2].classList.contains("missed"), false);
   assert.equal(built[2].querySelector(".sysico svg").getAttribute("data-i"), "video");
-  assert.ok(built[2].textContent.includes("Cuộc gọi video · 1:05"));
+  assert.equal(built[2].querySelector(".call-card-title").textContent, "Cuộc gọi video đến");
+  assert.ok(built[2].querySelector(".call-card-sub").textContent.includes("1 phút 5 giây"));
 
   hooks.renderMsgs();
   const msgsEl = byId.get("msgs");

@@ -60,6 +60,7 @@ pub(super) async fn retry_sync(State(app): State<Arc<App>>, request: Request) ->
                 .into_response();
         }
         account.mobile.resume();
+        account.start_mobile_local_workers();
         return match account.mobile.ensure_connected().await {
             Ok(()) => Json(json!({"ok": true, "sync": "running", "sync_error": ""})).into_response(),
             Err(crate::mobile::login::MobileError::SessionExpired { message, .. }) => Json(json!({

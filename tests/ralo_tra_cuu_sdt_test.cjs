@@ -1,9 +1,10 @@
 // Tra cứu bạn bè theo số điện thoại (RALO-TRIEN-KHAI-1-12):
 // 1. phoneLookupProfile trích uid/tên/avatar từ đủ hình dạng hồ sơ trả về.
 // 2. lookupPhoneByNumber gọi đúng /api/svc/get_user_by_phone, nhận 429 giới hạn 312/313,
-//    không gọi mạng khi thiếu số.
-// 3. Trang Bạn bè hiện thẻ tra cứu (trang Nhóm thì không); bấm Tra cứu hiện hồ sơ,
-//    gặp 429 hiện thông báo giới hạn + nút tắt nhắc giới hạn.
+//    không gọi mạng khi thiếu số hoặc số không hợp lệ.
+// 3. Trang Bạn bè dùng chung một ô tìm (#contacts-search-input), hiện thẻ tra cứu
+//    (#phone-lookup-card) và nút #phone-lookup-trigger khi nhập SĐT hợp lệ (trang Nhóm thì không);
+//    bấm nút mới gọi tra cứu, gặp 429 hiện thông báo giới hạn + nút tắt nhắc giới hạn.
 // Khung mock DOM/sandbox sao theo tests/p0_webui_test.cjs (cùng app.js thật chạy trong VM).
 "use strict";
 
@@ -338,6 +339,10 @@ test("2. lookupPhoneByNumber gọi đúng action, nhận 429 giới hạn, khôn
   assert.deepEqual(plain(empty), { ok: false, error: "thieu_so_dien_thoai" });
   assert.equal(phoneCalls().length, 1, "thiếu số thì không gọi mạng");
 
+  const invalid = await hook.lookupPhoneByNumber("Nguyễn Thử");
+  assert.deepEqual(plain(invalid), { ok: false, error: "so_dien_thoai_khong_hop_le" });
+  assert.equal(phoneCalls().length, 1, "nhập tên không phải SĐT thì không gọi mạng");
+
   const limited = makeFetchRouter([
     ["/api/svc/get_user_by_phone", { status: 429, body: { error: "tim_kiem_sdt_bi_gioi_han", retry_after_seconds: 60 } }],
   ]);
@@ -366,22 +371,35 @@ async function renderFriendsPage(fetchImpl, friends = []) {
   return env;
 }
 
-test("3. Trang Bạn bè hiện thẻ tra cứu; bấm Tra cứu hiện hồ sơ + Sao chép UID", async () => {
+async function typeContactQuery(box, val) {
+  const input = findIn(box, (n) => n.tagName === "INPUT" && (n.id === "contacts-search-input" || n.type === "search"));
+  assert.ok(input, "phải có ô tìm duy nhất #contacts-search-input (type=search)");
+  input.value = val;
+  for (const fn of input.listeners.input || []) fn({ target: input });
+  await flushAll();
+  return findIn(box, (n) => n.tagName === "INPUT" && (n.id === "contacts-search-input" || n.type === "search"));
+}
+
+test("3. Trang Bạn bè gõ SĐT vào ô tìm hiện thẻ tra cứu; bấm Tìm theo số hiện hồ sơ + Sao chép UID", async () => {
   const router = makeFetchRouter([
     ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
   ]);
-  const { hook, getEl } = await renderFriendsPage(router.fetchImpl);
+  const { getEl } = await renderFriendsPage(router.fetchImpl);
   const box = getEl("contacts-page");
-  const card = findIn(box, (n) => n.id === "phone-lookup-card");
-  assert.ok(card, "trang Bạn bè phải có thẻ tra cứu theo SĐT");
-  assert.ok(collectText(card).includes("Tra cứu theo số điện thoại"));
-  const input = findIn(card, (n) => n.tagName === "INPUT" && String(n.placeholder || "").includes("Số điện thoại"));
-  assert.ok(input, "thẻ phải có ô nhập số điện thoại");
-  const btn = findButton(card, "Tra cứu");
-  assert.ok(btn, "thẻ phải có nút Tra cứu");
+  assert.equal(findIn(box, (n) => n.id === "phone-lookup-card"), null, "chưa nhập SĐT thì chưa hiện thẻ tra cứu");
+  assert.equal(findIn(box, (n) => n.id === "phone-lookup-input"), null, "không còn ô nhập SĐT riêng");
+  assert.equal(collectText(box).includes("Tra cứu theo số điện thoại"), false, "không còn tiêu đề Tra cứu theo số điện thoại");
+  assert.equal(findButton(box, "Thêm bạn bằng số điện thoại"), null, "không còn nút Thêm bạn bằng số điện thoại");
 
-  input.value = "0901234567";
-  btn.click();
+  await typeContactQuery(box, "0901234567");
+  const card = findIn(box, (n) => n.id === "phone-lookup-card");
+  assert.ok(card, "trang Bạn bè khi nhập SĐT hợp lệ phải có #phone-lookup-card");
+  const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger, "thẻ phải có nút #phone-lookup-trigger");
+  assert.ok(collectText(trigger).includes("Tìm theo số 0901234567"), collectText(trigger));
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 0, "chưa bấm nút thì chưa gọi mạng");
+
+  trigger.click();
   await flushAll();
   const text = collectText(card);
   assert.ok(text.includes("Bạn Mẫu"), text);
@@ -391,17 +409,19 @@ test("3. Trang Bạn bè hiện thẻ tra cứu; bấm Tra cứu hiện hồ sơ
   assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 1);
 });
 
-test("4. Số đã là bạn thì có nút Nhắn tin; trang Nhóm không có thẻ tra cứu", async () => {
+test("4. Số đã là bạn thì có nút Nhắn tin; trang Nhóm không có thẻ tra cứu dù có SĐT", async () => {
   const router = makeFetchRouter([
     ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
   ]);
   const friend = { id: "123", type: "user", name: "Bạn Mẫu", avatar: "" };
   const env = await renderFriendsPage(router.fetchImpl, [friend]);
-  const card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  const box = env.getEl("contacts-page");
+  await typeContactQuery(box, "0901234567");
+  const card = findIn(box, (n) => n.id === "phone-lookup-card");
   assert.ok(card);
-  const input = findIn(card, (n) => n.tagName === "INPUT" && String(n.placeholder || "").includes("Số điện thoại"));
-  input.value = "0901234567";
-  findButton(card, "Tra cứu").click();
+  const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0901234567"));
+  trigger.click();
   await flushAll();
   assert.ok(findButton(card, "Nhắn tin"), "số đã là bạn thì có nút Nhắn tin");
 
@@ -409,7 +429,7 @@ test("4. Số đã là bạn thì có nút Nhắn tin; trang Nhóm không có th
   groupsEnv.hook.S.cmenu = "groups";
   groupsEnv.hook.S.friends = [friend];
   groupsEnv.hook.S.groups = [];
-  groupsEnv.hook.S.q = "";
+  groupsEnv.hook.S.q = "0901234567";
   groupsEnv.hook.S.csort = "az";
   groupsEnv.hook.S.contactsErr = "";
   await groupsEnv.hook.renderContactsPage();
@@ -422,15 +442,18 @@ test("5. Gặp 429 thì hiện thông báo giới hạn + nút tắt nhắc gi�
     ["/api/svc/get_user_by_phone", { status: 429, body: { error: "tim_kiem_sdt_bi_gioi_han", retry_after_seconds: 60 } }],
     ["/api/svc/disable_limit_search_phone_reminder", { status: 200, body: { ok: true, action: "disable_limit_search_phone_reminder", data: {} } }],
   ]);
-  const { hook, getEl } = await renderFriendsPage(router.fetchImpl);
-  const card = findIn(getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
+  const { getEl } = await renderFriendsPage(router.fetchImpl);
+  const box = getEl("contacts-page");
+  await typeContactQuery(box, "0901234567");
+  const card = findIn(box, (n) => n.id === "phone-lookup-card");
   assert.ok(card);
-  const input = findIn(card, (n) => n.tagName === "INPUT" && String(n.placeholder || "").includes("Số điện thoại"));
-  input.value = "0901234567";
-  findButton(card, "Tra cứu").click();
+  const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0901234567"));
+  trigger.click();
   await flushAll();
   const text = collectText(card);
-  assert.ok(text.includes("vượt giới hạn tra cứu"), text);
+  assert.ok(text.includes("Đã vượt giới hạn tra cứu theo số điện thoại (máy chủ giới hạn 312/313)"), text);
+  assert.equal(/zalo/i.test(text), false, text);
   assert.ok(text.includes("1 phút"), text);
   const offBtn = findButton(card, "Tắt nhắc giới hạn tìm kiếm");
   assert.ok(offBtn, "phải có nút tắt nhắc giới hạn khi gặp 429");
@@ -496,10 +519,12 @@ test("6. phoneLookupProfile hỗ trợ khóa snake_case, lọc bizPkg rỗng và
       }],
     ]);
     const { getEl } = await renderFriendsPage(router.fetchImpl);
-    const card = findIn(getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-    const input = findIn(card, (n) => n.tagName === "INPUT");
-    input.value = "0901234567";
-    findButton(card, "Tra cứu").click();
+    const box = getEl("contacts-page");
+    await typeContactQuery(box, "0901234567");
+    const card = findIn(box, (n) => n.id === "phone-lookup-card");
+    const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+    assert.ok(trigger);
+    trigger.click();
     await flushAll();
     const toggle = findIn(card, (n) => n.role === "button" && String(n.className || "").includes("cname"));
     assert.ok(toggle, "phải có dòng kết quả để mở rộng");
@@ -512,7 +537,7 @@ test("6. phoneLookupProfile hỗ trợ khóa snake_case, lọc bizPkg rỗng và
   }
 });
 
-test("7. Kết quả tra cứu và ô SĐT giữ nguyên qua renderContactsPage/refreshPeople, chỉ xóa khi xóa input hoặc tra số khác", async () => {
+test("7. Kết quả tra cứu và ô tìm giữ nguyên qua renderContactsPage/refreshPeople, chỉ xóa khi xóa input hoặc tra số khác", async () => {
   let reqIdx = 0;
   const router = makeFetchRouter([
     ["/api/svc/get_user_by_phone", () => {
@@ -529,10 +554,12 @@ test("7. Kết quả tra cứu và ô SĐT giữ nguyên qua renderContactsPage/
   const env = await renderFriendsPage(router.fetchImpl);
   env.hook.S.tab = "contacts";
 
-  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-  let input = findIn(card, (n) => n.tagName === "INPUT");
-  input.value = "0901234567";
-  findButton(card, "Tra cứu").click();
+  const box = env.getEl("contacts-page");
+  await typeContactQuery(box, "0901234567");
+  let card = findIn(box, (n) => n.id === "phone-lookup-card");
+  let trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0901234567"));
+  trigger.click();
   await flushAll();
   assert.ok(collectText(card).includes("Bạn Mẫu"));
 
@@ -542,25 +569,34 @@ test("7. Kết quả tra cứu và ô SĐT giữ nguyên qua renderContactsPage/
   env.hook.refreshPeople();
   await flushAll();
 
-  card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-  input = findIn(card, (n) => n.tagName === "INPUT");
-  assert.equal(input.value, "0901234567", "ô nhập SĐT không được bị xóa khi render lại");
+  card = findIn(box, (n) => n.id === "phone-lookup-card");
+  let input = findIn(box, (n) => n.tagName === "INPUT" && n.type === "search");
+  assert.equal(input.value, "0901234567", "ô tìm không được bị xóa khi render lại");
   assert.ok(collectText(card).includes("Bạn Mẫu"), "kết quả tra cứu không được biến mất khi render lại");
 
-  // Tra số khác -> thay thế kết quả cũ
-  input.value = "0912345678";
-  findButton(card, "Tra cứu").click();
+  // Gõ số mới nhưng chưa bấm Tìm theo số -> giữ kết quả cũ + resultPhone, chưa gọi lại mạng
+  input = await typeContactQuery(box, "0912345678");
+  card = findIn(box, (n) => n.id === "phone-lookup-card");
+  trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.equal(input.value, "0912345678");
+  assert.equal(env.hook.S.phoneLookup.resultPhone, "0901234567");
+  assert.ok(collectText(card).includes("Bạn Mẫu"), "gõ số mới chưa bấm nút vẫn giữ kết quả cũ");
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 1);
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0912345678"));
+
+  // Bấm Tìm theo số mới -> thay thế kết quả cũ
+  trigger.click();
   await flushAll();
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 2);
   assert.ok(collectText(card).includes("Người Khác"));
   assert.equal(collectText(card).includes("Bạn Mẫu"), false);
 
-  // Người dùng xóa rỗng ô input -> xóa kết quả
-  input.value = "";
-  for (const fn of input.listeners.input || []) fn({ target: input });
-  await flushAll();
+  // Người dùng xóa rỗng ô tìm -> xóa sạch profile, phone, resultPhone và ẩn #phone-lookup-card
+  await typeContactQuery(box, "");
   assert.equal(env.hook.S.phoneLookup.profile, null);
-  assert.equal(collectText(card).includes("Người Khác"), false);
-  assert.equal(findIn(card, (n) => n.id === "phone-lookup-profile"), null);
+  assert.equal(env.hook.S.phoneLookup.phone, "");
+  assert.equal(env.hook.S.phoneLookup.resultPhone, "");
+  assert.equal(findIn(box, (n) => n.id === "phone-lookup-card"), null);
 });
 
 test("8. Bấm dòng kết quả mở thẻ hồ sơ trong trang, hỗ trợ Kết bạn (hủy/xác nhận) và Nhắn tin", async () => {
@@ -584,10 +620,12 @@ test("8. Bấm dòng kết quả mở thẻ hồ sơ trong trang, hỗ trợ K�
   const env = await renderFriendsPage(router.fetchImpl);
   env.hook.S.tab = "contacts";
 
-  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-  const input = findIn(card, (n) => n.tagName === "INPUT");
-  input.value = "0900000001";
-  findButton(card, "Tra cứu").click();
+  const box = env.getEl("contacts-page");
+  await typeContactQuery(box, "0900000001");
+  let card = findIn(box, (n) => n.id === "phone-lookup-card");
+  const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0900000001"));
+  trigger.click();
   await flushAll();
 
   assert.equal(findIn(card, (n) => n.id === "phone-lookup-profile"), null, "chưa bấm dòng thì chưa mở thẻ hồ sơ");
@@ -666,10 +704,12 @@ test("9. formatPhoneDisplay và giao diện hiển thị +84 900 000 001 cho cá
       ["/api/svc/get_user_by_phone", { status: 200, body: PROFILE_BODY }],
     ]);
     const { getEl } = await renderFriendsPage(router.fetchImpl);
-    const card = findIn(getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-    const input = findIn(card, (n) => n.tagName === "INPUT");
-    input.value = v;
-    findButton(card, "Tra cứu").click();
+    const box = getEl("contacts-page");
+    await typeContactQuery(box, v);
+    const card = findIn(box, (n) => n.id === "phone-lookup-card");
+    const trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+    assert.ok(trigger && collectText(trigger).includes("Tìm theo số " + v));
+    trigger.click();
     await flushAll();
 
     const row = findIn(card, (n) => String(n.className || "").includes("phone-lookup-row"));
@@ -682,7 +722,7 @@ test("9. formatPhoneDisplay và giao diện hiển thị +84 900 000 001 cho cá
   }
 });
 
-test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không gắn nhầm SĐT mới vào hồ sơ cũ", async () => {
+test("10. Gõ số mới nhưng chưa bấm Tìm theo số rồi vẽ lại không gắn nhầm SĐT mới vào hồ sơ cũ", async () => {
   let reqIdx = 0;
   const router = makeFetchRouter([
     ["/api/svc/get_user_by_phone", () => {
@@ -699,10 +739,12 @@ test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không g�
   const env = await renderFriendsPage(router.fetchImpl);
   env.hook.S.tab = "contacts";
 
-  let card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-  let input = findIn(card, (n) => n.tagName === "INPUT");
-  input.value = "0901234567";
-  findButton(card, "Tra cứu").click();
+  const box = env.getEl("contacts-page");
+  await typeContactQuery(box, "0901234567");
+  let card = findIn(box, (n) => n.id === "phone-lookup-card");
+  let trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0901234567"));
+  trigger.click();
   await flushAll();
 
   const rowToggle = findIn(card, (n) => n.role === "button" && String(n.className || "").includes("cname"));
@@ -715,22 +757,21 @@ test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không g�
   assert.ok(row && collectText(row).includes("+84 901 234 567"));
   assert.ok(profileCard && collectText(profileCard).includes("+84 901 234 567"));
 
-  // Gõ số mới nhưng chưa bấm Tra cứu
-  input.value = "0900000001";
-  for (const fn of input.listeners.input || []) fn({ target: input });
+  // Gõ số mới nhưng chưa bấm Tìm theo số
+  await typeContactQuery(box, "0900000001");
 
   // Vẽ lại trang danh bạ trước khi tra số mới
   env.hook.refreshPeople();
   await env.hook.renderContactsPage();
   await flushAll();
 
-  card = findIn(env.getEl("contacts-page"), (n) => n.id === "phone-lookup-card");
-  input = findIn(card, (n) => n.tagName === "INPUT");
+  card = findIn(box, (n) => n.id === "phone-lookup-card");
+  const input = findIn(box, (n) => n.tagName === "INPUT" && n.type === "search");
   row = findIn(card, (n) => String(n.className || "").includes("phone-lookup-row"));
   profileCard = findIn(card, (n) => n.id === "phone-lookup-profile");
 
-  assert.equal(input.value, "0900000001", "ô nhập SĐT phải giữ số đang gõ");
-  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 1, "chưa bấm Tra cứu thì không gọi mạng lại");
+  assert.equal(input.value, "0900000001", "ô tìm phải giữ số đang gõ");
+  assert.equal(router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone")).length, 1, "chưa bấm nút thì không gọi mạng lại");
   assert.equal(env.hook.S.phoneLookup.phone, "0900000001");
   assert.equal(env.hook.S.phoneLookup.resultPhone, "0901234567");
   assert.ok(row && collectText(row).includes("Bạn Mẫu"));
@@ -740,8 +781,10 @@ test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không g�
   assert.ok(collectText(profileCard).includes("+84 901 234 567"));
   assert.equal(collectText(profileCard).includes("+84 900 000 001"), false, "thẻ hồ sơ cũ không được hiện SĐT mới");
 
-  // Bấm Tra cứu cho số mới
-  findButton(card, "Tra cứu").click();
+  // Bấm Tìm theo số cho số mới
+  trigger = findIn(card, (n) => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0900000001"));
+  trigger.click();
   await flushAll();
 
   const phoneCalls = router.calls.filter((c) => c.url.includes("/api/svc/get_user_by_phone"));
@@ -752,13 +795,12 @@ test("10. Gõ số mới nhưng chưa bấm Tra cứu rồi vẽ lại không g�
   assert.ok(collectText(card).includes("+84 900 000 001"));
   assert.equal(collectText(card).includes("+84 901 234 567"), false);
 
-  // Xóa rỗng ô nhập -> xóa cả phone và resultPhone
-  input = findIn(card, (n) => n.tagName === "INPUT");
-  input.value = "";
-  for (const fn of input.listeners.input || []) fn({ target: input });
-  await flushAll();
+  // Xóa rỗng ô tìm -> xóa sạch profile, phone, resultPhone và ẩn #phone-lookup-card
+  await typeContactQuery(box, "");
+  assert.equal(env.hook.S.phoneLookup.profile, null);
   assert.equal(env.hook.S.phoneLookup.phone, "");
   assert.equal(env.hook.S.phoneLookup.resultPhone, "");
+  assert.equal(findIn(box, (n) => n.id === "phone-lookup-card"), null);
 });
 
 
@@ -772,9 +814,12 @@ test("11. Business phải hiện tên ngành từ cấu hình đăng nhập, kh�
     ["/api/svc/get_settings", { status: 200, body: { data: { show_online_status: 1, display_seen_status: 1 } } }],
   ]);
   const env = await renderFriendsPage(router.fetchImpl);
-  const card = findIn(env.getEl("contacts-page"), n => n.id === "phone-lookup-card");
-  findIn(card, n => n.tagName === "INPUT").value = "0900000001";
-  findButton(card, "Tra cứu").click(); await flushAll(20);
+  const box = env.getEl("contacts-page");
+  await typeContactQuery(box, "0900000001");
+  const card = findIn(box, n => n.id === "phone-lookup-card");
+  const trigger = findIn(card, n => n.id === "phone-lookup-trigger");
+  assert.ok(trigger && collectText(trigger).includes("Tìm theo số 0900000001"));
+  trigger.click(); await flushAll(20);
   assert.equal(router.calls.some(c => c.url.includes("/api/svc/get_settings")), false, "get_settings chỉ trả cài đặt riêng tư");
   assert.ok(router.calls.some(c => c.url === "/api/status"), "lấy danh mục từ cấu hình đăng nhập đã lọc của gateway");
   assert.ok(collectText(card).includes("Business · Mua sắm & Bán lẻ"));

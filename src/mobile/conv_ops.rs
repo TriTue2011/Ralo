@@ -857,24 +857,21 @@ pub fn update_recent_search_file(
 // 4. HTTP helpers (Google Translate v2 with caller key & ZCloud viewer key)
 // ---------------------------------------------------------------------------
 
-/// Calls Google Translation v2 (`d17.GOOGLE_TRANSLATION`, `g1v.java:5447-5453`) using an explicit caller-supplied `api_key`.
-pub async fn http_post_google_translate(
+/// Calls Google Translation v2 (`d17.GOOGLE_TRANSLATION`, `g1v.java:5447-5453`) across ordered host candidates
+/// using an explicit caller-supplied `api_key`, retrying only on pre-send connection failures.
+pub async fn http_post_google_translate_hosts(
     client: &reqwest::Client,
-    base_url: &str,
+    base_urls: &[String],
     api_key: &str,
     text: &str,
     src: Option<&str>,
     des: &str,
 ) -> Result<Value, MobileError> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() || is_forbidden_web_host(base) {
-        return Err(MobileError::InvalidArgument(format!(
-            "Host không hợp lệ hoặc bị chặn: {base_url}"
-        )));
+    if base_urls.is_empty() {
+        return Err(MobileError::InvalidArgument(
+            "Không có google_translation host hợp lệ".into(),
+        ));
     }
-    let endpoint = format!("{base}/language/translate/v2");
-    let parsed = reqwest::Url::parse_with_params(&endpoint, &[("key", api_key)])
-        .map_err(|e| MobileError::InvalidArgument(format!("URL không hợp lệ: {e}")))?;
     let mut payload = json!({
         "q": text,
         "target": des,
@@ -884,45 +881,85 @@ pub async fn http_post_google_translate(
         payload["source"] = json!(source);
     }
 
-    let resp = client
-        .post(parsed)
-        .header("Accept", "application/json")
-        .header("User-Agent", UA_UX_HTTP)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
+    let mut last_err: Option<MobileError> = None;
+    for base_url in base_urls {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() || is_forbidden_web_host(base) {
+            return Err(MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {base_url}"
+            )));
+        }
+        let endpoint = format!("{base}/language/translate/v2");
+        let parsed = reqwest::Url::parse_with_params(&endpoint, &[("key", api_key)])
+            .map_err(|e| MobileError::InvalidArgument(format!("URL không hợp lệ: {e}")))?;
+
+        let resp = match client
+            .post(parsed)
+            .header("Accept", "application/json")
+            .header("User-Agent", UA_UX_HTTP)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                let pre_send_connect = e.is_connect();
+                let is_timeout = e.is_timeout();
+                let clean = e.without_url();
+                let err = if is_timeout {
+                    MobileError::Timeout(format!(
+                        "HTTP POST timeout on /language/translate/v2: {clean}"
+                    ))
+                } else {
+                    MobileError::Transport(format!(
+                        "HTTP POST failed on /language/translate/v2: {clean}"
+                    ))
+                };
+                if pre_send_connect {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            let is_timeout = e.is_timeout();
             let clean = e.without_url();
-            if clean.is_timeout() {
+            if is_timeout {
                 MobileError::Timeout(format!(
-                    "HTTP POST timeout on /language/translate/v2: {clean}"
+                    "HTTP POST body timeout on /language/translate/v2: {clean}"
                 ))
             } else {
                 MobileError::Transport(format!(
-                    "HTTP POST failed on /language/translate/v2: {clean}"
+                    "HTTP POST body read failed on /language/translate/v2: {clean}"
                 ))
             }
         })?;
-    let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| {
-        let clean = e.without_url();
-        if clean.is_timeout() {
-            MobileError::Timeout(format!(
-                "HTTP POST body timeout on /language/translate/v2: {clean}"
-            ))
-        } else {
-            MobileError::Transport(format!(
-                "HTTP POST body read failed on /language/translate/v2: {clean}"
-            ))
+        if status.as_u16() >= 400 {
+            return Err(MobileError::Transport(format!(
+                "HTTP POST {status} on /language/translate/v2"
+            )));
         }
-    })?;
-    if status.as_u16() >= 400 {
-        return Err(MobileError::Transport(format!(
-            "HTTP POST {status} on /language/translate/v2"
-        )));
+        return serde_json::from_slice(&bytes)
+            .map_err(|e| MobileError::Transport(format!("Phản hồi JSON không hợp lệ: {e}")));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| MobileError::Transport(format!("Phản hồi JSON không hợp lệ: {e}")))
+
+    Err(last_err.unwrap_or_else(|| {
+        MobileError::Transport("HTTP POST failed on /language/translate/v2".into())
+    }))
+}
+
+/// Calls Google Translation v2 (`d17.GOOGLE_TRANSLATION`, `g1v.java:5447-5453`) using an explicit caller-supplied `api_key`.
+pub async fn http_post_google_translate(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    text: &str,
+    src: Option<&str>,
+    des: &str,
+) -> Result<Value, MobileError> {
+    http_post_google_translate_hosts(client, &[base_url.to_owned()], api_key, text, src, des).await
 }
 
 /// Extracts `viewer_key` from ZCloud `/cloudmedia/keys/v1/authenticate` JSON response (`k4v.java:59-65`).
@@ -955,6 +992,17 @@ pub fn extract_viewer_key(val: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
     use super::*;
     use crate::test_support::Fixture;
 
@@ -1374,5 +1422,163 @@ mod tests {
         let cleared = update_recent_search_file(&path, None, None, None, true).unwrap();
         assert_eq!(cleared["version"], 2);
         assert_eq!(cleared["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn http_post_google_translate_hosts_retries_pre_send_connect_error_only() {
+        let client = reqwest::Client::new();
+
+        // Subcase 1: closed primary port -> pre-send connect error falls over to secondary server
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits_srv = secondary_hits.clone();
+        let app = Router::new().route(
+            "/language/translate/v2",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "data": { "translations": [{ "translatedText": "Hello world" }] }
+                    }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, app).await.unwrap();
+        });
+
+        let ok_res = http_post_google_translate_hosts(
+            &client,
+            &[
+                format!("http://{closed_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "fake-key",
+            "Xin chao",
+            Some("vi"),
+            "en",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok_res["data"]["translations"][0]["translatedText"],
+            "Hello world"
+        );
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        // Subcase 2: primary returns HTTP 502 -> Err, no failover to secondary
+        secondary_hits.store(0, Ordering::SeqCst);
+        let primary_502_hits = Arc::new(AtomicUsize::new(0));
+        let primary_502_hits_srv = primary_502_hits.clone();
+        let primary_502_app = Router::new().route(
+            "/language/translate/v2",
+            post(move || {
+                let hits = primary_502_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_502_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_502_addr = primary_502_listener.local_addr().unwrap();
+        let primary_502_handle = tokio::spawn(async move {
+            axum::serve(primary_502_listener, primary_502_app)
+                .await
+                .unwrap();
+        });
+
+        let err_502 = http_post_google_translate_hosts(
+            &client,
+            &[
+                format!("http://{primary_502_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "fake-key",
+            "Xin chao",
+            Some("vi"),
+            "en",
+        )
+        .await;
+        assert!(matches!(err_502, Err(MobileError::Transport(_))));
+        assert_eq!(primary_502_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        // Subcase 3: primary returns incomplete HTTP 200 body -> Err, no failover to secondary
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_srv = primary_hits.clone();
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && buf.len() >= total
+                    {
+                        break;
+                    }
+                }
+                primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        secondary_hits.store(0, Ordering::SeqCst);
+        let err_res = http_post_google_translate_hosts(
+            &client,
+            &[
+                format!("http://{primary_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "fake-key",
+            "Xin chao",
+            Some("vi"),
+            "en",
+        )
+        .await;
+        assert!(err_res.is_err());
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        primary_502_handle.abort();
+        primary_handle.abort();
+        secondary_handle.abort();
     }
 }

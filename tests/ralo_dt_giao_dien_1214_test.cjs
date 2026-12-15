@@ -399,7 +399,7 @@ test("A1. Chế độ Điện thoại: tab feed gọi GET /api/feed và hiển t
               feed_id: "profile_activity_201",
               kind: "profile_activity",
               is_self: false,
-              author: { uid: "201", display_name: "Lê Văn Thử", avatar_url: "/api/feed/image?url=https%3A%2F%2Fava.zadn.vn%2F2.jpg" },
+              author: { uid: "201", display_name: "Nguyễn Thử", avatar_url: "/api/feed/image?url=https%3A%2F%2Fava.zadn.vn%2F2.jpg" },
               date_str: "14/12/2026 lúc 09:30:00",
               timestamp_ms: 1765704600000,
               time_source: "account_last_action",
@@ -421,7 +421,7 @@ test("A1. Chế độ Điện thoại: tab feed gọi GET /api/feed và hiển t
   const page = env.byId.get("feed-page");
   const sub = env.byId.get("feed-sub");
   assert.equal(sub.textContent, "1 cập nhật · 1 ảnh đại diện");
-  assert.ok(page.textContent.includes("Lê Văn Thử"), page.textContent);
+  assert.ok(page.textContent.includes("Nguyễn Thử"), page.textContent);
   assert.ok(page.textContent.includes("Đang thử chế độ điện thoại"), page.textContent);
   assert.ok(page.textContent.includes("Tiểu sử & Ảnh bìa"), page.textContent);
   assert.ok(page.textContent.includes("Hoạt động tài khoản gần nhất:"), page.textContent);
@@ -447,7 +447,7 @@ test("A2. Chế độ Điện thoại: tab notifications gọi GET /api/notifica
             {
               id: "missed_call:c1",
               kind: "missed_call",
-              title: "Cuộc gọi nhỡ từ Nguyễn Minh Thử",
+              title: "Cuộc gọi nhỡ từ Nguyễn Trí Anh",
               body: "Cuộc gọi thoại nhỡ",
               thread_type: "user",
               thread_id: "454612832",
@@ -472,7 +472,7 @@ test("A2. Chế độ Điện thoại: tab notifications gọi GET /api/notifica
   assert.equal(sub.textContent, "2 chưa đọc · 2 thông báo");
   assert.equal(env.byId.get("dot-notifications").textContent, "2");
   assert.ok(page.textContent.includes("@Bot Thử xem giúp log"), page.textContent);
-  assert.ok(page.textContent.includes("Cuộc gọi nhỡ từ Nguyễn Minh Thử"), page.textContent);
+  assert.ok(page.textContent.includes("Cuộc gọi nhỡ từ Nguyễn Trí Anh"), page.textContent);
   assert.ok(!page.textContent.includes("chưa có ở chế độ Điện thoại"));
 });
 
@@ -616,7 +616,7 @@ test("B1. Nhóm PC chưa ghép hiển thị tên theo người gửi gần nhấ
     last_text: "go2rtc_cua_gui3.jpg",
     unmapped_pc_group: true,
     unmapped_reason: "insufficient_senders",
-    recent_senders: ["Mạnh Hùng", "Lê Văn Thử"],
+    recent_senders: ["Mạnh Hùng", "Nguyễn Thử"],
   };
   const c3 = {
     thread_type: "group",
@@ -643,14 +643,13 @@ test("B1. Nhóm PC chưa ghép hiển thị tên theo người gửi gần nhấ
   assert.equal(listEl.children.length, 3);
   const txt = listEl.textContent;
   assert.equal(txt.includes("Nhóm Ralo"), false, txt);
-  assert.ok(txt.includes("Nhóm (Bạn) #5911"), txt);
-  assert.ok(txt.includes("Mạnh Hùng, Lê Văn Thử"), txt);
-  assert.ok(txt.includes("Nhóm (Bạn) #0202"), txt);
+  assert.ok(txt.includes("Nhóm (chưa có tên)"), txt);
+  assert.equal(txt.includes("Nhóm (Bạn)"), false, txt);
   assert.ok(txt.includes("Chưa ghép với nhóm điện thoại"), txt);
   assert.ok(txt.includes("Chỉ có tin của bạn hoặc chưa có tin đến"), txt);
   assert.ok(txt.includes("Chưa đủ người gửi để đối soát"), txt);
   assert.ok(txt.includes("Trùng mã tin ở nhiều nhóm ĐT"), txt);
-  assert.ok(txt.includes("Gần đây: Mạnh Hùng, Lê Văn Thử"), txt);
+  assert.ok(txt.includes("Gần đây: Mạnh Hùng, Nguyễn Thử"), txt);
   assert.ok(txt.includes("Gần đây: Bạn"), txt);
 
   const c2Li = listEl.children.find((li) => li.getAttribute("data-conv-key") === "group|7300000000000005728");
@@ -662,29 +661,29 @@ test("B1. Nhóm PC chưa ghép hiển thị tên theo người gửi gần nhấ
   assert.equal(c2ReasonEl.getAttribute("data-reason"), "insufficient_senders");
   assert.equal(c2ReasonEl.textContent, "Chưa đủ người gửi để đối soát");
 
-  assert.equal(env.hooks.unmappedGroupDisplayName({ thread_type: "group", thread_id: "12345678", name: "Nhóm Ralo", recent_senders: [] }), "Nhóm #5678");
-  assert.equal(env.hooks.unmappedGroupDisplayName({ thread_type: "group", thread_id: "", name: "Nhóm Ralo", recent_senders: [] }), "Nhóm chưa đặt tên");
+  assert.equal(env.hooks.unmappedGroupDisplayName({ thread_type: "group", thread_id: "12345678", name: "Nhóm Ralo", recent_senders: [] }), "Nhóm (chưa có tên)");
+  assert.equal(env.hooks.unmappedGroupDisplayName({ thread_type: "group", thread_id: "", name: "Nhóm Ralo", recent_senders: ["Nguyễn Thử"] }), "Nhóm (chưa có tên)");
   assert.equal(env.hooks.unmappedReasonLabel("msg_ids_ambiguous"), "Trùng mã tin ở nhiều nhóm ĐT");
 
   env.hooks.openThread(env.hooks.convRow(c2));
-  assert.equal(env.byId.get("chat-name").textContent, "Mạnh Hùng, Lê Văn Thử");
+  assert.equal(env.byId.get("chat-name").textContent, "Nhóm (chưa có tên)");
   assert.ok(env.byId.get("chat-sub").textContent.includes("Nhóm chưa ghép với nhóm điện thoại"), env.byId.get("chat-sub").textContent);
   assert.ok(env.byId.get("chat-sub").textContent.includes("Chưa đủ người gửi để đối soát"), env.byId.get("chat-sub").textContent);
-  assert.ok(env.byId.get("chat-sub").textContent.includes("Gần đây: Mạnh Hùng, Lê Văn Thử"), env.byId.get("chat-sub").textContent);
+  assert.ok(env.byId.get("chat-sub").textContent.includes("Gần đây: Mạnh Hùng, Nguyễn Thử"), env.byId.get("chat-sub").textContent);
 
   // Kiểm tra patchConvLi cập nhật người gửi gần đây, lý do chưa ghép và gỡ nhãn khi nhóm đã ghép xong
-  c2.recent_senders = ["Mạnh Hùng", "Lê Văn Thử", "Nguyễn Minh Thử"];
+  c2.recent_senders = ["Mạnh Hùng", "Nguyễn Thử", "Nguyễn Trí Anh"];
   c2.unmapped_reason = "msg_ids_ambiguous";
   env.hooks.renderList();
-  assert.ok(c2Li.textContent.includes("Mạnh Hùng, Lê Văn Thử, Nguyễn Minh Thử"), c2Li.textContent);
-  assert.ok(c2Li.textContent.includes("Gần đây: Mạnh Hùng, Lê Văn Thử, Nguyễn Minh Thử"), c2Li.textContent);
+  assert.ok(c2Li.textContent.includes("Nhóm (chưa có tên)"), c2Li.textContent);
+  assert.ok(c2Li.textContent.includes("Gần đây: Mạnh Hùng, Nguyễn Thử, Nguyễn Trí Anh"), c2Li.textContent);
   assert.ok(c2Li.textContent.includes("Trùng mã tin ở nhiều nhóm ĐT"), c2Li.textContent);
   c2.unmapped_pc_group = false;
   c2.unmapped_reason = "";
   c2.name = "Nhóm Thiết Kế";
   env.hooks.renderList();
   assert.ok(c2Li.textContent.includes("Nhóm Thiết Kế"), c2Li.textContent);
-  assert.equal(c2Li.textContent.includes("Mạnh Hùng, Lê Văn Thử, Nguyễn Minh Thử"), false);
+  assert.equal(c2Li.textContent.includes("Mạnh Hùng, Nguyễn Thử, Nguyễn Trí Anh"), false);
   assert.equal(c2Li.querySelector(".unmapped-group-meta"), null);
   assert.equal(c2Li.querySelector(".unmapped-reason"), null);
 });

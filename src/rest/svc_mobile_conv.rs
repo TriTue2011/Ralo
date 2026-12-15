@@ -16,17 +16,17 @@ use super::mobile_common::{
     dispatch_with, http_get, http_get_with_headers, http_post, mobile_error_response,
     parse_bool_default, parse_i64_default, parse_ids_i32, parse_ids_i64, parse_optional_i64,
     parse_optional_str, parse_positive_i32, parse_positive_i64, parse_required_str,
-    parse_thread_kind, resolve_host, socket_call_checked, socket_checked,
+    parse_thread_kind, resolve_hosts, socket_call_checked, socket_checked,
 };
 use crate::mobile::{
     chat::wire_server_msg_type,
     conv_ops::*,
     id_map::{IdKind, IdMapStore, is_pc_id},
     login::MobileError,
+    personal::resolve_setting_hosts,
     session::MobileSession,
     svc_common::{
-        resolve_google_translation_host, resolve_mfetch_host, resolve_setting_host,
-        resolve_zalo_cloud_host,
+        resolve_google_translation_hosts, resolve_mfetch_hosts, resolve_zalo_cloud_hosts,
     },
 };
 
@@ -103,12 +103,12 @@ async fn execute(
             Ok(normalize_and_sync_auto_delete_chat_response(app, resp))
         }
         "get_hidden_conversations" => {
-            let host = resolve_host(app, session_gen, resolve_setting_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_setting_hosts(&session)).await?;
             let val = http_get(
                 app,
                 session_gen,
                 &session,
-                &host,
+                &hosts,
                 "/api/setting/hidden/getAll",
                 &BTreeMap::new(),
             )
@@ -317,7 +317,7 @@ async fn execute(
             }))
         }
         "preload_conversations" => {
-            let host = resolve_host(app, session_gen, resolve_mfetch_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_mfetch_hosts(&session)).await?;
             let device = app.zalo.mobile.login_snapshot().device;
             let load_type = parse_i64_default(&body, &["loadType", "load_type"], 0)?;
             let groups = parse_optional_json_array_or_list(
@@ -339,7 +339,7 @@ async fn execute(
                 session_gen,
                 &session,
                 device.as_ref(),
-                &host,
+                &hosts,
                 "/api/preload",
                 &inner,
             )
@@ -535,13 +535,14 @@ async fn execute(
                 .mobile
                 .configure_chat(&app.zalo.dir, app.zalo.hooks.clone())
             {
+                let wire_tid_str = tid.to_string();
                 let canonical_tid = app.zalo.mobile.id_map().canonical_id(
                     if is_group {
                         IdKind::Group
                     } else {
                         IdKind::User
                     },
-                    &tid.to_string(),
+                    &wire_tid_str,
                 );
                 let prev_ttl = ingress
                     .store
@@ -1105,7 +1106,8 @@ async fn execute_translate_message(
     body: &Value,
 ) -> Result<Value, Response> {
     if let Some(api_key) = parse_optional_str(body, &["api_key", "apiKey"])? {
-        let host = resolve_host(app, session_gen, resolve_google_translation_host(session)).await?;
+        let hosts =
+            resolve_hosts(app, session_gen, resolve_google_translation_hosts(session)).await?;
         let text = parse_required_str(body, &["text", "q"])?;
         let des = parse_required_str(body, &["des", "desLang", "des_lang", "target"])?;
         let src = parse_optional_str(body, &["src", "srcLang", "src_lang", "source"])?;
@@ -1113,9 +1115,9 @@ async fn execute_translate_message(
             Ok(c) => c,
             Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
         };
-        return match http_post_google_translate(
+        return match http_post_google_translate_hosts(
             &client,
-            &host,
+            &hosts,
             &api_key,
             &text,
             src.as_deref(),
@@ -1153,7 +1155,7 @@ async fn execute_ack_cloud_onboarding(
     session: &MobileSession,
     body: &Value,
 ) -> Result<Value, Response> {
-    let host = resolve_host(app, session_gen, resolve_zalo_cloud_host(session)).await?;
+    let hosts = resolve_hosts(app, session_gen, resolve_zalo_cloud_hosts(session)).await?;
     let provided_key = parse_optional_str(body, &["viewer_key", "viewerKey"])?.or_else(|| {
         ["viewerKeyInfo", "viewer_key_info"]
             .iter()
@@ -1167,7 +1169,7 @@ async fn execute_ack_cloud_onboarding(
                 app,
                 session_gen,
                 session,
-                &host,
+                &hosts,
                 "/cloudmedia/keys/v1/authenticate",
                 &BTreeMap::new(),
             )
@@ -1203,7 +1205,7 @@ async fn execute_ack_cloud_onboarding(
         app,
         session_gen,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/onboarding/ack/v1",
         &params,
         &[("cloud-viewer-key", viewer_key.as_str())],
@@ -2129,9 +2131,9 @@ fn normalize_hidden_conversations_response(mut val: Value, id_map: &IdMapStore) 
     let Value::Object(ref mut map) = val else {
         return val;
     };
-    let pin_hash = map
-        .get("pin")
-        .and_then(Value::as_str)
+    let pin_hash = ["pin", "pin_hash", "pinHash"]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(str::to_ascii_lowercase)
@@ -2479,7 +2481,7 @@ fn extract_ttl_entry_ms(val: &Value) -> Option<i64> {
         .and_then(parse_nonneg_ttl_scalar)
 }
 
-fn extract_ttl_entry_ts(val: &Value, fallback: f64) -> f64 {
+fn extract_ttl_entry_ts(val: &Value) -> Option<f64> {
     let raw = ["ts", "updatedAt", "updateTime"]
         .iter()
         .find_map(|&k| val.get(k))
@@ -2488,12 +2490,8 @@ fn extract_ttl_entry_ts(val: &Value, fallback: f64) -> f64 {
                 .or_else(|| v.as_i64().map(|n| n as f64))
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
-        .filter(|n| n.is_finite() && *n > 0.0);
-    match raw {
-        Some(n) if n > 1e12 => n / 1000.0,
-        Some(n) => n,
-        None => fallback,
-    }
+        .filter(|n| n.is_finite() && *n > 0.0)?;
+    Some(if raw > 1e12 { raw / 1000.0 } else { raw })
 }
 
 fn strip_conv_prefix(raw: &str, is_group: bool) -> &str {
@@ -2520,14 +2518,15 @@ fn strip_conv_prefix(raw: &str, is_group: bool) -> &str {
 fn remap_auto_delete_container(
     obj: &mut Map<String, Value>,
     id_map: &crate::mobile::id_map::IdMapStore,
-    now: f64,
-    sync_entries: &mut Vec<(&'static str, String, i64, f64)>,
-) {
+    sync_entries: &mut Vec<(&str, String, i64, Option<f64>)>,
+) -> bool {
+    let mut has_container = false;
     for (bucket_key, kind_str, id_kind) in [
         ("oneone", "user", IdKind::User),
         ("group", "group", IdKind::Group),
     ] {
         if let Some(Value::Object(bucket)) = obj.get_mut(bucket_key) {
+            has_container = true;
             let is_group = matches!(id_kind, IdKind::Group);
             let taken = std::mem::take(bucket);
             let mut remapped = Map::with_capacity(taken.len());
@@ -2539,7 +2538,7 @@ fn remap_auto_delete_container(
                         kind_str,
                         canon.clone(),
                         ttl_ms,
-                        extract_ttl_entry_ts(&val, now),
+                        extract_ttl_entry_ts(&val),
                     ));
                 }
                 remapped.insert(canon, val);
@@ -2549,6 +2548,7 @@ fn remap_auto_delete_container(
     }
 
     if let Some(Value::Array(items)) = obj.get_mut("convers") {
+        has_container = true;
         for item in items.iter_mut() {
             let remapped_entry = {
                 let Some(item_obj) = item.as_object_mut() else {
@@ -2596,7 +2596,7 @@ fn remap_auto_delete_container(
                 (kind_str, canon)
             };
             if let Some(ttl_ms) = extract_ttl_entry_ms(item) {
-                let ts = extract_ttl_entry_ts(item, now);
+                let ts = extract_ttl_entry_ts(item);
                 sync_entries.push((remapped_entry.0, remapped_entry.1, ttl_ms, ts));
             }
         }
@@ -2616,26 +2616,48 @@ fn remap_auto_delete_container(
         }
         obj.insert("convers".to_owned(), Value::Array(convers));
     }
+    has_container
 }
 
 fn normalize_and_sync_auto_delete_chat_response(app: &App, mut resp: Value) -> Value {
+    if let Some(ec) = resp
+        .get("error_code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        && ec != 0_i64
+    {
+        return resp;
+    }
     let id_map = app.zalo.mobile.id_map();
     let now = crate::auth::now();
-    let mut sync_entries: Vec<(&'static str, String, i64, f64)> = Vec::new();
+    let mut sync_entries: Vec<(&str, String, i64, Option<f64>)> = Vec::new();
+    let mut has_container = false;
     if let Some(obj) = resp.as_object_mut() {
-        remap_auto_delete_container(obj, id_map.as_ref(), now, &mut sync_entries);
-        if let Some(Value::Object(data_obj)) = obj.get_mut("data") {
-            remap_auto_delete_container(data_obj, id_map.as_ref(), now, &mut sync_entries);
-        }
+        let top_has = remap_auto_delete_container(obj, id_map.as_ref(), &mut sync_entries);
+        let data_has = if let Some(Value::Object(data_obj)) = obj.get_mut("data") {
+            remap_auto_delete_container(data_obj, id_map.as_ref(), &mut sync_entries)
+        } else {
+            false
+        };
+        has_container = top_has || data_has;
     }
-    if !sync_entries.is_empty()
+    if has_container
         && let Ok(ingress) = app
             .zalo
             .mobile
             .configure_chat(&app.zalo.dir, app.zalo.hooks.clone())
+        && let Ok(changed) = ingress.store.sync_conversation_ttl_snapshot(&sync_entries)
     {
-        for (kind_str, canon_id, ttl_ms, ts) in sync_entries {
-            let _ = ingress.store.set_conversation_ttl(kind_str, &canon_id, ttl_ms, ts);
+        for (kind_str, canon_id, new_ttl) in changed {
+            app.zalo.events.publish_for(
+                ingress.own_uid(),
+                json!({
+                    "type": "auto_delete_ttl",
+                    "thread_type": kind_str,
+                    "thread_id": canon_id,
+                    "ttl": new_ttl,
+                    "at": now,
+                }),
+            );
         }
     }
     resp

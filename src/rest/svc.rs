@@ -220,11 +220,19 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         if ![0,86_400_000,604_800_000,1_209_600_000,2_592_000_000].contains(&n){return bad("Tự xoá hội thoại chỉ hỗ trợ 0/1/7/14/30 ngày");}
         auto_delete_ttl_ms = Some(n);
     }
+    let (ralo_seconds, ralo_mode) = if matches!(action.as_str(), "send_sticker" | "quote_message") {
+        match send::parse_ralo_auto_delete(&body) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else {
+        (0_u64, "auto".to_owned())
+    };
     let mut had_explicit_ttl=false;
     if action=="send_sticker" {
-        let (explicit,explicit_flag)=match send::explicit_ttl(&body){Ok(v)=>v,Err(e)=>return e};
-        had_explicit_ttl=explicit_flag;
-        let ttl=if explicit>0 {
+        let (explicit,explicit_given)=match send::explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
+        had_explicit_ttl=explicit>0;
+        let ttl=if explicit_given || explicit>0 {
             explicit
         } else if let Some(spec)=&entry.wire
             && let Ok((thread,_))=service_thread(&action,&entry.thread,&body,spec.uses_thread())
@@ -235,18 +243,39 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         };
         body["ttl"]=json!(ttl);
     }
+    let mut sent_cid: Option<u64> = None;
+    let mut sent_target: Option<(&'static str, String)> = None;
     let result = if let Some(spec) = &entry.wire {
         let (thread, group) = match service_thread(&action, &entry.thread, &body, spec.uses_thread()) {
             Ok(context) => context,
             Err(response) => return response,
         };
-        wire::run(&receive.chat, &action, spec, &body, &thread, group).await
+        sent_target = Some((if group { "group" } else { "user" }, thread.clone()));
+        match wire::run_with_client_id(&receive.chat, &action, spec, &body, &thread, group).await {
+            Ok((data, cid)) => {
+                sent_cid = cid;
+                Ok(data)
+            }
+            Err(e) => Err(e),
+        }
     } else if let Some(spec) = &entry.zca {
         zca::run(&receive.chat, entry.python_name.as_deref().unwrap_or(&action), spec, &body).await
     } else if entry.multistep {
         multistep::run(&receive, &action, &body).await
     } else if entry.legacy == Some(true) {
-        execute(&receive,&action,&body).await
+        if action == "quote_message"
+            && let Ok(kind_str) = send::kind(&body)
+            && let Ok(thread_str) = id(&body, "thread_id")
+        {
+            sent_target = Some((if kind_str == "group" { "group" } else { "user" }, thread_str));
+        }
+        match execute(&receive, &action, &body).await {
+            Ok((data, cid)) => {
+                sent_cid = cid;
+                Ok(data)
+            }
+            Err(e) => Err(e),
+        }
     } else if entry.native {
         native::dispatch(&receive, &action, &body).await
     } else {
@@ -273,6 +302,25 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             && let Ok((thread, group)) = service_thread(&action, &entry.thread, &body, true)
         {
             let kind = if group { "group" } else { "user" };
+            let store = receive.ingress.store.clone();
+            let t = thread.clone();
+            let now = crate::auth::now();
+            if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                store.set_conversation_ttl(kind, &t, ttl_ms as i64, now)
+            })
+            .await
+            {
+                receive.ingress.events.publish_for(
+                    &receive.chat.own(),
+                    json!({
+                        "type": "auto_delete_ttl",
+                        "thread_type": kind,
+                        "thread_id": thread,
+                        "ttl": ttl_ms,
+                        "at": crate::auth::now(),
+                    }),
+                );
+            }
             crate::auto_delete::record_auto_delete_notice(&receive.ingress, &receive.chat.own(), kind, &thread, ttl_ms, if ttl_ms == 0 { "off" } else { "on" }, "zalo", None).await;
         }
     }
@@ -285,6 +333,13 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             let _ = tokio::task::spawn_blocking(move || store.mark_group_left(&g)).await;
             receive.contacts.book().remove_group(&tid);
             receive.ingress.events.publish_for(&receive.chat.own(), json!({"type":"thread_removed","thread_type":"group","thread_id":tid,"reason":action,"at":crate::auth::now()}));
+        }
+        if action == "change_group_name"
+            && let Ok(tid) = id(&body, "thread_id")
+            && let Ok(name) = send::text(&body, "name")
+            && !name.trim().is_empty()
+        {
+            receive.contacts.book().add_group(&tid, name.trim());
         }
         if action == "get_my_profile" {
             remember_account_profile(&app, &receive, &data);
@@ -302,6 +357,62 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         if entry.zca.is_some() || entry.multistep {
             response["source"]=json!("zca");
             response["unverified"]=json!(true);
+        }
+        if ralo_seconds > 0 && matches!(action.as_str(), "send_sticker" | "quote_message") {
+            let (kind_str, thread_id) = match sent_target {
+                Some((k, t)) => (k, t),
+                None => {
+                    let k = match send::kind(&body) {
+                        Ok("group") => "group",
+                        _ => "user",
+                    };
+                    let t = id(&body, "thread_id").unwrap_or_default();
+                    (k, t)
+                }
+            };
+            let mid = crate::store::first(&response["data"], &["msgId", "msgID", "messageId", "globalMsgId"]);
+            let cid_from_data = crate::store::first(&response["data"], &["cliMsgId", "cliMsgID", "clientId"]);
+            let cid_str = if !cid_from_data.is_empty() {
+                cid_from_data
+            } else {
+                sent_cid.map(|c| c.to_string()).unwrap_or_default()
+            };
+            let own = receive.chat.own();
+            let quote_text = if action == "quote_message" {
+                send::text(&body, "text").unwrap_or("").trim().to_owned()
+            } else {
+                String::new()
+            };
+            let ts_val = sent_cid.unwrap_or_else(|| (crate::auth::now() * 1000.0) as u64);
+            let local_msg = json!({
+                "id": mid,
+                "client_id": cid_str,
+                "sender_id": own,
+                "sender_name": "Tôi",
+                "text": quote_text,
+                "time": crate::auth::now() as u64,
+                "kind": if action == "send_sticker" { "sticker" } else { "text" },
+                "direction": "out",
+                "is_self": true,
+                "raw": {
+                    "msgId": mid,
+                    "cliMsgId": cid_str,
+                    "uidFrom": own,
+                    "ts": ts_val,
+                    "msgType": if action == "send_sticker" { "chat.sticker" } else { "webchat" },
+                }
+            });
+            let _ = send::attach_ralo_auto_delete_msg(
+                &app.zalo.deletion,
+                kind_str,
+                &thread_id,
+                local_msg,
+                &mut response,
+                ralo_seconds,
+                &ralo_mode,
+            )
+            .await;
+            return send::send_json_response(response);
         }
         Json(response).into_response()
     },Err(e)=>e}
@@ -460,7 +571,7 @@ fn prepare_qmsg_attach(msg_type: &str, content: &Value, property_ext: Option<&Va
     Some(Value::Object(out))
 }
 
-async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,Response>{
+async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value, Option<u64>),Response>{
     let chat=&receive.chat;let kind=send::kind(input)?;
     if action=="forward_message"{
         let dests=ids(&input["dest_thread_ids"])?;if dests.is_empty(){return Err(bad("thieu dest_thread_ids"));}
@@ -475,10 +586,10 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
         if kind=="group"{body["grids"]=json!(dests.iter().map(|d|json!({"clientId":client_id,"grid":d,"ttl":ttl})).collect::<Vec<_>>());}
         else{body["toIds"]=json!(dests.iter().map(|d|json!({"clientId":client_id,"toUid":d,"ttl":ttl})).collect::<Vec<_>>());body["imei"]=json!(chat.device());}
         let data=chat.request(true,FILES,if kind=="group"{"/api/group/mforward"}else{"/api/message/mforward"},body).await.map_err(|e|send::upstream_for_ttl(e,had_explicit_ttl))?;
-        return Ok(json!({"results":[data]}));
+        return Ok((json!({"results":[data]}), None));
     }
     let thread=id(input,"thread_id")?;
-    if action=="mark_seen"{return seen(receive,kind,&thread,ids(&input["msg_ids"])?).await;}
+    if action=="mark_seen"{return seen(receive,kind,&thread,ids(&input["msg_ids"])?).await.map(|v| (v, None));}
     let (host,path)=match (action,kind=="group"){
         ("undo_message",false)=>(CHAT,"/api/message/undo"),("undo_message",true)=>(GROUP,"/api/group/undomsg"),
         ("delete_message",false)=>(CHAT,"/api/message/delete"),("delete_message",true)=>(GROUP,"/api/group/deletemsg"),
@@ -489,6 +600,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
     let mut body=json!({});body[if kind=="group"{"grid"}else{"toid"}]=json!(thread);
     let mut reaction_info: Option<(String, String, String)> = None;
     let mut had_explicit_ttl = false;
+    let mut sent_cid: Option<u64> = None;
     match action {
         "undo_message"=>{
             id(input,"msg_id")?;body["msgId"]=input["msg_id"].clone();body["clientId"]=json!(new_client_id());
@@ -502,7 +614,8 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
         },
         "send_typing_event"=>{body["imei"]=json!(chat.device());if kind!="group"{body["destType"]=json!("USER");}},
         "quote_message"=>{
-            body["message"]=json!(id(input,"text")?);body["clientId"]=json!(new_client_id());body["qmsgOwner"]=json!(id(input,"qmsg_owner")?);body["qmsgId"]=input["msg_id"].clone();id(input,"msg_id")?;
+            let cid = new_client_id();
+            body["message"]=json!(id(input,"text")?);body["clientId"]=json!(cid);sent_cid=Some(cid);body["qmsgOwner"]=json!(id(input,"qmsg_owner")?);body["qmsgId"]=input["msg_id"].clone();id(input,"msg_id")?;
             for (from,to,default) in [("qmsg_cli_id","qmsgCliId",0),("qmsg_ts","qmsgTs",0)]{body[to]=json!(number(input,from,default)?);}
             let msg_type=text(input,"qmsg_msg_type")?.trim();
             if msg_type=="group.poll"{return Err(bad("khong_ho_tro_trich_dan_binh_chon"));}
@@ -569,7 +682,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<Value,R
         let changed=tokio::task::spawn_blocking(move ||store.change_message(&k,&t,&ids,delete)).await.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?;
         receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":if delete{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":crate::auth::now()}));
     }
-    Ok(data)
+    Ok((data, sent_cid))
 }
 
 async fn seen(receive:&Arc<Receive>,kind:&str,thread:&str,ids:Vec<String>)->Result<Value,Response>{
@@ -979,7 +1092,41 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
             };
             let wire_mt = match text(&body, "msg_type") {
                 Ok(s) if !s.trim().is_empty() => crate::mobile::chat::wire_server_msg_type(s.trim()),
-                _ => 1,
+                _ => {
+                    let mut detected = 1;
+                    let store = ingress.store.clone();
+                    let k = kind.to_owned();
+                    let aliases_for_history = aliases.clone();
+                    let msg_q = msg.clone();
+                    let cli_q = cli.clone();
+                    if let Ok(Ok((history, _))) = tokio::task::spawn_blocking(move || {
+                        store.history_many(&k, &aliases_for_history, 100, 0, None)
+                    })
+                    .await
+                    {
+                        if let Some(found) = history.iter().rev().find(|m| {
+                            (!msg_q.is_empty()
+                                && msg_q != "0"
+                                && (crate::zalo::cursor::text(&m["id"]) == msg_q
+                                    || crate::zalo::cursor::text(&m["raw"]["msgId"]) == msg_q))
+                                || (!cli_q.is_empty()
+                                    && cli_q != "0"
+                                    && (crate::zalo::cursor::text(&m["client_id"]) == cli_q
+                                        || crate::zalo::cursor::text(&m["raw"]["cliMsgId"]) == cli_q))
+                        }) {
+                            if let Some(mt) = found["raw"]["msgType"].as_str() {
+                                detected = crate::mobile::chat::wire_server_msg_type(mt);
+                            } else if let Some(mt) = found["raw"]["msgType"]
+                                .as_i64()
+                                .and_then(|v| i32::try_from(v).ok())
+                                && mt > 0
+                            {
+                                detected = mt;
+                            }
+                        }
+                    }
+                    detected
+                }
             };
             let res = app.zalo.mobile.delete_message(kind == "group", tid, owner_id, &cli, &msg, wire_mt, only_me).await
                 .map_err(mobile_err_resp);
@@ -1087,6 +1234,10 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
             let cate_id = match i32::try_from(cid_num) { Ok(v) => v, Err(_) => return bad("cate_id khong hop le") };
             let stype = match number(&body, "sticker_type", 7) { Ok(v) => v.min(127) as i8, Err(e) => return e };
             let ttl_arg = match send::explicit_ttl_given(&body) { Ok(v) => v, Err(e) => return e };
+            let (ralo_seconds, ralo_mode) = match send::parse_ralo_auto_delete(&body) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
             let ingress = match app
                 .zalo
                 .local_ingress()
@@ -1107,10 +1258,82 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                     });
                     if ttl > 0 { raw["ttl"] = json!(ttl); }
                     let key = if is_group { "groupMsgs" } else { "msgs" };
-                    if ingress.handle_from(json!({ key: [raw] }), "mobile").await.is_err() {
-                        break 'stk Err(error(StatusCode::SERVICE_UNAVAILABLE, "da_gui_nhung_khong_luu_duoc_tin"));
+                    let payload = json!({ key: [raw] });
+                    let normalized = crate::ingress::messages(&payload, ingress.own_uid())
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| json!({
+                            "id": mid,
+                            "client_id": cid.to_string(),
+                            "sender_id": ingress.own_uid(),
+                            "sender_name": "Tôi",
+                            "text": "",
+                            "time": crate::auth::now() as u64,
+                            "kind": "sticker",
+                            "direction": "out",
+                            "is_self": true,
+                            "raw": payload[key][0].clone(),
+                        }));
+                    let store_err = ingress
+                        .handle_from(payload, "mobile")
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                    let mut resp = json!({
+                        "ok": true,
+                        "sent": true,
+                        "action": action,
+                        "data": {"msgId": mid, "cliMsgId": cid.to_string()},
+                        "message": normalized,
+                        "storage_status": if store_err.is_some() { "failed" } else { "saved" },
+                    });
+                    if let Some(ref err) = store_err {
+                        resp["storage_error"] = json!(err);
                     }
-                    Ok(json!({"msgId": mid, "cliMsgId": cid.to_string()}))
+                    let schedule_err = if ralo_seconds > 0 {
+                        match send::attach_ralo_auto_delete(
+                            &app.zalo.deletion,
+                            kind,
+                            &canonical,
+                            &mut resp,
+                            ralo_seconds,
+                            &ralo_mode,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                resp["ralo_auto_delete_status"] = json!("scheduled");
+                                app.zalo.start_mobile_local_workers();
+                                None
+                            }
+                            Err(err) => Some(err),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref err) = store_err {
+                        resp["ok"] = json!(false);
+                        resp["sent"] = json!(true);
+                        if let Some(ref sched_err) = schedule_err {
+                            resp["warning"] = json!(format!(
+                                "Đã gửi nhãn dán, nhưng chưa lưu được vào kho ({err}) và chưa đặt được lịch tự xoá Ralo: {sched_err}"
+                            ));
+                        } else {
+                            resp["status"] = json!("da_gui_nhung_khong_luu_duoc_tin");
+                            resp["error"] = json!("da_gui_nhung_khong_luu_duoc_tin");
+                            resp["warning"] = if ralo_seconds > 0 {
+                                json!(format!(
+                                    "Đã gửi nhãn dán và đã đặt lịch tự xoá Ralo, nhưng chưa lưu được vào kho: {err}"
+                                ))
+                            } else {
+                                json!(format!(
+                                    "Đã gửi nhãn dán, nhưng chưa lưu được vào kho: {err}"
+                                ))
+                            };
+                        }
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(resp)).into_response();
+                    }
+                    return send::send_json_response(resp);
                 }
                 Err(e) => Err(mobile_err_resp(e)),
             }
@@ -1194,8 +1417,11 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
             Ok(res)
         }
         "get_group_info" => {
-            let gid_str = id(&body, if body.get("group_id").is_some() { "group_id" } else if body.get("grid").is_some() { "grid" } else { "thread_id" });
-            let gid_str = match gid_str { Ok(v) => v, Err(e) => return e };
+            let gid_key = ["group_id", "groupId", "grid", "thread_id"]
+                .into_iter()
+                .find(|&k| body.get(k).is_some_and(|v| !v.is_null() && *v != ""))
+                .unwrap_or("thread_id");
+            let gid_str = match id(&body, gid_key) { Ok(v) => v, Err(e) => return e };
             let id_map = app.zalo.mobile.id_map();
             let wire = id_map.wire_mobile_id(crate::mobile::id_map::IdKind::Group, &gid_str);
             let gid = match resolve_mobile_wire_id(&wire, "group_id phai la so") {
@@ -1203,21 +1429,27 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                 Err(e) => return e,
             };
             match app.zalo.mobile.get_group_info(gid).await {
-                Ok(mut grp) => {
-                    if let Some(obj) = grp.as_object_mut() {
-                        for key in ["id", "groupId", "grid"] {
-                            if let Some(v) = obj.get(key) {
-                                let raw = crate::zalo::cursor::text(v);
-                                if !raw.trim().is_empty() {
-                                    let canon = id_map.canonical_id(crate::mobile::id_map::IdKind::Group, &raw);
-                                    if canon != raw.trim() {
-                                        obj.insert(key.to_owned(), json!(canon));
-                                    }
-                                }
-                            }
-                        }
+                Ok(grp) => {
+                    let mut detail = crate::mobile::group_ops::normalize_group_detail(gid, &grp);
+                    crate::mobile::group_ops::canonicalize_group_detail_ids(&mut detail, &id_map);
+                    let canon_gid = id_map.canonical_id(
+                        crate::mobile::id_map::IdKind::Group,
+                        &gid.to_string(),
+                    );
+                    if let Some(name) = detail
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        app.zalo.mobile.contact_book().add_group(&canon_gid, name);
                     }
-                    Ok(grp)
+                    let mut grid_info_map = serde_json::Map::new();
+                    grid_info_map.insert(canon_gid, detail.clone());
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert("gridInfoMap".to_owned(), Value::Object(grid_info_map));
+                    }
+                    Ok(detail)
                 }
                 Err(e) => Err(mobile_err_resp(e)),
             }

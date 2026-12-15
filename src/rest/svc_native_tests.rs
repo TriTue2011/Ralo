@@ -2362,3 +2362,281 @@ async fn ha_standby_then_rejection_routes_send_only_one_status_three() {
         }
     }
 }
+
+#[tokio::test]
+async fn pc_group_management_settings_pending_rename_and_permission_err() {
+    let calls: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+
+    let fake = FakeZalo::spawn(Router::new().fallback(move |request: Request| {
+        let calls_srv = Arc::clone(&calls_srv);
+        async move {
+            let method = request.method().to_string();
+            let path = request.uri().path().to_owned();
+            if path == "/api/social/friend/getfriends" {
+                return Json(native_envelope(json!([]))).into_response();
+            }
+            if path == "/api/group/getlg/v4" {
+                return Json(native_envelope(json!({"gridVerMap": {"g1": "1"}}))).into_response();
+            }
+            if path == "/api/group/getmg-v2" {
+                return Json(native_envelope(json!({
+                    "gridInfoMap": {
+                        "g1": {
+                            "name": "Ten Cu",
+                            "totalMember": 3,
+                            "topMember": [],
+                            "memVerList": []
+                        }
+                    }
+                })))
+                .into_response();
+            }
+            let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+            let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let encoded = if let Some(p) = q.get("params") {
+                p.clone()
+            } else {
+                let form = reqwest::Url::parse(&format!(
+                    "http://fake.invalid/?{}",
+                    String::from_utf8(bytes.to_vec()).unwrap()
+                ))
+                .unwrap();
+                form.query_pairs()
+                    .find(|(k, _)| k == "params")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            };
+            let body = crypto::postlogin(&json!({"data": encoded}), NATIVE_KEY).unwrap();
+            let grids_has_g2 = body["grids"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "g2"));
+            calls_srv.lock().unwrap().push((method, path.clone(), body));
+            let reply = match path.as_str() {
+                "/api/group/getmg" => {
+                    if grids_has_g2 {
+                        native_envelope(json!({
+                            "gridInfoMap": {
+                                "g2": {
+                                    "setting": {
+                                        "blockName": true,
+                                        "signAdminMsg": false,
+                                        "lockCreatePoll": true,
+                                        "banDuration": 0,
+                                        "lockSendMsg": false
+                                    }
+                                }
+                            }
+                        }))
+                    } else {
+                        native_envelope(json!({
+                            "gridInfoMap": {
+                                "g1": {
+                                    "setting": "{\"blockName\":0,\"signAdminMsg\":0,\"addMemberOnly\":0,\"setTopicOnly\":0,\"enableMsgHistory\":0,\"lockCreatePost\":0,\"lockCreatePoll\":1,\"joinAppr\":0,\"bannFeature\":0,\"dirtyMedia\":0,\"banDuration\":0,\"lockSendMsg\":0,\"lockViewMember\":0}"
+                                }
+                            }
+                        }))
+                    }
+                }
+                "/api/group/admins/add" | "/api/group/disperse" => json!({
+                    "error_code": 0,
+                    "data": crypto::session_encrypt(
+                        NATIVE_KEY,
+                        &json!({"error_code": 17013, "error_message": "permission denied", "data": null}),
+                    )
+                    .unwrap()
+                }),
+                _ => native_envelope(json!({"ok": true})),
+            };
+            Json(reply).into_response()
+        }
+    }))
+    .await;
+
+    let root = Fixture::new();
+    let store = Store::open(&root.0, "fake-own").unwrap();
+    store
+        .record(
+            "group",
+            "g1",
+            &json!({
+                "id": "m-g1-1",
+                "sender_id": "fake-peer",
+                "sender_name": "Peer",
+                "text": "xin chao",
+                "time": 1700000000.0,
+                "is_self": false
+            }),
+        )
+        .unwrap();
+    drop(store);
+
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": NATIVE_KEY,
+            "uid": "fake-own",
+            "client": "pc",
+            "device_id": "fake-device",
+            "service_map": {"group": [format!("http://{}", fake.addr)]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    // 1. update_group_settings with JSON bool and stringified setting from /api/group/getmg
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/update_group_settings",
+        &cookie,
+        r#"{"thread_id":"g1","type":"group","lockSendMsg":true}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    {
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/setting/update");
+        assert_eq!(body["grid"], "g1");
+        assert_eq!(body["lockSendMsg"], 1);
+        assert_eq!(body["lockCreatePoll"], 1);
+        assert_eq!(body["blockName"], 0);
+    }
+
+    // 1b. update_group_settings when /api/group/getmg returns boolean values inside setting
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/update_group_settings",
+        &cookie,
+        r#"{"thread_id":"g2","type":"group","lockSendMsg":true}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    {
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/setting/update");
+        assert_eq!(body["grid"], "g2");
+        assert_eq!(body["blockName"], 1);
+        assert_eq!(body["signAdminMsg"], 0);
+        assert_eq!(body["lockCreatePoll"], 1);
+        assert_eq!(body["lockSendMsg"], 1);
+    }
+
+    // 2. review_pending_member_request with thread_id fallback (approve & reject)
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/review_pending_member_request",
+        &cookie,
+        r#"{"thread_id":"g1","payload":{"members":[{"uid":"u101"},"u102"],"isApprove":true}}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    {
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/group/pending-mems/review");
+        assert_eq!(body["grid"], "g1");
+        assert_eq!(body["members"], json!(["u101", "u102"]));
+        assert_eq!(body["isApprove"], 1);
+    }
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/review_pending_member_request",
+        &cookie,
+        r#"{"thread_id":"g1","payload":{"members":["u103"],"isApprove":false}}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    {
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/api/group/pending-mems/review");
+        assert_eq!(body["grid"], "g1");
+        assert_eq!(body["members"], json!(["u103"]));
+        assert_eq!(body["isApprove"], 0);
+    }
+
+    // 3. change_group_name updates ContactBook so /api/conversations reflects the new name
+    assert_eq!(send(&app, "GET", "/api/contacts", &cookie, "").await.0, 200);
+    let convs_before = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(convs_before.0, 200, "{}", convs_before.2);
+    let g1_before = convs_before.2["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_id"] == "g1")
+        .unwrap();
+    assert_eq!(g1_before["name"], "Ten Cu");
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/change_group_name",
+        &cookie,
+        r#"{"thread_id":"g1","type":"group","name":"Ten Nhom Moi"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    {
+        let recorded = calls.lock().unwrap();
+        let (method, path, body) = recorded.last().unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/api/group/updateinfo");
+        assert_eq!(body["grid"], "g1");
+        assert_eq!(body["gname"], "Ten Nhom Moi");
+    }
+
+    let convs_after = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(convs_after.0, 200, "{}", convs_after.2);
+    let g1_after = convs_after.2["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_id"] == "g1")
+        .unwrap();
+    assert_eq!(g1_after["name"], "Ten Nhom Moi");
+
+    // 4. Upstream permission error on add_group_deputy & disperse_group returns 502 without crashing
+    for (action, payload) in [
+        ("add_group_deputy", r#"{"thread_id":"g1","type":"group","member_id":"u201"}"#),
+        ("disperse_group", r#"{"thread_id":"g1","type":"group"}"#),
+    ] {
+        let (c, _, r) = send(
+            &app,
+            "POST",
+            &format!("/api/svc/{action}"),
+            &cookie,
+            payload,
+        )
+        .await;
+        assert_eq!(c, 502, "{action}: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("17013"),
+            "{action}: {r}"
+        );
+    }
+
+    // Session remains healthy after upstream permission errors
+    let own = send(&app, "POST", "/api/svc/get_own_id", &cookie, "{}").await;
+    assert_eq!(own.0, 200, "{}", own.2);
+}

@@ -216,3 +216,167 @@ async fn file_done_through_websocket_control_channel_completes_upload(){
     let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendfile",&[("ttl","500")],Some(("fake.txt","text/plain",b"fake-content")))).await.unwrap();
     assert_eq!(result.0,200);send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
 }
+
+#[tokio::test]
+async fn pc_sendfile_ralo_bao_gio_xoa_photo_caption_no_caption_and_album_3() {
+    let (server, state) = fake_media(None, true, false).await;
+    let root = Fixture::new();
+    let session = session(json!({"poll_ctl_urls": [format!("http://{}/ctrl", server.addr)]}));
+    write_private_atomic(&root.0.join("session.json"), &serde_json::to_vec(&session).unwrap()).unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(640_u32.to_be_bytes());
+    png.extend(360_u32.to_be_bytes());
+
+    // 1. Ảnh không chú thích => 2 lệnh gửi (sendpt + sendmsg) + job tin báo cùng `at` và `mode`
+    let before = state.calls.lock().unwrap().len();
+    let (c1, r1) = tokio::time::timeout(
+        Duration::from_secs(4_u64),
+        upload_request(
+            &app,
+            &cookie,
+            "/api/thread/fake-group/sendfile",
+            &[
+                ("kind", "photo"),
+                ("type", "group"),
+                ("ralo_tu_xoa_sau", "45s"),
+                ("ralo_che_do", "hai_phia"),
+                ("ralo_bao_gio_xoa", "true"),
+            ],
+            Some(("anh1.png", "image/png", &png)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1, 200_u16, "{r1}");
+    assert_eq!(r1["ralo_auto_delete"]["mode"], "hai_phia");
+    let note1 = &r1["ralo_bao_gio_xoa"];
+    let note1_text = note1["text"].as_str().expect("ralo_bao_gio_xoa.text");
+    assert!(note1_text.starts_with("🕒 Tin trên tự xoá lúc "), "{note1}");
+    assert!(note1["note_msg_id"].as_str().is_some_and(|s| !s.is_empty()), "{note1}");
+    assert_eq!(note1["job"]["mode"], "hai_phia");
+    assert_eq!(note1["job"]["strategy_preview"]["strategy"], "xoa_moi_nguoi");
+    assert_eq!(note1["job"]["at"], r1["ralo_auto_delete"]["at"]);
+    {
+        let calls = state.calls.lock().unwrap();
+        let sends: Vec<_> = calls[before..]
+            .iter()
+            .filter(|(p, _, _)| !p.ends_with("upload"))
+            .collect();
+        assert_eq!(sends.len(), 2_usize);
+        assert!(sends[0].0.ends_with("/api/group/sendpt"), "{}", sends[0].0);
+        assert!(sends[1].0.ends_with("/api/group/sendmsg"), "{}", sends[1].0);
+        assert_eq!(sends[1].1["message"], note1_text);
+    }
+
+    // 2. Ảnh có chú thích => 1 lệnh gửi (sendpt) + desc nối dòng giờ
+    let before = state.calls.lock().unwrap().len();
+    let (c2, r2) = tokio::time::timeout(
+        Duration::from_secs(4_u64),
+        upload_request(
+            &app,
+            &cookie,
+            "/api/thread/fake-group/sendfile",
+            &[
+                ("kind", "photo"),
+                ("type", "group"),
+                ("desc", "Anh buoi sang"),
+                ("ralo_tu_xoa_sau", "45s"),
+                ("ralo_bao_gio_xoa", "1"),
+            ],
+            Some(("anh2.png", "image/png", &png)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c2, 200_u16, "{r2}");
+    let line2 = r2["ralo_bao_gio_xoa"]["text"].as_str().unwrap();
+    assert!(line2.starts_with("🕒 Tự xoá lúc "), "{line2}");
+    assert!(r2["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+    assert!(r2["ralo_bao_gio_xoa"]["job"].is_null());
+    {
+        let calls = state.calls.lock().unwrap();
+        let sends: Vec<_> = calls[before..]
+            .iter()
+            .filter(|(p, _, _)| !p.ends_with("upload"))
+            .collect();
+        assert_eq!(sends.len(), 1_usize);
+        assert!(sends[0].0.ends_with("/api/group/sendpt"), "{}", sends[0].0);
+        assert_eq!(sends[0].1["desc"], format!("Anh buoi sang\n{line2}"));
+    }
+
+    // 3. Album 3 ảnh không chú thích => đúng 1 tin báo sau ảnh cuối
+    let before = state.calls.lock().unwrap().len();
+    let mut last_album = Value::Null;
+    for idx in 0_u64..3_u64 {
+        let idx_str = idx.to_string();
+        let (ca, ra) = tokio::time::timeout(
+            Duration::from_secs(4_u64),
+            upload_request(
+                &app,
+                &cookie,
+                "/api/thread/fake-group/sendfile",
+                &[
+                    ("kind", "photo"),
+                    ("type", "group"),
+                    ("groupLayoutId", "alb-1"),
+                    ("totalItemInGroup", "3"),
+                    ("isGroupLayout", "1"),
+                    ("idInGroup", &idx_str),
+                    ("ralo_tu_xoa_sau", "60s"),
+                    ("ralo_che_do", "thu_hoi"),
+                    ("ralo_bao_gio_xoa", "true"),
+                ],
+                Some(("alb.png", "image/png", &png)),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ca, 200_u16, "idx={idx} resp={ra}");
+        assert_eq!(ra["ralo_auto_delete"]["mode"], "thu_hoi");
+        if idx < 2_u64 {
+            assert!(ra.get("ralo_bao_gio_xoa").is_none(), "idx={idx} resp={ra}");
+        } else {
+            last_album = ra;
+        }
+    }
+    assert!(
+        last_album["ralo_bao_gio_xoa"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("🕒 Tin trên tự xoá lúc ")
+    );
+    assert!(
+        last_album["ralo_bao_gio_xoa"]["note_msg_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(last_album["ralo_bao_gio_xoa"]["job"]["mode"], "thu_hoi");
+    assert_eq!(
+        last_album["ralo_bao_gio_xoa"]["job"]["at"],
+        last_album["ralo_auto_delete"]["at"]
+    );
+    {
+        let calls = state.calls.lock().unwrap();
+        let sends: Vec<_> = calls[before..]
+            .iter()
+            .filter(|(p, _, _)| !p.ends_with("upload"))
+            .collect();
+        assert_eq!(sends.len(), 4_usize);
+        assert!(sends[0].0.ends_with("/api/group/sendpt"));
+        assert!(sends[1].0.ends_with("/api/group/sendpt"));
+        assert!(sends[2].0.ends_with("/api/group/sendpt"));
+        assert!(sends[3].0.ends_with("/api/group/sendmsg"));
+        assert_eq!(
+            sends[3].1["message"],
+            last_album["ralo_bao_gio_xoa"]["text"]
+        );
+    }
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}

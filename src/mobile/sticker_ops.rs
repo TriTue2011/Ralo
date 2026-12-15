@@ -361,7 +361,7 @@ pub async fn fetch_sticker_detail_by_sid(
     }
 
     let suggest_hosts = session.resolved_service_hosts(
-        &["suggest_sticker", "sticker"],
+        &["suggest_sticker"],
         &[DEFAULT_SUGGEST_STICKER_HOST],
     );
     let path = "/api/message/sticker/sticker_detail";

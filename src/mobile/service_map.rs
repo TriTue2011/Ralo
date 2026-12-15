@@ -618,7 +618,7 @@ pub fn extract_domain_config_hosts(raw: &Value) -> BTreeMap<String, Vec<String>>
     sanitize_service_host_lists(out)
 }
 
-/// Normalizes a `upload_config` or `photo_talk` base/endpoint URL into a full `upload-config` URL.
+/// Normalizes an `upload_config` base/endpoint URL into a full `upload-config` URL.
 pub fn normalize_upload_config_endpoint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -646,8 +646,11 @@ pub fn normalize_upload_config_endpoint(raw: &str) -> Option<String> {
 
 /// Resolves ordered `upload-config` endpoint candidates:
 /// 1) `session.service_hosts` / `service_host_lists` `"upload_config"`,
-/// 2) `session.service_hosts` / `service_host_lists` `"photo_talk"` (+ `/api/v1/video/upload-config`),
-/// 3) `defaults`.
+/// 2) `defaults`.
+///
+/// Note: APK `d17.java:14` (`PHOTO_TALK = "https://photo.api.zaloapp.com"`) and `r3e.java:50,186,188`
+/// only use `photo_talk` for legacy `/api/photo?` endpoints, NEVER for `/api/v1/video/upload-config`
+/// (which returns 404 on `photo.api.zaloapp.com`), and `ZolaClient.swift:3035-3048` only checks `"upload_config"`.
 pub fn resolve_upload_config_candidates_with_defaults(
     session: &MobileSession,
     defaults: &[&str],
@@ -669,14 +672,6 @@ pub fn resolve_upload_config_candidates_with_defaults(
             push_norm(v);
         }
     }
-    if let Some(v) = session.service_hosts.get("photo_talk") {
-        push_norm(v);
-    }
-    if let Some(list) = session.service_host_lists.get("photo_talk") {
-        for v in list {
-            push_norm(v);
-        }
-    }
     for &def in defaults {
         push_norm(def);
     }
@@ -686,10 +681,7 @@ pub fn resolve_upload_config_candidates_with_defaults(
 pub fn resolve_upload_config_candidates(session: &MobileSession) -> Vec<String> {
     resolve_upload_config_candidates_with_defaults(
         session,
-        &[
-            DEFAULT_PHOTO_TALK_UPLOAD_CONFIG_URL,
-            DEFAULT_UPLOAD_CONFIG_URL,
-        ],
+        &[DEFAULT_UPLOAD_CONFIG_URL],
     )
 }
 
@@ -744,6 +736,7 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -927,10 +920,7 @@ mod tests {
         let empty = empty_session();
         assert_eq!(
             resolve_upload_config_candidates(&empty),
-            vec![
-                DEFAULT_PHOTO_TALK_UPLOAD_CONFIG_URL.to_owned(),
-                DEFAULT_UPLOAD_CONFIG_URL.to_owned(),
-            ]
+            vec![DEFAULT_UPLOAD_CONFIG_URL.to_owned()]
         );
 
         let mut with_map = empty_session();
@@ -947,14 +937,18 @@ mod tests {
             vec!["https://upcfg.zaloapp.com/api/v1/video/upload-config".into()],
         );
         with_map.apply_service_map(incoming, 1_700_000_000_000);
+        let candidates = resolve_upload_config_candidates(&with_map);
         assert_eq!(
-            resolve_upload_config_candidates(&with_map),
+            candidates,
             vec![
                 "https://upcfg.zaloapp.com/api/v1/video/upload-config".to_owned(),
-                "https://photo.api.zaloapp.com/api/v1/video/upload-config".to_owned(),
-                "https://photo2.api.zaloapp.com/api/v1/video/upload-config".to_owned(),
                 DEFAULT_UPLOAD_CONFIG_URL.to_owned(),
             ]
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|u| u.contains("photo.api.zaloapp.com") || u.contains("photo2.api.zaloapp.com"))
         );
     }
 }

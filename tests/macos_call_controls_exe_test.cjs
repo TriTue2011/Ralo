@@ -1708,7 +1708,8 @@ describe("macOS call controls (app.js + call-video.*)", () => {
     app.hook.S.cm.id = "9001";
     app.hook.S.cm.loaded = true;
     app.hook.renderCallCard();
-    assert.equal(app.ipcMessages[0].type, "open_video_window");
+    const callIpc = app.ipcMessages.filter((m) => m.type !== "set_notification_badge");
+    assert.equal(callIpc[0].type, "open_video_window");
 
     cv = createCallVideoHarness({
       search: "?call_id=9001&account=acc-ipc",

@@ -335,20 +335,33 @@ fn fallback_group_name_uses_members_or_short_id_and_never_placeholder() {
         "Dũng".into(),
     ];
     let joined = fallback_group_name(&members, "987654321");
-    assert_eq!(joined, "An, Bình, Chi");
+    assert_eq!(joined, UNNAMED_GROUP_NAME);
     assert_ne!(joined, PLACEHOLDER_GROUP);
+    assert!(!joined.contains("An") && !joined.contains("Bình") && !joined.contains("Chi"));
+
+    assert_eq!(
+        fallback_group_name(&["Nguyễn Thử".into()], "7300000000000005728"),
+        "Nhóm (chưa có tên)"
+    );
 
     let self_only = vec!["Bạn".to_owned()];
-    let self_with_id = fallback_group_name(&self_only, "group-987654");
-    assert_eq!(self_with_id, "Nhóm (Bạn) #7654");
-    assert_ne!(self_with_id, PLACEHOLDER_GROUP);
-    assert_eq!(fallback_group_name(&self_only, "   "), "Nhóm (Bạn)");
+    assert_eq!(fallback_group_name(&self_only, "group-987654"), UNNAMED_GROUP_NAME);
+    assert_eq!(fallback_group_name(&self_only, "   "), UNNAMED_GROUP_NAME);
+    assert_eq!(fallback_group_name(&[], "group-123456"), UNNAMED_GROUP_NAME);
+    assert_eq!(fallback_group_name(&[], ""), UNNAMED_GROUP_NAME);
+}
 
-    let empty_with_id = fallback_group_name(&[], "group-123456");
-    assert_eq!(empty_with_id, "Nhóm #3456");
-    assert_ne!(empty_with_id, PLACEHOLDER_GROUP);
+#[test]
+fn contact_book_add_group_and_name_work_before_ready_while_group_ids_stays_none() {
+    let book = ContactBook::default();
+    assert!(!book.ready());
+    assert!(book.group_ids().is_none());
 
-    let empty_no_id = fallback_group_name(&[], "");
-    assert_eq!(empty_no_id, "Nhóm chưa đặt tên");
-    assert_ne!(empty_no_id, PLACEHOLDER_GROUP);
+    book.add_group("90001", UNNAMED_GROUP_NAME);
+    assert!(book.name("group", "90001").is_none());
+    assert!(is_placeholder_name(UNNAMED_GROUP_NAME));
+
+    book.add_group("90001", "  Nhóm Dự Án  ");
+    assert_eq!(book.name("group", "90001").as_deref(), Some("Nhóm Dự Án"));
+    assert!(book.group_ids().is_none());
 }

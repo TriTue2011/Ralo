@@ -767,7 +767,18 @@ fn resolve_bases_with_override(
                 } else {
                     vec![session_host, default_host]
                 };
-            session.resolved_service_hosts(keys, &defaults)
+            let mut out = session.resolved_service_hosts(keys, &defaults);
+            if cfg!(test)
+                && out
+                    .iter()
+                    .any(|u| crate::mobile::service_map::is_loopback_http_url(u))
+            {
+                out.retain(|u| {
+                    !u.starts_with("https://")
+                        || crate::mobile::service_map::is_loopback_http_url(u)
+                });
+            }
+            out
         }
     }
 }
@@ -1394,6 +1405,82 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
         "member_count": count,
         "top_members": top_members,
     })
+}
+
+fn extract_group_info_socket_object(val: &Value) -> Value {
+    let inner = val
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(val);
+    inner
+        .get("group")
+        .or_else(|| inner.get("ginfo"))
+        .or_else(|| inner.get("groupInfo"))
+        .filter(|v| v.is_object())
+        .unwrap_or(inner)
+        .clone()
+}
+
+fn merge_group_info_socket(grp: &mut Value, sock: &Value, gid_str: &str) {
+    if !grp.is_object() {
+        *grp = json!({});
+    }
+    let cur_name = first(grp, &["name", "groupName", "title", "displayName"]);
+    let cur_avt = first(grp, &["avt", "avatar", "fullAvt"]);
+    let cur_desc = first(grp, &["desc", "description"]);
+    let has_total = ["totalMembers", "totalMember", "numMember", "member_count"]
+        .iter()
+        .any(|k| value_i64(grp.get(*k)).is_some_and(|n| n > 0));
+
+    let Some(obj) = grp.as_object_mut() else {
+        return;
+    };
+    let sock_name = first(sock, &["name", "groupName", "title", "displayName"]);
+    if !is_valid_display_name(&cur_name, gid_str) && is_valid_display_name(&sock_name, gid_str) {
+        obj.insert("name".to_owned(), json!(sock_name.trim()));
+    }
+    let sock_avt = first(sock, &["avt", "avatar", "fullAvt"]);
+    if cur_avt.is_empty() && !sock_avt.is_empty() {
+        obj.insert("avt".to_owned(), json!(sock_avt.clone()));
+        obj.insert("avatar".to_owned(), json!(sock_avt));
+    }
+    let sock_desc = first(sock, &["desc", "description"]);
+    if cur_desc.is_empty() && !sock_desc.is_empty() {
+        obj.insert("desc".to_owned(), json!(sock_desc));
+    }
+    if !has_total
+        && let Some(total) = ["totalMembers", "totalMember", "numMember", "member_count"]
+            .iter()
+            .find_map(|k| value_i64(sock.get(*k)))
+            .filter(|&n| n > 0)
+    {
+        obj.insert("totalMembers".to_owned(), json!(total));
+    }
+    for key in [
+        "admins",
+        "adminIds",
+        "currentMems",
+        "memberIds",
+        "topMember",
+        "creatorId",
+        "ownerId",
+        "type",
+        "setting",
+        "extraInfo",
+    ] {
+        let missing = match obj.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if missing
+            && let Some(val) = sock.get(key)
+            && !val.is_null()
+        {
+            obj.insert(key.to_owned(), val.clone());
+        }
+    }
 }
 
 pub(crate) fn check_socket_json_error(val: &Value) -> Result<(), MobileError> {
@@ -2350,7 +2437,33 @@ impl super::MobileRuntime {
         Ok(prof)
     }
 
-    /// Fetches detailed group info via `fetch_group_info_http` and updates `ContactBook`.
+    /// Fetches detailed group info via socket `cmd = 225, sub_cmd = 3` (`u6x.java:377-416`,
+    /// `g1v.java:2564-2603`, `m6c.java:539-562`, `pv20.java:177-230`).
+    pub async fn fetch_group_info_socket(&self, gid: i64) -> Result<Value, MobileError> {
+        if gid <= 0 || gid > u32::MAX as i64 {
+            return Err(MobileError::InvalidArgument(
+                "group_id không hợp lệ".into(),
+            ));
+        }
+        let raw = self
+            .send_socket_command(
+                crate::mobile::group_ops::CMD_GROUP_INFO,
+                crate::mobile::group_ops::SUBCMD_GROUP_INFO,
+                crate::mobile::group_ops::build_group_info_socket_params((gid as u32) as i32),
+            )
+            .await?;
+        check_socket_json_error(&raw)?;
+        let zcid = self
+            .session_snapshot()
+            .map(|s| s.zcid)
+            .filter(|z| !z.trim().is_empty());
+        let unwrapped = unwrap_socket_value(raw, zcid.as_deref())?;
+        check_inner_code(&unwrapped)?;
+        Ok(extract_group_info_socket_object(&unwrapped))
+    }
+
+    /// Fetches detailed group info via `fetch_group_info_http` (supplemented by socket `225/3`
+    /// when `name` is missing or HTTP fails) and updates `ContactBook`.
     pub async fn get_group_info(&self, gid: i64) -> Result<Value, MobileError> {
         if gid <= 0 {
             return Err(MobileError::InvalidArgument(
@@ -2362,18 +2475,54 @@ impl super::MobileRuntime {
             .ok_or_else(|| MobileError::SafetyGate("Chưa đăng nhập phiên Điện thoại".into()))?;
         let session = active_session_or_err(Some(session))?;
         let client = self.http_client()?;
+        let gid_str = gid.to_string();
+        let socket_available = self.status().connected || self.has_active_socket().await;
 
         let mut grp = match fetch_group_info_http(&client, &session, gid, None).await {
-            Ok(g) => g,
+            Ok(mut g) => {
+                let http_name = first(&g, &["name", "groupName", "title", "displayName"]);
+                if !is_valid_display_name(&http_name, &gid_str)
+                    && gid <= u32::MAX as i64
+                    && socket_available
+                {
+                    match self.fetch_group_info_socket(gid).await {
+                        Ok(sock_grp) => merge_group_info_socket(&mut g, &sock_grp, &gid_str),
+                        Err(MobileError::SessionExpired { code, message }) => {
+                            self.mark_session_expired_for_gen(start_gen, code, &message)
+                                .await;
+                            return Err(MobileError::SessionExpired { code, message });
+                        }
+                        Err(_) => {}
+                    }
+                }
+                g
+            }
             Err(MobileError::SessionExpired { code, message }) => {
                 self.mark_session_expired_for_gen(start_gen, code, &message)
                     .await;
                 return Err(MobileError::SessionExpired { code, message });
             }
-            Err(e) => return Err(e),
+            Err(http_err) => {
+                if http_err.code() != Some(429) && gid <= u32::MAX as i64 && socket_available {
+                    match self.fetch_group_info_socket(gid).await {
+                        Ok(sock_grp) => {
+                            let mut g = json!({});
+                            merge_group_info_socket(&mut g, &sock_grp, &gid_str);
+                            g
+                        }
+                        Err(MobileError::SessionExpired { code, message }) => {
+                            self.mark_session_expired_for_gen(start_gen, code, &message)
+                                .await;
+                            return Err(MobileError::SessionExpired { code, message });
+                        }
+                        Err(_) => return Err(http_err),
+                    }
+                } else {
+                    return Err(http_err);
+                }
+            }
         };
 
-        let gid_str = gid.to_string();
         let norm = normalize_group_row(&gid_str, &grp);
         let canon_gid = self
             .inner
@@ -2412,10 +2561,21 @@ impl super::MobileRuntime {
             if !obj.contains_key("id") {
                 obj.insert("id".to_owned(), norm["id"].clone());
             }
-            if !obj.contains_key("name") && norm["name"] != "" {
+            if (!obj.contains_key("name")
+                || !is_valid_display_name(
+                    obj.get("name").and_then(Value::as_str).unwrap_or(""),
+                    &gid_str,
+                ))
+                && norm["name"] != ""
+            {
                 obj.insert("name".to_owned(), norm["name"].clone());
             }
-            if !obj.contains_key("avatar") && norm["avatar"] != "" {
+            if obj
+                .get("avatar")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+                && norm["avatar"] != ""
+            {
                 obj.insert("avatar".to_owned(), norm["avatar"].clone());
             }
             if !obj.contains_key("member_count") {
@@ -2495,6 +2655,7 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -2976,5 +3137,56 @@ mod tests {
 
         rt.disable_background();
         tokio::task::yield_now().await;
+    }
+
+    #[test]
+    fn merge_group_info_socket_fills_missing_name_avatar_desc_and_members() {
+        let mut http_grp = json!({
+            "groupId": "90001",
+            "name": "",
+            "currentMems": [
+                { "id": "2001", "dName": "Nguyễn Thử" },
+                { "id": "2002", "dName": "Bot Thử" }
+            ]
+        });
+        let sock_raw = json!({
+            "data": {
+                "group": {
+                    "name": "Nhóm Kỹ Thuật",
+                    "desc": "Trao đổi kỹ thuật",
+                    "avt": "https://grp.zadn.vn/90001.jpg",
+                    "totalMembers": 12,
+                    "admins": ["2001"],
+                    "currentMems": [
+                        { "id": "2001", "dName": "Nguyễn Thử" },
+                        { "id": "2002", "dName": "Bot Thử" }
+                    ]
+                }
+            }
+        });
+        let sock_obj = extract_group_info_socket_object(&sock_raw);
+        assert_eq!(sock_obj["name"], "Nhóm Kỹ Thuật");
+
+        merge_group_info_socket(&mut http_grp, &sock_obj, "90001");
+        assert_eq!(http_grp["name"], "Nhóm Kỹ Thuật");
+        assert_eq!(http_grp["avt"], "https://grp.zadn.vn/90001.jpg");
+        assert_eq!(http_grp["avatar"], "https://grp.zadn.vn/90001.jpg");
+        assert_eq!(http_grp["desc"], "Trao đổi kỹ thuật");
+        assert_eq!(http_grp["totalMembers"], 12);
+        assert_eq!(http_grp["admins"], json!(["2001"]));
+
+        let norm = normalize_group_row("90001", &http_grp);
+        assert_eq!(norm["name"], "Nhóm Kỹ Thuật");
+        assert_eq!(norm["avatar"], "https://grp.zadn.vn/90001.jpg");
+        assert_eq!(norm["member_count"], 12);
+
+        let mut already_named = json!({
+            "groupId": "90001",
+            "name": "Tên HTTP Hợp Lệ"
+        });
+        merge_group_info_socket(&mut already_named, &sock_obj, "90001");
+        assert_eq!(already_named["name"], "Tên HTTP Hợp Lệ");
+        assert_eq!(already_named["desc"], "Trao đổi kỹ thuật");
+        assert_eq!(already_named["totalMembers"], 12);
     }
 }

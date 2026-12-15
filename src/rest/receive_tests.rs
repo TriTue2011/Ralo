@@ -822,3 +822,628 @@ async fn zalo_ttl_expired_messages_are_hidden_by_default_and_exposed_with_includ
     assert_eq!(code, 200);
     assert_eq!(retention["usage"]["messages"], 5);
 }
+
+#[tokio::test]
+async fn zalo_ttl_expired_policy_rest_api_keep_preview_delete_and_multi_account_isolation() {
+    async fn send_bytes(app: &Router, path: &str, cookie: &str) -> (u16, Vec<u8>) {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("Cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let code = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (code, bytes.to_vec())
+    }
+
+    let upstream = FakeZalo::spawn(Router::new().fallback(|| async { Json(envelope(&json!({}))) })).await;
+    let root = Fixture::new();
+    let now = crate::auth::now();
+
+    let accounts = crate::accounts::Accounts::open(&root.0, None);
+    let dir_two = accounts.prepare_additional("two").unwrap();
+    let s_one: Session = serde_json::from_value(json!({
+        "uid": "one",
+        "zpw_sek": "fake-cookie-one",
+        "zpw_enk": fake_key(),
+        "device_id": "device-one",
+        "client": "pc",
+        "poll_msg_urls": [format!("http://{}/poll", upstream.addr)]
+    }))
+    .unwrap();
+    let s_two: Session = serde_json::from_value(json!({
+        "uid": "two",
+        "zpw_sek": "fake-cookie-two",
+        "zpw_enk": fake_key(),
+        "device_id": "device-two",
+        "client": "pc"
+    }))
+    .unwrap();
+    SessionStore::new(&root.0).save(&s_one).unwrap();
+    SessionStore::new(&dir_two).save(&s_two).unwrap();
+
+    let store1 = crate::store::Store::open(&root.0, "one").unwrap();
+    store1.record("user", "peer-a", &json!({
+        "id": "m-exp-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin tu huy a",
+        "time": now - 120.0,
+        "kind": "file",
+        "is_self": false,
+        "ttl": 10_000,
+        "file_name": "a.pdf",
+        "file_url": "https://cdn.example/a.pdf",
+        "raw": {"msgId": "m-exp-a", "ttl": 10_000, "msgType": "share.file"}
+    })).unwrap();
+    store1.record("user", "peer-a", &json!({
+        "id": "m-norm-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin thuong a",
+        "time": now - 60.0,
+        "is_self": false,
+        "raw": {"msgId": "m-norm-a"}
+    })).unwrap();
+    store1.record("user", "peer-a", &json!({
+        "id": "m-active-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin con han a",
+        "time": now - 10.0,
+        "is_self": false,
+        "ttl": 600_000,
+        "raw": {"msgId": "m-active-a", "ttl": 600_000}
+    })).unwrap();
+    store1.record("user", "peer-a", &json!({
+        "id": "m-recalled-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "",
+        "recalled": true,
+        "time": now - 200.0,
+        "is_self": false,
+        "ttl": 10_000,
+        "raw": {"msgId": "m-recalled-a", "ttl": 10_000}
+    })).unwrap();
+    let pending_ralo = json!({
+        "id": "m-ralo-pending",
+        "sender_id": "one",
+        "text": "hen gio ralo",
+        "time": now - 30.0,
+        "is_self": true,
+        "raw": {"msgId": "m-ralo-pending"}
+    });
+    store1.record("user", "peer-a", &pending_ralo).unwrap();
+    let scheduler = crate::auto_delete::Scheduler::open(root.0.join("auto_delete.json")).unwrap();
+    scheduler.add("user", "peer-a", pending_ralo, now + 3600.0, "auto").unwrap();
+
+    store1.record("user", "peer-b", &json!({
+        "id": "m-exp-b",
+        "sender_id": "peer-b",
+        "sender_name": "Peer B",
+        "text": "tin tu huy b",
+        "time": now - 90.0,
+        "is_self": false,
+        "ttl": 10_000,
+        "raw": {"msgId": "m-exp-b", "ttl": 10_000}
+    })).unwrap();
+    store1.record("user", "peer-b", &json!({
+        "id": "m-norm-b",
+        "sender_id": "peer-b",
+        "sender_name": "Peer B",
+        "text": "tin thuong b",
+        "time": now - 40.0,
+        "is_self": false,
+        "raw": {"msgId": "m-norm-b"}
+    })).unwrap();
+    drop(store1);
+
+    let payload: &[u8] = b"EXPIRED-A-PDF-BYTES";
+    let cache_dir_one = root.0.join(format!("m7-downloads-{}", crate::auth::digest("one")));
+    std::fs::create_dir_all(&cache_dir_one).unwrap();
+    let key_a = crate::auth::digest(
+        &json!(["user", "peer-a", "m-exp-a", "https://cdn.example/a.pdf"]).to_string(),
+    );
+    let cache_file_a = cache_dir_one.join(&key_a);
+    let cache_ready_a = cache_dir_one.join(format!("{key_a}.ready"));
+    std::fs::write(&cache_file_a, payload).unwrap();
+    std::fs::write(&cache_ready_a, b"1").unwrap();
+
+    let store2 = crate::store::Store::open(&dir_two, "two").unwrap();
+    store2.record("user", "peer-two", &json!({
+        "id": "m-two-exp",
+        "sender_id": "peer-two",
+        "sender_name": "Peer Two",
+        "text": "tin tu huy hai",
+        "time": now - 120.0,
+        "kind": "file",
+        "is_self": false,
+        "ttl": 10_000,
+        "file_name": "two.pdf",
+        "file_url": "https://cdn.example/two.pdf",
+        "raw": {"msgId": "m-two-exp", "ttl": 10_000, "msgType": "share.file"}
+    })).unwrap();
+    store2.record("user", "peer-two", &json!({
+        "id": "m-two-norm",
+        "sender_id": "peer-two",
+        "sender_name": "Peer Two",
+        "text": "tin thuong hai",
+        "time": now - 30.0,
+        "is_self": false,
+        "raw": {"msgId": "m-two-norm"}
+    })).unwrap();
+    drop(store2);
+
+    let cache_dir_two = dir_two.join(format!("m7-downloads-{}", crate::auth::digest("two")));
+    std::fs::create_dir_all(&cache_dir_two).unwrap();
+    let key_two = crate::auth::digest(
+        &json!(["user", "peer-two", "m-two-exp", "https://cdn.example/two.pdf"]).to_string(),
+    );
+    let cache_file_two = cache_dir_two.join(&key_two);
+    std::fs::write(&cache_file_two, b"TWO-PDF-BYTES").unwrap();
+
+    let endpoints = ZaloEndpoints::loopback(upstream.addr);
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        endpoints.clone(),
+    );
+    let cookie = login_ok(&app).await;
+
+    // 1) Default policy is "keep" on both accounts.
+    let (code, _, pol1) = send(&app, "GET", "/api/settings/zalo_ttl_expired?account=one", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(pol1["ok"], true);
+    assert_eq!(pol1["policy"], "keep");
+    let (code, _, pol2) = send(&app, "GET", "/api/settings/zalo_ttl_expired?account=two", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(pol2["policy"], "keep");
+
+    // 2) Keep mode hides expired msgs by default, exposes them with ?include_expired=1, and serves cached file.
+    let (code, _, hist_def) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!hist_def["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-exp-a"));
+    let (code, _, hist_inc) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(hist_inc["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-exp-a" && m["expired"] == true));
+    let (code, dl_keep) = send_bytes(&app, "/api/file/download?account=one&thread_type=user&thread_id=peer-a&msg_id=m-exp-a", &cookie).await;
+    assert_eq!(code, 200);
+    assert_eq!(dl_keep, payload);
+
+    // 3) Preview reports expired counts & freed bytes without modifying DB or disk.
+    let (code, _, preview) = send(&app, "GET", "/api/settings/zalo_ttl_expired/preview?account=one", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["policy"], "keep");
+    assert_eq!(preview["expired_messages"], 2);
+    assert_eq!(preview["expired_files"], 1);
+    assert_eq!(preview["freed_bytes"], payload.len() as u64);
+    assert!(cache_file_a.exists());
+    let (code, _, hist_still) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(hist_still["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-exp-a"));
+
+    // 4) Invalid policy returns 400.
+    let (code, _, invalid_resp) = send(&app, "POST", "/api/settings/zalo_ttl_expired?account=one", &cookie, r#"{"policy":"invalid"}"#).await;
+    assert_eq!(code, 400);
+    assert_eq!(invalid_resp["error"], "chinh_sach_tin_het_han_khong_hop_le");
+
+    // 5) Switch account "one" to "delete" -> immediate purge report.
+    let (code, _, del_resp) = send(&app, "POST", "/api/settings/zalo_ttl_expired?account=one", &cookie, r#"{"policy":"delete"}"#).await;
+    assert_eq!(code, 200);
+    assert_eq!(del_resp["ok"], true);
+    assert_eq!(del_resp["policy"], "delete");
+    assert_eq!(del_resp["previous_policy"], "keep");
+    assert_eq!(del_resp["purged"]["messages_deleted"], 2);
+    assert_eq!(del_resp["purged"]["files_deleted"], 1);
+    assert_eq!(del_resp["purged"]["freed_bytes"], payload.len() as u64);
+
+    // 6) Verify purged state across all REST APIs, preserved items, and account "two" isolation.
+    let (code, _, hist_after) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    let msgs_after = hist_after["messages"].as_array().unwrap();
+    assert!(!msgs_after.iter().any(|m| m["id"] == "m-exp-a"));
+    assert!(msgs_after.iter().any(|m| m["id"] == "m-norm-a"));
+    assert!(msgs_after.iter().any(|m| m["id"] == "m-active-a"));
+    assert!(msgs_after.iter().any(|m| m["id"] == "m-recalled-a"));
+    assert!(msgs_after.iter().any(|m| m["id"] == "m-ralo-pending"));
+
+    let (code, _, search_after) = send(&app, "GET", "/api/history/search?account=one&q=tu%20huy&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_after["total"], 0);
+
+    let (code, _, export_after) = send(&app, "GET", "/api/thread/peer-a/export?account=one&format=json&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!export_after["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-exp-a"));
+
+    let (code, _, file_list_after) = send(&app, "GET", "/api/file/list?account=one&thread_type=user&thread_id=peer-a&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(!file_list_after["files"].as_array().unwrap().iter().any(|f| f["msg_id"] == "m-exp-a"));
+
+    let (code, _) = send_bytes(&app, "/api/file/download?account=one&thread_type=user&thread_id=peer-a&msg_id=m-exp-a", &cookie).await;
+    assert_eq!(code, 404);
+    assert!(!cache_file_a.exists());
+    assert!(!cache_ready_a.exists());
+
+    let (code, _, ad_after) = send(&app, "GET", "/api/auto-delete?account=one", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(ad_after["jobs"].as_array().unwrap().iter().any(|j| j["status"] == "pending" && j["message"]["id"] == "m-ralo-pending"));
+
+    // Account "two" remains untouched in "keep" mode.
+    let (code, _, pol2_after) = send(&app, "GET", "/api/settings/zalo_ttl_expired?account=two", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(pol2_after["policy"], "keep");
+    let (code, _, hist2_inc) = send(&app, "GET", "/api/thread/peer-two/history?account=two&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert!(hist2_inc["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-two-exp" && m["expired"] == true));
+    assert!(cache_file_two.exists());
+
+    // 7) Insert late expired message directly in DB, then open thread history -> purged on open.
+    let store_late = crate::store::Store::open(&root.0, "one").unwrap();
+    store_late.record("user", "peer-b", &json!({
+        "id": "m-exp-late",
+        "sender_id": "peer-b",
+        "sender_name": "Peer B",
+        "text": "tin tu huy tre",
+        "time": now - 120.0,
+        "is_self": false,
+        "ttl": 10_000,
+        "raw": {"msgId": "m-exp-late", "ttl": 10_000}
+    })).unwrap();
+    drop(store_late);
+
+    let (code, _, hist_b) = send(&app, "GET", "/api/thread/peer-b/history?account=one&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    let msgs_b = hist_b["messages"].as_array().unwrap();
+    assert!(!msgs_b.iter().any(|m| m["id"] == "m-exp-late"));
+    assert!(msgs_b.iter().any(|m| m["id"] == "m-norm-b"));
+    let db_b = crate::store::Store::open(&root.0, "one")
+        .unwrap()
+        .history_with_options("user", "peer-b", 20, 0, None, true)
+        .unwrap()
+        .0;
+    assert!(!db_b.iter().any(|m| m["id"] == "m-exp-late"));
+
+    // 8) Persistence across router restart, then switch back to "keep".
+    drop(app);
+    let app2 = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        endpoints.clone(),
+    );
+    let cookie2 = login_ok(&app2).await;
+    let (code, _, pol1_restarted) = send(&app2, "GET", "/api/settings/zalo_ttl_expired?account=one", &cookie2, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(pol1_restarted["policy"], "delete");
+
+    let (code, _, back_keep) = send(&app2, "POST", "/api/settings/zalo_ttl_expired?account=one", &cookie2, r#"{"policy":"keep"}"#).await;
+    assert_eq!(code, 200);
+    assert_eq!(back_keep["ok"], true);
+    assert_eq!(back_keep["policy"], "keep");
+    assert_eq!(back_keep["previous_policy"], "delete");
+    assert_eq!(back_keep["purged"], Value::Null);
+
+    drop(app2);
+    let app3 = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        endpoints,
+    );
+    let cookie3 = login_ok(&app3).await;
+    let (code, _, pol1_keep_persisted) = send(&app3, "GET", "/api/settings/zalo_ttl_expired?account=one", &cookie3, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(pol1_keep_persisted["policy"], "keep");
+}
+
+#[tokio::test]
+async fn ralo_auto_delete_keep_rest_api_isolation_and_visibility() {
+    async fn send_bytes(app: &Router, path: &str, cookie: &str) -> (u16, Vec<u8>) {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("Cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let code = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (code, bytes.to_vec())
+    }
+
+    let upstream = FakeZalo::spawn(Router::new().fallback(|| async { Json(envelope(&json!({}))) })).await;
+    let root = Fixture::new();
+    let now = crate::auth::now();
+
+    let accounts = crate::accounts::Accounts::open(&root.0, None);
+    let dir_two = accounts.prepare_additional("two").unwrap();
+    accounts.prepare_additional("three").unwrap();
+    let s_one: Session = serde_json::from_value(json!({
+        "uid": "one",
+        "zpw_sek": "fake-cookie-one",
+        "zpw_enk": fake_key(),
+        "device_id": "device-one",
+        "client": "pc",
+        "poll_msg_urls": [format!("http://{}/poll", upstream.addr)]
+    }))
+    .unwrap();
+    let s_two: Session = serde_json::from_value(json!({
+        "uid": "two",
+        "zpw_sek": "fake-cookie-two",
+        "zpw_enk": fake_key(),
+        "device_id": "device-two",
+        "client": "pc"
+    }))
+    .unwrap();
+    SessionStore::new(&root.0).save(&s_one).unwrap();
+    SessionStore::new(&dir_two).save(&s_two).unwrap();
+
+    let store1 = crate::store::Store::open(&root.0, "one").unwrap();
+    let kept_ralo_msg = json!({
+        "id": "m-ralo-del-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin ralo da xoa",
+        "time": now - 100.0,
+        "kind": "file",
+        "is_self": false,
+        "file_name": "kept-ralo.pdf",
+        "file_url": "https://cdn.example/kept-ralo.pdf",
+        "raw": {"msgId": "m-ralo-del-a", "msgType": "share.file"}
+    });
+    store1.record("user", "peer-a", &kept_ralo_msg).unwrap();
+    let marked_ralo = store1
+        .mark_ralo_deleted(
+            "user",
+            "peer-a",
+            &json!({"msgId": "m-ralo-del-a"}),
+            now - 50.0,
+            "phia_toi",
+            "xoa_phia_toi",
+        )
+        .unwrap();
+    assert_eq!(marked_ralo, vec!["m-ralo-del-a"]);
+    store1.record("user", "peer-a", &json!({
+        "id": "m-norm-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin thuong a",
+        "time": now - 60.0,
+        "is_self": false,
+        "raw": {"msgId": "m-norm-a"}
+    })).unwrap();
+    store1.record("user", "peer-a", &json!({
+        "id": "m-srv-exp-a",
+        "sender_id": "peer-a",
+        "sender_name": "Peer A",
+        "text": "tin het han may chu",
+        "time": now - 120.0,
+        "kind": "file",
+        "is_self": false,
+        "ttl": 10_000,
+        "file_name": "srv-exp.pdf",
+        "file_url": "https://cdn.example/srv-exp.pdf",
+        "raw": {"msgId": "m-srv-exp-a", "ttl": 10_000, "msgType": "share.file"}
+    })).unwrap();
+    drop(store1);
+
+    let cache_dir_one = root.0.join(format!("m7-downloads-{}", crate::auth::digest("one")));
+    std::fs::create_dir_all(&cache_dir_one).unwrap();
+    let key_ralo = crate::auth::digest(
+        &json!(["user", "peer-a", "m-ralo-del-a", "https://cdn.example/kept-ralo.pdf"]).to_string(),
+    );
+    std::fs::write(cache_dir_one.join(&key_ralo), b"KEPT-RALO-PDF-BYTES").unwrap();
+    std::fs::write(cache_dir_one.join(format!("{key_ralo}.ready")), b"1").unwrap();
+    let key_srv = crate::auth::digest(
+        &json!(["user", "peer-a", "m-srv-exp-a", "https://cdn.example/srv-exp.pdf"]).to_string(),
+    );
+    let cache_file_srv = cache_dir_one.join(&key_srv);
+    std::fs::write(&cache_file_srv, b"SRV-EXP-PDF-BYTES").unwrap();
+    std::fs::write(cache_dir_one.join(format!("{key_srv}.ready")), b"1").unwrap();
+
+    let endpoints = ZaloEndpoints::loopback(upstream.addr);
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        endpoints,
+    );
+    let cookie = login_ok(&app).await;
+
+    // 1) Auth (401), unknown account (404), and validation (400).
+    let (code, _, body) = send(&app, "GET", "/api/thread/peer-a/auto_delete_keep", "", "").await;
+    assert_eq!((code, body), (401, json!({"error": "chua_dang_nhap_app"})));
+    let (code, _, body) = send(&app, "POST", "/api/thread/peer-a/auto_delete_keep", "", r#"{"giu_ban_luu":true}"#).await;
+    assert_eq!((code, body), (401, json!({"error": "chua_dang_nhap_app"})));
+
+    let (code, _, body) = send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?account=three", &cookie, "").await;
+    assert_eq!((code, body), (401, json!({"error": "chua_dang_nhap"})));
+    let (code, _, body) = send(&app, "POST", "/api/thread/peer-a/auto_delete_keep?account=three", &cookie, r#"{"giu_ban_luu":true}"#).await;
+    assert_eq!((code, body), (401, json!({"error": "chua_dang_nhap"})));
+
+    let (code, _, body) = send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?account=unknown", &cookie, "").await;
+    assert_eq!((code, body), (404, json!({"error": "khong_ro_tai_khoan"})));
+    let (code, _, body) = send(&app, "POST", "/api/thread/peer-a/auto_delete_keep?account=unknown", &cookie, r#"{"giu_ban_luu":true}"#).await;
+    assert_eq!((code, body), (404, json!({"error": "khong_ro_tai_khoan"})));
+
+    for bad_body in ["{}", r#"{"giu_ban_luu":"true"}"#, r#"{"giu_ban_luu":1}"#] {
+        let (code, _, body) = send(&app, "POST", "/api/thread/peer-a/auto_delete_keep?account=one", &cookie, bad_body).await;
+        assert_eq!((code, body), (400, json!({"error": "giu_ban_luu_khong_hop_le"})));
+    }
+    let (code, _, body) = send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?type=other&account=one", &cookie, "").await;
+    assert_eq!((code, body), (400, json!({"error": "type phai la user|group"})));
+    let (code, _, body) = send(&app, "POST", "/api/thread/peer-a/auto_delete_keep?account=one", &cookie, r#"{"type":"other","giu_ban_luu":true}"#).await;
+    assert_eq!((code, body), (400, json!({"error": "type phai la user|group"})));
+
+    // 2) Default false, toggle true/false, per-thread & multi-account isolation.
+    for path in [
+        "/api/thread/peer-a/auto_delete_keep?type=user&account=one",
+        "/api/thread/peer-b/auto_delete_keep?type=user&account=one",
+        "/api/thread/peer-a/auto_delete_keep?type=group&account=one",
+        "/api/thread/peer-a/auto_delete_keep?type=user&account=two",
+    ] {
+        let (code, headers, body) = send(&app, "GET", path, &cookie, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["thread_id"], if path.contains("peer-b") { "peer-b" } else { "peer-a" });
+        assert_eq!(body["giu_ban_luu"], false);
+    }
+
+    let (code, headers, set_a) = send(
+        &app,
+        "POST",
+        "/api/thread/peer-a/auto_delete_keep?account=one",
+        &cookie,
+        r#"{"giu_ban_luu":true}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
+    assert_eq!(set_a, json!({"ok": true, "type": "user", "thread_id": "peer-a", "giu_ban_luu": true}));
+
+    assert_eq!(
+        send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?account=one", &cookie, "").await.2["giu_ban_luu"],
+        true
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/thread/peer-b/auto_delete_keep?account=one", &cookie, "").await.2["giu_ban_luu"],
+        false
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?type=group&account=one", &cookie, "").await.2["giu_ban_luu"],
+        false
+    );
+    assert_eq!(
+        send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?account=two", &cookie, "").await.2["giu_ban_luu"],
+        false
+    );
+
+    let (code, _, set_grp) = send(
+        &app,
+        "POST",
+        "/api/thread/peer-a/auto_delete_keep?account=one",
+        &cookie,
+        r#"{"type":"group","giu_ban_luu":true}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(set_grp, json!({"ok": true, "type": "group", "thread_id": "peer-a", "giu_ban_luu": true}));
+
+    let (code, _, unset_grp) = send(
+        &app,
+        "POST",
+        "/api/thread/peer-a/auto_delete_keep?type=group&account=one",
+        &cookie,
+        r#"{"giu_ban_luu":false}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(unset_grp, json!({"ok": true, "type": "group", "thread_id": "peer-a", "giu_ban_luu": false}));
+    assert_eq!(
+        send(&app, "GET", "/api/thread/peer-a/auto_delete_keep?account=one", &cookie, "").await.2["giu_ban_luu"],
+        true
+    );
+
+    // 3) Policy "delete" purges server-TTL expired message while kept Ralo-deleted message remains visible via include_expired=1.
+    let (code, _, del_pol) = send(
+        &app,
+        "POST",
+        "/api/settings/zalo_ttl_expired?account=one",
+        &cookie,
+        r#"{"policy":"delete"}"#,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(del_pol["policy"], "delete");
+    assert_eq!(del_pol["purged"]["messages_deleted"], 1);
+    assert_eq!(del_pol["purged"]["files_deleted"], 1);
+    assert!(!cache_file_srv.exists());
+
+    // Default (hidden):
+    let (code, _, hist_def) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0", &cookie, "").await;
+    assert_eq!(code, 200);
+    let msgs_def = hist_def["messages"].as_array().unwrap();
+    assert_eq!(msgs_def.len(), 1);
+    assert_eq!(msgs_def[0]["id"], "m-norm-a");
+
+    let (code, _, search_def) = send(&app, "GET", "/api/history/search?account=one&q=tin%20ralo%20da%20xoa", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_def["total"], 0);
+
+    let (code, _, exp_json_def) = send(&app, "GET", "/api/thread/peer-a/export?account=one&format=json", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(exp_json_def["count"], 1);
+    assert!(exp_json_def["messages"][0].get("ralo_deleted").is_none());
+
+    let (code, txt_def_bytes) = send_bytes(&app, "/api/thread/peer-a/export?account=one&format=txt", &cookie).await;
+    assert_eq!(code, 200);
+    let txt_def = String::from_utf8(txt_def_bytes).unwrap();
+    assert!(!txt_def.contains("tin ralo da xoa"));
+    assert!(!txt_def.contains("[Đã tự xoá (Ralo)]"));
+
+    let (code, html_def_bytes) = send_bytes(&app, "/api/thread/peer-a/export?account=one&format=html", &cookie).await;
+    assert_eq!(code, 200);
+    let html_def = String::from_utf8(html_def_bytes).unwrap();
+    assert!(!html_def.contains("tin ralo da xoa"));
+    assert!(!html_def.contains("[Đã tự xoá (Ralo)]"));
+
+    let (code, _, files_def) = send(&app, "GET", "/api/file/list?account=one&thread_type=user&thread_id=peer-a", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(files_def["files"].as_array().unwrap().len(), 0);
+
+    // With ?include_expired=1:
+    let (code, _, hist_inc) = send(&app, "GET", "/api/thread/peer-a/history?account=one&mark_read=0&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    let msgs_inc = hist_inc["messages"].as_array().unwrap();
+    assert!(!msgs_inc.iter().any(|m| m["id"] == "m-srv-exp-a"));
+    let ralo_hist_row = msgs_inc.iter().find(|m| m["id"] == "m-ralo-del-a").unwrap();
+    assert_eq!(ralo_hist_row["ralo_deleted"], true);
+
+    let (code, _, search_inc) = send(&app, "GET", "/api/history/search?account=one&q=tin%20ralo%20da%20xoa&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_inc["total"], 1);
+    assert_eq!(search_inc["messages"][0]["id"], "m-ralo-del-a");
+    assert_eq!(search_inc["messages"][0]["ralo_deleted"], true);
+
+    let (code, _, search_srv) = send(&app, "GET", "/api/history/search?account=one&q=het%20han%20may%20chu&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(search_srv["total"], 0);
+
+    let (code, _, exp_json_inc) = send(&app, "GET", "/api/thread/peer-a/export?account=one&format=json&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(exp_json_inc["count"], 2);
+    let exp_rows = exp_json_inc["messages"].as_array().unwrap();
+    let ralo_exp = exp_rows.iter().find(|m| m["text"] == "tin ralo da xoa").unwrap();
+    assert_eq!(ralo_exp["ralo_deleted"], true);
+    assert_eq!(ralo_exp["ralo_deleted_mode"], "phia_toi");
+    assert_eq!(ralo_exp["ralo_deleted_result"], "xoa_phia_toi");
+    assert!(ralo_exp["ralo_deleted_at"].is_number());
+    let norm_exp = exp_rows.iter().find(|m| m["text"] == "tin thuong a").unwrap();
+    assert!(norm_exp.get("ralo_deleted").is_none());
+
+    let (code, txt_inc_bytes) = send_bytes(&app, "/api/thread/peer-a/export?account=one&format=txt&include_expired=1", &cookie).await;
+    assert_eq!(code, 200);
+    let txt_inc = String::from_utf8(txt_inc_bytes).unwrap();
+    assert!(txt_inc.contains("tin ralo da xoa"));
+    assert!(txt_inc.contains("[Đã tự xoá (Ralo)]"));
+    assert!(!txt_inc.contains("tin het han may chu"));
+
+    let (code, html_inc_bytes) = send_bytes(&app, "/api/thread/peer-a/export?account=one&format=html&include_expired=1", &cookie).await;
+    assert_eq!(code, 200);
+    let html_inc = String::from_utf8(html_inc_bytes).unwrap();
+    assert!(html_inc.contains("tin ralo da xoa"));
+    assert!(html_inc.contains(r##"<div class="msg expired">"##));
+    assert!(html_inc.contains("[Đã tự xoá (Ralo)]"));
+    assert!(!html_inc.contains("tin het han may chu"));
+
+    let (code, _, files_inc) = send(&app, "GET", "/api/file/list?account=one&thread_type=user&thread_id=peer-a&include_expired=1", &cookie, "").await;
+    assert_eq!(code, 200);
+    let file_rows = files_inc["files"].as_array().unwrap();
+    assert_eq!(file_rows.len(), 1);
+    assert_eq!(file_rows[0]["msg_id"], "m-ralo-del-a");
+    assert_eq!(file_rows[0]["ralo_deleted"], true);
+}

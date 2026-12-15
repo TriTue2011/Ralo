@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::super::{App, error, send::bad};
 use super::mobile_common::{
     dispatch_with, mobile_error_response, parse_bool_default, parse_i64_default, parse_ids_i32,
-    parse_optional_str, parse_required_str, parse_str_list, resolve_host, socket_call_checked,
+    parse_optional_str, parse_required_str, parse_str_list, resolve_hosts, socket_call_checked,
     socket_checked,
 };
 use crate::mobile::{
@@ -20,7 +20,7 @@ use crate::mobile::{
     group_ops::*,
     login::MobileError,
     session::MobileSession,
-    svc_common::resolve_group_api_host,
+    svc_common::resolve_group_api_hosts,
 };
 
 /// 34 hành động mục Nhóm chạy qua phiên Điện thoại (`mobile: true`).
@@ -89,24 +89,24 @@ async fn execute(
 ) -> Result<Value, Response> {
     match action {
         "get_group_list_v3" => {
-            let host = resolve_host(app, session_gen, resolve_group_api_host(&session)).await?;
+            let _hosts = resolve_hosts(app, session_gen, resolve_group_api_hosts(&session)).await?;
             let client = map_mobile_err(app, session_gen, app.zalo.mobile.http_client()).await?;
             let (rows, group_ids, raw) = map_mobile_err(
                 app,
                 session_gen,
-                fetch_groups_http(&client, &session, Some(&host)).await,
+                fetch_groups_http(&client, &session, None).await,
             )
             .await?;
             remember_groups_in_book(app, &rows);
             Ok(normalize_group_list_v3(&rows, &group_ids, &raw))
         }
         "get_e2ee_group_list" => {
-            let host = resolve_host(app, session_gen, resolve_group_api_host(&session)).await?;
+            let _hosts = resolve_hosts(app, session_gen, resolve_group_api_hosts(&session)).await?;
             let client = map_mobile_err(app, session_gen, app.zalo.mobile.http_client()).await?;
             let (rows, _group_ids, raw) = map_mobile_err(
                 app,
                 session_gen,
-                fetch_groups_http(&client, &session, Some(&host)).await,
+                fetch_groups_http(&client, &session, None).await,
             )
             .await?;
             remember_groups_in_book(app, &rows);
@@ -125,7 +125,7 @@ async fn execute(
                     "grids",
                 ],
             )?;
-            let host = resolve_host(app, session_gen, resolve_group_api_host(&session)).await?;
+            let _hosts = resolve_hosts(app, session_gen, resolve_group_api_hosts(&session)).await?;
             let client = map_mobile_err(app, session_gen, app.zalo.mobile.http_client()).await?;
             let mut grid_info_map = Map::new();
             let mut single_detail: Option<Value> = None;
@@ -136,21 +136,15 @@ async fn execute(
                 let raw = map_mobile_err(
                     app,
                     session_gen,
-                    fetch_group_info_http(&client, &session, gid, Some(&host)).await,
+                    fetch_group_info_http(&client, &session, gid, None).await,
                 )
                 .await?;
                 let mut detail = normalize_group_detail(gid, &raw);
+                canonicalize_group_detail_ids(&mut detail, &id_map);
                 let canon_gid = id_map.canonical_id(
                     crate::mobile::id_map::IdKind::Group,
                     &gid.to_string(),
                 );
-                if let Some(obj) = detail.as_object_mut() {
-                    for k in ["id", "groupId", "grid"] {
-                        if obj.contains_key(k) {
-                            obj.insert(k.to_owned(), json!(canon_gid));
-                        }
-                    }
-                }
                 let name = detail.get("name").and_then(Value::as_str).unwrap_or("");
                 book.add_group(&canon_gid, name);
                 if single {
@@ -181,19 +175,25 @@ async fn execute(
                     "thread_id",
                 ],
             )?;
-            let host = resolve_host(app, session_gen, resolve_group_api_host(&session)).await?;
+            let _hosts = resolve_hosts(app, session_gen, resolve_group_api_hosts(&session)).await?;
             let client = map_mobile_err(app, session_gen, app.zalo.mobile.http_client()).await?;
             let mut grid_info_map = Map::new();
             let mut groups = Vec::with_capacity(gids.len());
+            let id_map = app.zalo.mobile.id_map();
             for gid in gids {
                 let raw = map_mobile_err(
                     app,
                     session_gen,
-                    fetch_group_info_http(&client, &session, gid, Some(&host)).await,
+                    fetch_group_info_http(&client, &session, gid, None).await,
                 )
                 .await?;
-                let detail = normalize_group_detail(gid, &raw);
-                grid_info_map.insert(gid.to_string(), detail.clone());
+                let mut detail = normalize_group_detail(gid, &raw);
+                canonicalize_group_detail_ids(&mut detail, &id_map);
+                let canon_gid = id_map.canonical_id(
+                    crate::mobile::id_map::IdKind::Group,
+                    &gid.to_string(),
+                );
+                grid_info_map.insert(canon_gid, detail.clone());
                 groups.push(detail);
             }
             Ok(json!({
@@ -226,7 +226,9 @@ async fn execute(
                 params,
             )
             .await?;
-            Ok(normalize_group_members_info(&raw, &uids))
+            let mut out = normalize_group_members_info(&raw, &uids);
+            canonicalize_group_members_info(&mut out, &app.zalo.mobile.id_map());
+            Ok(out)
         }
         "get_group_link" => {
             let gid = parse_gid_i32(body)?;
@@ -273,18 +275,21 @@ async fn execute(
                                 obj.entry("item".to_owned()).or_insert_with(|| item.clone());
                             }
                         }
+                        canonicalize_group_detail_ids(&mut out, &app.zalo.mobile.id_map());
                         return Ok(out);
                     }
                     if let Some(gid) = resolved_gid {
-                        if let (Ok(host), Ok(client)) = (
-                            resolve_group_api_host(&session),
+                        if let (Ok(_hosts), Ok(client)) = (
+                            resolve_group_api_hosts(&session),
                             app.zalo.mobile.http_client(),
                         ) {
                             if let Ok(raw) =
-                                fetch_group_info_http(&client, &session, i64::from(gid), Some(&host))
+                                fetch_group_info_http(&client, &session, i64::from(gid), None)
                                     .await
                             {
-                                return Ok(normalize_group_detail(i64::from(gid), &raw));
+                                let mut out = normalize_group_detail(i64::from(gid), &raw);
+                                canonicalize_group_detail_ids(&mut out, &app.zalo.mobile.id_map());
+                                return Ok(out);
                             }
                         }
                     }
@@ -303,10 +308,16 @@ async fn execute(
                 )
                 .await
                 {
-                    Ok(info) => Ok(normalize_group_detail(i64::from(gid), &info)),
+                    Ok(info) => {
+                        let mut out = normalize_group_detail(i64::from(gid), &info);
+                        canonicalize_group_detail_ids(&mut out, &app.zalo.mobile.id_map());
+                        Ok(out)
+                    }
                     Err((err_gen, err)) => match (&err, item_ginfo) {
                         (MobileError::Server { code: 113, .. }, Some(ginfo)) => {
-                            Ok(normalize_group_detail(i64::from(gid), ginfo))
+                            let mut out = normalize_group_detail(i64::from(gid), ginfo);
+                            canonicalize_group_detail_ids(&mut out, &app.zalo.mobile.id_map());
+                            Ok(out)
                         }
                         _ => Err(mobile_error_response(app, err_gen, err).await),
                     },
@@ -327,12 +338,12 @@ async fn execute(
                     }
                     Err(_) => None,
                 };
-                let host =
-                    resolve_host(app, session_gen, resolve_group_api_host(&session)).await?;
+                let _hosts =
+                    resolve_hosts(app, session_gen, resolve_group_api_hosts(&session)).await?;
                 let client =
                     map_mobile_err(app, session_gen, app.zalo.mobile.http_client()).await?;
                 if let Ok(raw) =
-                    fetch_group_info_http(&client, &session, i64::from(gid), Some(&host)).await
+                    fetch_group_info_http(&client, &session, i64::from(gid), None).await
                 {
                     let mut detail = normalize_group_detail(i64::from(gid), &raw);
                     if let (Some(detail_obj), Some(link_obj)) = (
@@ -345,6 +356,7 @@ async fn execute(
                             }
                         }
                     }
+                    canonicalize_group_detail_ids(&mut detail, &app.zalo.mobile.id_map());
                     return Ok(detail);
                 }
                 let info_params = build_group_invite_box_info_params(gid);
@@ -356,7 +368,9 @@ async fn execute(
                     info_params,
                 )
                 .await?;
-                Ok(normalize_group_detail(i64::from(gid), &info))
+                let mut out = normalize_group_detail(i64::from(gid), &info);
+                canonicalize_group_detail_ids(&mut out, &app.zalo.mobile.id_map());
+                Ok(out)
             } else {
                 Err(bad("thieu link hoac group_id"))
             }
@@ -378,7 +392,9 @@ async fn execute(
                 params,
             )
             .await?;
-            Ok(normalize_member_list_response(&raw, "blocked_members"))
+            let mut out = normalize_member_list_response(&raw, "blocked_members");
+            canonicalize_member_list_ids(&mut out, "blocked_members", &app.zalo.mobile.id_map());
+            Ok(out)
         }
         "get_pending_group_members" => {
             let gid = parse_gid_i32(body)?;
@@ -386,12 +402,35 @@ async fn execute(
             if offset_i64 < 0 || offset_i64 > i64::from(i32::MAX) {
                 return Err(bad("offset khong hop le"));
             }
-            let count_i64 = parse_i64_default(body, &["count", "limit"], 50)?;
-            if count_i64 <= 0 || count_i64 > i64::from(i32::MAX) {
-                return Err(bad("count khong hop le"));
-            }
+            let has_non_empty_key = |keys: &[&str]| {
+                keys.iter().any(|&k| {
+                    body.get(k).is_some_and(|v| {
+                        !v.is_null()
+                            && match v {
+                                Value::String(s) => !s.trim().is_empty(),
+                                _ => true,
+                            }
+                    })
+                })
+            };
+            let third_arg = if has_non_empty_key(&["last_uid", "lastUid", "last_id", "lastId"]) {
+                let last_uid_i64 =
+                    parse_i64_default(body, &["last_uid", "lastUid", "last_id", "lastId"], 0)?;
+                if last_uid_i64 < 0 || last_uid_i64 > i64::from(i32::MAX) {
+                    return Err(bad("last_uid khong hop le"));
+                }
+                last_uid_i64 as i32
+            } else if has_non_empty_key(&["count", "limit"]) {
+                let count_i64 = parse_i64_default(body, &["count", "limit"], 0)?;
+                if count_i64 <= 0 || count_i64 > i64::from(i32::MAX) {
+                    return Err(bad("count khong hop le"));
+                }
+                count_i64 as i32
+            } else {
+                0_i32
+            };
             let params =
-                build_pending_group_members_params(gid, offset_i64 as i32, count_i64 as i32);
+                build_pending_group_members_params(gid, offset_i64 as i32, third_arg);
             let raw = socket_checked(
                 app,
                 session_gen,
@@ -400,7 +439,9 @@ async fn execute(
                 params,
             )
             .await?;
-            Ok(normalize_member_list_response(&raw, "pending_members"))
+            let mut out = normalize_member_list_response(&raw, "pending_members");
+            canonicalize_member_list_ids(&mut out, "pending_members", &app.zalo.mobile.id_map());
+            Ok(out)
         }
         "get_group_invite_box_list" => {
             let page_i64 = parse_i64_default(body, &["page"], 0)?;
@@ -1070,10 +1111,36 @@ async fn execute(
         }
         "leave_group" => {
             let gid = parse_gid_i32(body)?;
-            let params = build_leave_group_params(gid);
-            let resp =
+            let silent = parse_bool_any(body, &["silent", "silentLeave", "silent_leave"], false)?;
+            let prevent_add = parse_bool_any(
+                body,
+                &["prevent_add", "preventAdd", "preventAddGroup"],
+                false,
+            )?;
+            let new_owner_uid = parse_optional_non_negative_uid_i32(
+                body,
+                &["new_owner_id", "newOwnerId", "newAdminId"],
+            )?;
+            let resp = if silent || prevent_add || new_owner_uid > 0 {
+                let params = map_mobile_err(
+                    app,
+                    session_gen,
+                    build_leave_group_v2_params(gid, new_owner_uid, prevent_add, silent),
+                )
+                .await?;
+                socket_checked(
+                    app,
+                    session_gen,
+                    CMD_LEAVE_GROUP_V2,
+                    SUBCMD_LEAVE_GROUP_V2,
+                    params,
+                )
+                .await?
+            } else {
+                let params = build_leave_group_params(gid);
                 socket_checked(app, session_gen, CMD_LEAVE_GROUP, SUBCMD_LEAVE_GROUP, params)
-                    .await?;
+                    .await?
+            };
             cleanup_removed_group(app, gid, "leave_group").await;
             Ok(resp)
         }
@@ -1296,6 +1363,35 @@ fn parse_uid_i32(body: &Value, keys: &[&str]) -> Result<i32, Response> {
     i32::try_from(n).map_err(|_| bad(&format!("{key} vuot qua gioi han")))
 }
 
+fn parse_optional_non_negative_uid_i32(body: &Value, keys: &[&str]) -> Result<i32, Response> {
+    let Some((key, val)) = keys.iter().find_map(|&k| {
+        body.get(k)
+            .filter(|v| !v.is_null() && *v != "")
+            .map(|v| (k, v))
+    }) else {
+        return Ok(0);
+    };
+    let n = match val {
+        Value::Number(num) => num
+            .as_i64()
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| bad(&format!("{key} khong hop le")))?,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            let bare = trimmed.strip_suffix("_0").unwrap_or(trimmed).trim();
+            bare.parse::<i64>()
+                .ok()
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| bad(&format!("{key} khong hop le")))?
+        }
+        _ => return Err(bad(&format!("{key} phai la chuoi hoac so"))),
+    };
+    i32::try_from(n).map_err(|_| bad(&format!("{key} vuot qua gioi han")))
+}
+
 fn parse_optional_ids_i32(body: &Value, keys: &[&str]) -> Result<Vec<i32>, Response> {
     let Some((_, val)) = keys
         .iter()
@@ -1347,6 +1443,12 @@ fn parse_group_setting_changes(body: &Value) -> Result<Vec<(&'static str, i16, b
                 let enabled = parse_bool_default(&val_obj, key, false)?;
                 out.push((key, setting_id, enabled));
             }
+        }
+        if !out.iter().any(|&(_, id, _)| id == 9)
+            && obj.get("lockSetNickname").is_some_and(|v| !v.is_null() && *v != "")
+        {
+            let enabled = parse_bool_default(&val_obj, "lockSetNickname", false)?;
+            out.push(("lockSetNickname", 9, enabled));
         }
         Ok(out)
     };

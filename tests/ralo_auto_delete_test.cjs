@@ -667,7 +667,7 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
     const thuHoiOwn = hook.computeLocalDeletionPreview(ownMsg, "user", "thu_hoi", nowSec + 300);
     assert.equal(thuHoiOwn.badge, "Thu hồi");
     assert.equal(thuHoiOwn.badgeClass, "ad-badge-both");
-    assert.ok(thuHoiOwn.text.includes('(trong hạn Zalo cho phép; người khác sẽ thấy "Tin nhắn đã được thu hồi")'));
+    assert.ok(thuHoiOwn.text.includes('(trong hạn máy chủ cho phép; người khác sẽ thấy "Tin nhắn đã được thu hồi")'));
 
     // thu_hoi + !isMine -> Không thể thu hồi (ad-badge-warn)
     const thuHoiPeer = hook.computeLocalDeletionPreview(peerMsg, "group", "thu_hoi", nowSec + 300);
@@ -675,14 +675,15 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
     assert.equal(thuHoiPeer.badgeClass, "ad-badge-warn");
     assert.equal(thuHoiPeer.text, "Chỉ thu hồi được tin của bạn; tin của người khác sẽ được giữ nguyên.");
 
-    // hai_phia + isGroup -> Có thể hai phía (ad-badge-maybe)
+    // hai_phia + group (ownMsg & peerMsg) -> Có thể hai phía (ad-badge-maybe)
     for (const m of [ownMsg, peerMsg]) {
       const p = hook.computeLocalDeletionPreview(m, "group", "hai_phia", nowSec + 300);
       assert.equal(p.badge, "Có thể hai phía");
       assert.equal(p.badgeClass, "ad-badge-maybe");
+      assert.equal(p.text, "Thử xoá hai phía cho mọi người trong nhóm (nếu máy chủ từ chối, tin sẽ được giữ nguyên).");
     }
 
-    // hai_phia + !isGroup -> Không thể hai phía (ad-badge-warn)
+    // hai_phia + user (ownMsg & peerMsg) -> Không thể hai phía (ad-badge-warn)
     for (const m of [ownMsg, peerMsg]) {
       const p = hook.computeLocalDeletionPreview(m, "user", "hai_phia", nowSec + 300);
       assert.equal(p.badge, "Không thể hai phía");
@@ -690,14 +691,20 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
       assert.equal(p.text, "Chat riêng không xoá cho người kia được; dùng thu_hoi nếu muốn thu hồi.");
     }
 
-    // auto + isGroup -> Có thể hai phía (ad-badge-maybe), auto + !isGroup -> Chỉ phía tôi (ad-badge-me)
+    // auto + group (ownMsg & peerMsg) -> Có thể hai phía (ad-badge-maybe)
     for (const m of [ownMsg, peerMsg]) {
-      const g = hook.computeLocalDeletionPreview(m, "group", "auto", nowSec + 300);
-      assert.equal(g.badge, "Có thể hai phía");
-      assert.equal(g.badgeClass, "ad-badge-maybe");
-      const u = hook.computeLocalDeletionPreview(m, "user", "auto", nowSec + 300);
-      assert.equal(u.badge, "Chỉ phía tôi");
-      assert.equal(u.badgeClass, "ad-badge-me");
+      const p = hook.computeLocalDeletionPreview(m, "group", "auto", nowSec + 300);
+      assert.equal(p.badge, "Có thể hai phía");
+      assert.equal(p.badgeClass, "ad-badge-maybe");
+      assert.equal(p.text, "Thử xoá hai phía cho mọi người trong nhóm; nếu máy chủ từ chối sẽ chuyển sang chỉ phía tôi + kho Ralo.");
+    }
+
+    // auto + user (ownMsg & peerMsg) -> Chỉ phía tôi (ad-badge-me)
+    for (const m of [ownMsg, peerMsg]) {
+      const p = hook.computeLocalDeletionPreview(m, "user", "auto", nowSec + 300);
+      assert.equal(p.badge, "Chỉ phía tôi");
+      assert.equal(p.badgeClass, "ad-badge-me");
+      assert.equal(p.text, "Chat riêng sẽ xoá phía bạn (máy chủ onlyMe + kho Ralo).");
     }
   });
 
@@ -993,15 +1000,15 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
     );
     assert.equal(
       hook.formatRuleConfirmText({ tong: 10, thu_hoi_duoc: 6, giu_nguyen: 4 }, "1d", "thu_hoi"),
-      "Sẽ thu hồi 10 tin cũ hơn 1 ngày: 6 tin thu hồi được (trong hạn Zalo cho phép), 4 tin giữ nguyên (chỉ thu hồi được tin của bạn). Không lấy lại được."
+      "Sẽ thu hồi 10 tin cũ hơn 1 ngày: 6 tin thu hồi được (trong hạn máy chủ cho phép), 4 tin giữ nguyên (chỉ thu hồi được tin của bạn). Không lấy lại được."
     );
     assert.equal(
       hook.formatRuleConfirmText({ tong: 1234, chac_hai_phia: 12, co_the_hai_phia: 800, chi_phia_toi: 422, giu_nguyen: 0 }, "1d", "auto"),
-      "Sẽ xoá 1.234 tin cũ hơn 1 ngày: 12 tin xoá hai phía, tối đa 800 tin có thể xoá cho mọi người nếu bạn là quản trị, 422 tin chỉ xoá phía bạn. Không lấy lại được."
+      "Sẽ xoá 1.234 tin cũ hơn 1 ngày: 12 tin xoá hai phía, tối đa 800 tin có thể xoá cho mọi người trong nhóm, 422 tin chỉ xoá phía bạn. Không lấy lại được."
     );
     assert.match(
       hook.formatRuleConfirmText({ tong: 10, co_the_hai_phia: 10 }, "1d", "hai_phia"),
-      /không đủ quyền sẽ giữ nguyên/
+      /thất bại sẽ giữ nguyên/
     );
   });
 
@@ -1010,7 +1017,7 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
     assert.ok(appCss.includes(".ad-confirm-text"), "app.css missing .ad-confirm-text");
 
     const EXPECTED_LABELS = {
-      auto: "Tự động (xoá cho mọi người nếu là quản trị, không thì chỉ phía tôi)",
+      auto: "Tự động (xoá cho mọi người trong nhóm, không được thì chỉ phía tôi)",
       hai_phia: "Hai phía (không được thì giữ tin)",
       phia_toi: "Chỉ phía tôi",
       thu_hoi: 'Thu hồi (người khác thấy "đã thu hồi")',
@@ -1152,7 +1159,7 @@ describe("2.4 Req 3: Ralo Auto-Delete UI (context menu, preview, schedule, rules
 
     const previewCall = fetchCalls.find((c) => isPreviewUrl(c.url));
     assert.deepEqual(previewCall.body, { thread_id: "g1", type: "group", giu_toi_da: "1d", che_do: "thu_hoi" });
-    assert.match(collectText(findNode(dlg, (n) => n.id === "ad-rule-confirm-text")), /Sẽ thu hồi 4 tin cũ hơn 1 ngày: 3 tin thu hồi được \(trong hạn Zalo cho phép\), 1 tin giữ nguyên \(chỉ thu hồi được tin của bạn\)/);
+    assert.match(collectText(findNode(dlg, (n) => n.id === "ad-rule-confirm-text")), /Sẽ thu hồi 4 tin cũ hơn 1 ngày: 3 tin thu hồi được \(trong hạn máy chủ cho phép\), 1 tin giữ nguyên \(chỉ thu hồi được tin của bạn\)/);
 
     findNode(dlg, (n) => n.id === "ad-rule-confirm-ok").click();
     await flush(20);
@@ -1702,7 +1709,7 @@ describe("2.4b Unified Delete/Schedule Modal & Live Countdown Badges", () => {
     const msg = { _id: "m1", _out: true, sender_id: "me1", _t: nowSec - 10, kind: "text", text: "Tin", raw: { msgId: "101", cliMsgId: "c101" } };
 
     const expected = {
-      auto: "Ralo hẹn xoá — tự động (xoá cho mọi người nếu là quản trị, không thì chỉ phía tôi)",
+      auto: "Ralo hẹn xoá — tự động (xoá cho mọi người trong nhóm, không được thì chỉ phía tôi)",
       hai_phia: "Ralo hẹn xoá — hai phía (không được thì giữ tin)",
       phia_toi: "Ralo hẹn xoá — chỉ phía tôi",
       thu_hoi: 'Ralo hẹn xoá — thu hồi (người khác thấy "đã thu hồi")',

@@ -16,7 +16,7 @@ use crate::mobile::{
     id_map::{IdKind, is_pc_id},
     login::MobileError,
     session::MobileSession,
-    svc_common::resolve_calendar_host,
+    svc_common::resolve_calendar_hosts,
 };
 
 /// 27 hành động Bảng tin / Bình chọn / Ghi chú / Ghim / Nhắc hẹn chạy trên phiên Điện thoại (`mobile: true`).
@@ -532,7 +532,7 @@ async fn execute_get_list_reminder(
         .await;
     }
 
-    let host = resolve_host(app, session_gen, resolve_calendar_host(session)).await?;
+    let hosts = resolve_hosts(app, session_gen, resolve_calendar_hosts(session)).await?;
     let events_range = if let Some(raw_range) = ["eventsRange", "events_range"]
         .iter()
         .find_map(|&k| body.get(k).filter(|v| !v.is_null() && *v != ""))
@@ -583,7 +583,7 @@ async fn execute_get_list_reminder(
     query.insert("srcReq".to_owned(), src_req.to_string());
     query.insert("isFirstReq".to_owned(), if is_first { "1" } else { "0" }.to_owned());
 
-    http_get(app, session_gen, session, &host, "/getcalendar", &query).await
+    http_get(app, session_gen, session, &hosts, "/getcalendar", &query).await
 }
 
 pub(crate) async fn list_pins_direct(

@@ -726,6 +726,16 @@ impl ProcessOutcome {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct RecordedOutcome {
+    pub thread_id: String,
+    pub sender_id: String,
+    pub text: String,
+    pub contact_status: String,
+    pub outcome: ProcessOutcome,
+}
+
 #[derive(Default)]
 struct CooldownState {
     last_sent: HashMap<String, f64>,
@@ -797,6 +807,8 @@ pub struct AutoReplyService {
     log_file_lock: Arc<Mutex<()>>,
     cooldown: Mutex<CooldownState>,
     slots: Arc<Semaphore>,
+    #[cfg(test)]
+    recent_outcomes: Mutex<Vec<RecordedOutcome>>,
 }
 
 impl AutoReplyService {
@@ -814,7 +826,14 @@ impl AutoReplyService {
             log_file_lock: Arc::new(Mutex::new(())),
             cooldown: Mutex::new(CooldownState::default()),
             slots: Arc::new(Semaphore::new(AUTOREPLY_CONCURRENCY)),
+            #[cfg(test)]
+            recent_outcomes: Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn recorded_outcomes(&self) -> Vec<RecordedOutcome> {
+        self.recent_outcomes.lock().unwrap().clone()
     }
 
     pub fn kb(&self) -> &Arc<KbStore> {
@@ -2161,6 +2180,38 @@ impl AutoReplyService {
         }
     }
 
+    async fn handle_incoming_with_sender<F, Fut>(
+        &self,
+        ai: &Arc<AiStore>,
+        ingress: &crate::ingress::Ingress,
+        incoming: IncomingMessage,
+        send_fn: F,
+    ) -> ProcessOutcome
+    where
+        F: FnOnce(String, String, String) -> Fut + Send,
+        Fut: Future<Output = Result<(), String>> + Send,
+    {
+        let outcome = self.process_incoming(ai, &incoming, send_fn).await;
+        #[cfg(test)]
+        self.recent_outcomes.lock().unwrap().push(RecordedOutcome {
+            thread_id: incoming.thread_id.clone(),
+            sender_id: incoming.sender_id.clone(),
+            text: incoming.text.clone(),
+            contact_status: incoming.contact_status.clone(),
+            outcome: outcome.clone(),
+        });
+        if let Some(ref entry) = outcome.log_entry {
+            ingress.events.publish_for(
+                ingress.account(),
+                json!({
+                    "type": "ai_autoreply",
+                    "entry": entry,
+                }),
+            );
+        }
+        outcome
+    }
+
     pub async fn handle_incoming_with_receive(
         &self,
         ai: &Arc<AiStore>,
@@ -2169,86 +2220,238 @@ impl AutoReplyService {
     ) -> ProcessOutcome {
         let recv = receive.clone();
         let is_stranger = incoming.is_stranger;
-        let outcome = self
-            .process_incoming(ai, &incoming, move |tt, tid, reply_text| async move {
-                if !recv.valid.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("phien_da_dong".to_owned());
-                }
-                let ttl = recv.chat.conversation_ttl(&tid).await;
-                if !recv.valid.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("phien_da_dong".to_owned());
-                }
-                let (message, styles) = render_reply_for_send(&reply_text);
-                let send_res = recv
-                    .chat
-                    .send_text(&tt, &tid, &message, ttl, Vec::new(), styles)
-                    .await;
-                let own = recv.chat.own();
-                let had_sent = !send_res.sent.is_empty();
-                for part in send_res.sent {
-                    let mid = crate::store::first(
-                        &part.sent.data,
-                        &["msgId", "msgID", "messageId", "globalMsgId"],
-                    );
-                    let local = json!({
-                        "id": mid,
-                        "client_id": part.sent.client_id.to_string(),
-                        "sender_id": own,
-                        "sender_name": "Tôi",
-                        "text": part.text,
-                        "time": auth::now() as u64,
-                        "kind": "text",
-                        "direction": "out",
-                        "is_self": true,
-                        "file_name": "",
-                        "file_url": part.sent.file_url.clone().map_or(Value::Null, |u| json!(u)),
-                        "raw": {
-                            "msgId": mid,
-                            "cliMsgId": part.sent.client_id.to_string(),
-                            "uidFrom": own,
-                            "ts": part.sent.client_id,
-                        }
-                    });
-                    let store = recv.ingress.store.clone();
-                    let tt_c = tt.clone();
-                    let tid_c = tid.clone();
-                    let local_c = local.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        store.record(&tt_c, &tid_c, &local_c)
-                    })
-                    .await;
-                    recv.ingress.events.publish_for(
-                        &own,
-                        json!({
-                            "type": "message",
-                            "thread_type": tt,
-                            "thread_id": tid,
-                            "msg": local,
-                            "stranger": is_stranger,
-                            "received_at": auth::now(),
-                        }),
-                    );
-                }
-                if let Some(err) = send_res.error {
-                    if had_sent {
-                        return Err(format!("gui_mot_phan: {err}"));
+        let send_fn = move |tt: String, tid: String, reply_text: String| async move {
+            if !recv.valid.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("phien_da_dong".to_owned());
+            }
+            let ttl = recv.chat.conversation_ttl(&tid).await;
+            if !recv.valid.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("phien_da_dong".to_owned());
+            }
+            let (message, styles) = render_reply_for_send(&reply_text);
+            let send_res = recv
+                .chat
+                .send_text(&tt, &tid, &message, ttl, Vec::new(), styles)
+                .await;
+            let own = recv.chat.own();
+            let had_sent = !send_res.sent.is_empty();
+            for part in send_res.sent {
+                let mid = crate::store::first(
+                    &part.sent.data,
+                    &["msgId", "msgID", "messageId", "globalMsgId"],
+                );
+                let local = json!({
+                    "id": mid,
+                    "client_id": part.sent.client_id.to_string(),
+                    "sender_id": own,
+                    "sender_name": "Tôi",
+                    "text": part.text,
+                    "time": auth::now() as u64,
+                    "kind": "text",
+                    "direction": "out",
+                    "is_self": true,
+                    "file_name": "",
+                    "file_url": part.sent.file_url.clone().map_or(Value::Null, |u| json!(u)),
+                    "raw": {
+                        "msgId": mid,
+                        "cliMsgId": part.sent.client_id.to_string(),
+                        "uidFrom": own,
+                        "ts": part.sent.client_id,
                     }
-                    return Err(err.to_string());
+                });
+                let store = recv.ingress.store.clone();
+                let tt_c = tt.clone();
+                let tid_c = tid.clone();
+                let local_c = local.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.record(&tt_c, &tid_c, &local_c)
+                })
+                .await;
+                recv.ingress.events.publish_for(
+                    &own,
+                    json!({
+                        "type": "message",
+                        "thread_type": tt,
+                        "thread_id": tid,
+                        "msg": local,
+                        "stranger": is_stranger,
+                        "received_at": auth::now(),
+                    }),
+                );
+            }
+            if let Some(err) = send_res.error {
+                if had_sent {
+                    return Err(format!("gui_mot_phan: {err}"));
                 }
-                Ok(())
-            })
-            .await;
+                return Err(err.to_string());
+            }
+            Ok(())
+        };
+        self.handle_incoming_with_sender(ai, &receive.ingress, incoming, send_fn)
+            .await
+    }
 
-        if let Some(ref entry) = outcome.log_entry {
-            receive.ingress.events.publish_for(
-                receive.ingress.account(),
-                json!({
-                    "type": "ai_autoreply",
-                    "entry": entry,
-                }),
-            );
-        }
-        outcome
+    pub async fn handle_incoming_with_mobile(
+        &self,
+        ai: &Arc<AiStore>,
+        mobile: &Arc<crate::mobile::MobileRuntime>,
+        ingress: &Arc<crate::ingress::Ingress>,
+        expected_gen: u64,
+        incoming: IncomingMessage,
+    ) -> ProcessOutcome {
+        let mobile_send = mobile.clone();
+        let ingress_send = ingress.clone();
+        let send_fn = move |tt: String, tid: String, reply_text: String| async move {
+            let mobile = mobile_send;
+            let mobile_alive = |m: &crate::mobile::MobileRuntime| -> bool {
+                m.session_with_gen().is_some_and(|(cur_gen, sess)| {
+                    cur_gen == expected_gen && !sess.is_expired() && m.is_session_active()
+                })
+            };
+            if !mobile_alive(&mobile) {
+                return Err("phien_da_dong".to_owned());
+            }
+
+            let is_group = tt == "group";
+            let id_kind = if is_group {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            let id_map = mobile.id_map();
+            let wire = id_map.wire_mobile_id(id_kind, &tid);
+            if crate::mobile::id_map::is_pc_id(&wire) {
+                return Err("chua_anh_xa_id_dien_thoai".to_owned());
+            }
+            let canonical = id_map.canonical_id(id_kind, &tid);
+            let to: i64 = match wire.parse::<i64>() {
+                Ok(v) if v > 0_i64 && v <= i64::from(u32::MAX) => v,
+                _ => return Err("id_khong_hop_le".to_owned()),
+            };
+
+            let store = ingress_send.store.clone();
+            let kind_s = tt.clone();
+            let canon_s = canonical.clone();
+            let wire_s = wire.clone();
+            let ttl = tokio::task::spawn_blocking(move || {
+                if let Ok(Some(v)) = store.get_conversation_ttl(&kind_s, &canon_s)
+                    && v > 0_i64
+                {
+                    return v as u64;
+                }
+                if !wire_s.is_empty()
+                    && wire_s != canon_s
+                    && let Ok(Some(v)) = store.get_conversation_ttl(&kind_s, &wire_s)
+                    && v > 0_i64
+                {
+                    return v as u64;
+                }
+                0_u64
+            })
+            .await
+            .unwrap_or(0_u64);
+
+            if !mobile_alive(&mobile) {
+                return Err("phien_da_dong".to_owned());
+            }
+
+            let (message, styles_val) = render_reply_for_send(&reply_text);
+            let styles_vec: Option<Vec<Value>> = styles_val.and_then(|v| match v {
+                Value::Array(arr) => Some(arr),
+                _ => None,
+            });
+            let chunks = crate::zalo::chat::split_text(&message);
+            if chunks.is_empty() {
+                return Err("phan_hoi_rong".to_owned());
+            }
+
+            let mut had_sent = false;
+            for chunk in chunks {
+                if !mobile_alive(&mobile) {
+                    return Err(if had_sent {
+                        "gui_mot_phan: phien_da_dong".to_owned()
+                    } else {
+                        "phien_da_dong".to_owned()
+                    });
+                }
+                let start = chunk.start;
+                let end = start + chunk.text.encode_utf16().count();
+                let chunk_styles = styles_vec
+                    .as_ref()
+                    .map(|a| crate::zalo::chat::styles_for_range(a, start, end))
+                    .filter(|a| !a.is_empty());
+                let text_props_json = chunk_styles
+                    .as_ref()
+                    .map(|s| crate::zalo::rich_text::text_properties(s));
+
+                let send_res = if is_group {
+                    mobile
+                        .send_text_group_ext_for_gen(
+                            to,
+                            &chunk.text,
+                            &[],
+                            ttl,
+                            None,
+                            text_props_json.as_deref(),
+                            Some(expected_gen),
+                        )
+                        .await
+                } else {
+                    mobile
+                        .send_text_1to1_ext_for_gen(
+                            to,
+                            &chunk.text,
+                            None,
+                            ttl,
+                            text_props_json.as_deref(),
+                            Some(expected_gen),
+                        )
+                        .await
+                };
+
+                match send_res {
+                    Ok((cid, ack)) => {
+                        had_sent = true;
+                        let mid = if ack.global_msg_id > 0_i64 && ack.global_msg_id != cid {
+                            ack.global_msg_id.to_string()
+                        } else {
+                            String::new()
+                        };
+                        let mut raw = json!({
+                            "msgId": &mid,
+                            "cliMsgId": cid.to_string(),
+                            "uidFrom": ingress_send.own_uid(),
+                            "idTo": &canonical,
+                            "ts": cid,
+                            "msgType": "webchat",
+                            "content": chunk.text,
+                        });
+                        if ttl > 0_u64 {
+                            raw["ttl"] = json!(ttl);
+                        }
+                        if let Some(tp) = text_props_json.as_ref() {
+                            raw["propertyExt"] = json!(tp);
+                        }
+                        let payload = if is_group {
+                            json!({ "groupMsgs": [raw] })
+                        } else {
+                            json!({ "msgs": [raw] })
+                        };
+                        let _ = ingress_send.handle_from(payload, "mobile").await;
+                    }
+                    Err(err) => {
+                        return Err(if had_sent {
+                            format!("gui_mot_phan: {err}")
+                        } else {
+                            err.to_string()
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+        self.handle_incoming_with_sender(ai, ingress, incoming, send_fn)
+            .await
     }
 }
 

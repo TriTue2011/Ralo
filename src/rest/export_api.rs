@@ -265,6 +265,10 @@ struct ExportRow {
     text: String,
     recalled: bool,
     expired: bool,
+    ralo_deleted: bool,
+    ralo_deleted_at: Option<f64>,
+    ralo_deleted_mode: String,
+    ralo_deleted_result: String,
     reply_sender: String,
     reply_text: String,
     attachment: Option<(String, String)>,
@@ -294,6 +298,10 @@ fn build_rows(
             let msg_kind = msg["kind"].as_str().unwrap_or("text").to_owned();
             let recalled = msg["recalled"] == true;
             let expired = msg["expired"] == true;
+            let ralo_deleted = msg["ralo_deleted"] == true;
+            let ralo_deleted_at = msg["ralo_deleted_at"].as_f64();
+            let ralo_deleted_mode = msg["ralo_deleted_mode"].as_str().unwrap_or("").to_owned();
+            let ralo_deleted_result = msg["ralo_deleted_result"].as_str().unwrap_or("").to_owned();
             let mut text_val = msg["text"].as_str().unwrap_or("").to_owned();
             if text_val.is_empty() && msg["sticker"].is_object() {
                 text_val = "[Sticker]".to_owned();
@@ -319,6 +327,10 @@ fn build_rows(
                 text: text_val,
                 recalled,
                 expired,
+                ralo_deleted,
+                ralo_deleted_at,
+                ralo_deleted_mode,
+                ralo_deleted_result,
                 reply_sender,
                 reply_text,
                 attachment,
@@ -360,7 +372,8 @@ fn render_txt(
         };
         let recall_tag = if row.recalled { " [Đã thu hồi]" } else { "" };
         let expired_tag = if row.expired { " [Đã tự huỷ trên Zalo]" } else { "" };
-        let _ = writeln!(out, "[{ts}] {}{recall_tag}{expired_tag}:", row.sender);
+        let ralo_deleted_tag = if row.ralo_deleted { " [Đã tự xoá (Ralo)]" } else { "" };
+        let _ = writeln!(out, "[{ts}] {}{recall_tag}{expired_tag}{ralo_deleted_tag}:", row.sender);
         if !row.reply_text.is_empty() || !row.reply_sender.is_empty() {
             let _ = writeln!(out, "  > Trả lời {}: {}", row.reply_sender, row.reply_text);
         }
@@ -446,7 +459,7 @@ h1{font-size:20px;margin:0 0 8px 0;}
     );
 
     for row in rows {
-        let cls = match (row.is_self, row.expired) {
+        let cls = match (row.is_self, row.expired || row.ralo_deleted) {
             (true, true) => "msg self expired",
             (true, false) => "msg self",
             (false, true) => "msg expired",
@@ -459,9 +472,14 @@ h1{font-size:20px;margin:0 0 8px 0;}
         } else {
             ""
         };
+        let ralo_del_badge = if row.ralo_deleted {
+            r##" <span class="expired-badge">[Đã tự xoá (Ralo)]</span>"##
+        } else {
+            ""
+        };
         let _ = write!(
             out,
-            r##"<div class="{cls}"><div class="head"><span class="sender">{sender_esc}{exp_badge}</span><span class="time">{time_esc}</span></div>"##
+            r##"<div class="{cls}"><div class="head"><span class="sender">{sender_esc}{exp_badge}{ralo_del_badge}</span><span class="time">{time_esc}</span></div>"##
         );
         if !row.reply_text.is_empty() || !row.reply_sender.is_empty() {
             let rs_esc = escape_html(&row.reply_sender);
@@ -604,10 +622,23 @@ pub(super) async fn export_thread(
     let kind_q = kind.clone();
     let id_q = id.clone();
     let exported = tokio::task::spawn_blocking(move || {
+        let policy = store.zalo_ttl_expired_policy();
+        if policy == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let now = crate::auth::now();
+            if let Some(ref aliases) = aliases {
+                let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind_q, aliases, now);
+            } else {
+                let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind_q, std::slice::from_ref(&id_q), now);
+            }
+        }
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
         if let Some(aliases) = aliases {
-            store.export_messages_many_with_options(&kind_q, &aliases, from_ts, to_ts, EXPORT_LIMIT, include_expired)
+            store.export_messages_many_with_visibility(&kind_q, &aliases, from_ts, to_ts, EXPORT_LIMIT, vis)
         } else {
-            store.export_messages_with_options(&kind_q, &id_q, from_ts, to_ts, EXPORT_LIMIT, include_expired)
+            store.export_messages_with_visibility(&kind_q, &id_q, from_ts, to_ts, EXPORT_LIMIT, vis)
         }
     })
     .await;
@@ -762,6 +793,12 @@ pub(super) async fn export_thread(
                     if r.expired {
                         obj["expired"] = json!(true);
                     }
+                    if r.ralo_deleted {
+                        obj["ralo_deleted"] = json!(true);
+                        obj["ralo_deleted_at"] = json!(r.ralo_deleted_at);
+                        obj["ralo_deleted_mode"] = json!(r.ralo_deleted_mode);
+                        obj["ralo_deleted_result"] = json!(r.ralo_deleted_result);
+                    }
                     obj
                 })
                 .collect();
@@ -828,8 +865,8 @@ mod regression_tests {
     #[test]
     fn public_domain_overrides_lan_host_and_ingress_in_export() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::REFERER, HeaderValue::from_static("http://192.0.2.10:8095/"));
-        headers.insert(header::HOST, HeaderValue::from_static("192.0.2.10:8095"));
+        headers.insert(header::REFERER, HeaderValue::from_static("http://192.0.2.200:8095/"));
+        headers.insert(header::HOST, HeaderValue::from_static("192.0.2.200:8095"));
         let uri: Uri = "/api/thread/peer/export".parse().unwrap();
         let prefix = Some("/api/hassio_ingress/abcdefgh");
 
@@ -843,7 +880,7 @@ mod regression_tests {
         );
 
         let fallback = download_base(&headers, &uri, prefix);
-        assert_eq!(fallback.as_deref(), Some("http://192.0.2.10:8095/api/hassio_ingress/abcdefgh"));
+        assert_eq!(fallback.as_deref(), Some("http://192.0.2.200:8095/api/hassio_ingress/abcdefgh"));
         for raw in [None, Some(""), Some("http://bad")] {
             assert_eq!(
                 download_base_with_public_domain(&headers, &uri, prefix, raw),

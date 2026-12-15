@@ -24,6 +24,7 @@ function createTestApp(fetchHandler) {
 
   function matchesSelector(el, sel) {
     if (!el || el.nodeType !== 1) return false;
+    if (sel.includes(",")) return sel.split(",").some((p) => matchesSelector(el, p.trim()));
     if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
     if (sel.startsWith("#")) return el.id === sel.slice(1);
     if (sel === 'input[role="switch"]') return el.tagName === "INPUT" && el.getAttribute("role") === "switch";
@@ -232,10 +233,11 @@ function createTestApp(fetchHandler) {
         if (sel === "#pane-chat .head") return chatHead;
         if (sel === ".cinput") return makeEl("", "div");
         if (sel === "#pane-settings .head-name") return makeEl("", "div");
-        return null;
+        return bodyEl.querySelector(sel);
       },
       querySelectorAll: () => [],
       addEventListener() {},
+      removeEventListener() {},
     },
     addEventListener() {},
     confirm: () => true,
@@ -455,7 +457,7 @@ function findSwitchByLabel(container, labelText) {
 
 test("3. Mở My Documents hoặc Bot/OA ẩn nút gọi, đặt #chat-sub chuẩn, ẩn gọi/nhóm trong Info và gửi tin nhắn", async () => {
   let failPin = false;
-  const { hooks, byId, requests, makeTextNode } = createTestApp(async (url, method, body) => {
+  const { hooks, byId, bodyEl, requests, makeTextNode } = createTestApp(async (url, method, body) => {
     if (url.includes("/history")) return { messages: [] };
     if (url.includes("/api/file/list")) return { files: [] };
     if (url.includes("/reactions")) return { reactions: {} };
@@ -507,21 +509,30 @@ test("3. Mở My Documents hoặc Bot/OA ẩn nút gọi, đặt #chat-sub chu�
   assert.equal(extraText.includes("Chặn"), false, "My Documents không hiện Chặn");
   assert.equal(requests.some((r) => r.url.includes("get_block_list")), false, "My Documents không gọi get_block_list");
 
-  // Bật/tắt công tắc 'Ghim hội thoại': khi API lỗi phải rollback và giữ nguyên S.unpinnedLocal
-  const pinSwitch = findSwitchByLabel(infoEl, "Ghim hội thoại");
-  assert.ok(pinSwitch, "tìm thấy công tắc Ghim hội thoại theo nhãn");
-  assert.equal(pinSwitch.checked, true);
-  failPin = true;
-  pinSwitch.checked = false;
-  pinSwitch.dispatchEvent({ type: "change", target: pinSwitch });
-  await flushAsync(() => pinSwitch.checked === true);
-  assert.equal(pinSwitch.checked, true, "lỗi API phải khôi phục trạng thái công tắc Ghim hội thoại");
-  assert.equal(hooks.S.unpinnedLocal.has("user|900000001"), false, "lỗi API không được thay đổi S.unpinnedLocal");
+  // Mục 'Ghim hội thoại' đã chuyển từ Info sang menu ngữ cảnh hội thoại (openConvContextMenu)
+  assert.equal(extraText.includes("Ghim hội thoại"), false, "Info không còn mục Ghim hội thoại (chuyển sang menu hội thoại)");
+  assert.equal(hooks.isPinnedConv(hooks.S.conv["user|900000001"]), true, "My Documents ban đầu đang được ghim");
 
-  // Khi API thành công mới cập nhật S.unpinnedLocal
+  // Khi API lỗi phải giữ nguyên trạng thái ghim và không cập nhật S.unpinnedLocal
+  hooks.openConvContextMenu(cloudRow);
+  const dlg1 = bodyEl.querySelector(".conv-ctx-dlg");
+  assert.ok(dlg1, "mở được menu hội thoại My Documents");
+  const unpinBtn1 = dlg1.querySelectorAll(".conv-ctx-item").find((b) => b.textContent.includes("Bỏ ghim hội thoại"));
+  assert.ok(unpinBtn1, "menu hội thoại có nút Bỏ ghim hội thoại");
+  failPin = true;
+  unpinBtn1.click();
+  await flushAsync(() => byId.get("toast").textContent.includes("Không thực hiện được"));
+  assert.equal(hooks.S.unpinnedLocal.has("user|900000001"), false, "lỗi API không được thay đổi S.unpinnedLocal");
+  assert.equal(hooks.isPinnedConv(hooks.S.conv["user|900000001"]), true, "lỗi API giữ nguyên trạng thái ghim");
+
+  // Khi API thành công mới thêm vào S.unpinnedLocal
   failPin = false;
-  pinSwitch.checked = false;
-  pinSwitch.dispatchEvent({ type: "change", target: pinSwitch });
+  hooks.openConvContextMenu(cloudRow);
+  const dlg2 = bodyEl.querySelector(".conv-ctx-dlg");
+  assert.ok(dlg2);
+  const unpinBtn2 = dlg2.querySelectorAll(".conv-ctx-item").find((b) => b.textContent.includes("Bỏ ghim hội thoại"));
+  assert.ok(unpinBtn2);
+  unpinBtn2.click();
   await flushAsync(() => hooks.S.unpinnedLocal.has("user|900000001"));
   assert.equal(hooks.S.unpinnedLocal.has("user|900000001"), true, "API thành công mới thêm vào S.unpinnedLocal");
   assert.equal(hooks.isPinnedConv(hooks.S.conv["user|900000001"]), false);
@@ -700,6 +711,7 @@ test("8. loadConversations cập nhật S.send2meId; strangerList và onMessageE
       };
     }
     if (url.includes("/api/svc/get_pin_conversations")) return { data: [] };
+    if (url.includes("/api/svc/get_hidden_conversations")) return { data: { threads: [] } };
     return {};
   });
 

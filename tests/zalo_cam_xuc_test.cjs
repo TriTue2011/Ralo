@@ -387,6 +387,7 @@ function buildRuntime({ customApi, people } = {}) {
     refreshPeople: () => {},
     onMessageEvent: () => {},
     isZaloTtlExpired: () => false,        // khối tự huỷ nằm ngoài đoạn trích; tin thử không có ttl
+    isArchivedHiddenMsg: () => false,
     isShowExpiredEnabled: () => false,
     api: async (url, method, body) => {
       apiCalls.push({ url, method: method || "GET", body });

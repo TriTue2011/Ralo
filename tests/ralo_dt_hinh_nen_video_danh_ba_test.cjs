@@ -369,7 +369,7 @@ test("Bug 1: openWallpaperPicker chế độ ĐT hiện tùy chọn đồng bộ
   assert.equal(bodyEl.querySelector("#wp-dlg"), null, "thành công thì đóng hộp chọn");
 
   // 2) Thất bại khi gửi lên Zalo: giữ nguyên hộp chọn và hiển thị lỗi rõ ràng trong .wp-msg.bad
-  hooks.S.cur = { id: "88", type: "user", name: "Lê Văn Thử" };
+  hooks.S.cur = { id: "88", type: "user", name: "Nguyễn Thử" };
   wallpaperPostResp = { error: "khong_gui_duoc_chu_de", detail: "Chỉ trưởng/phó nhóm mới được đổi hình nền cho cả nhóm." };
   await hooks.openWallpaperPicker("chat");
   dlg = bodyEl.querySelector("#wp-dlg");

@@ -15,6 +15,7 @@ use crate::mobile::{
     },
     login::MobileError,
     session::{MobileDeviceIdentity, MobileSession, SessionBoxToken, normalize_friend_host},
+    svc_common::{resolve_host_list, resolve_session_service_hosts},
 };
 
 const FORM_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
@@ -147,65 +148,145 @@ pub fn resolve_setting_target(setting_type: &str) -> Option<SettingTarget> {
 // 3. Host resolution
 // ---------------------------------------------------------------------------
 
-fn resolve_host_candidates(
-    session: &MobileSession,
-    keys: &[&str],
-    fallback: &str,
-) -> Result<String, MobileError> {
-    if let Some(first) = session
-        .resolved_service_hosts(keys, &[fallback])
-        .into_iter()
-        .next()
-    {
-        return Ok(first);
-    }
-    Err(MobileError::InvalidArgument(format!(
-        "Host không hợp lệ hoặc bị chặn: {fallback}"
-    )))
+/// Resolves ordered Setting service base URLs (`d17.SYSTEM_SETTING_S`, `d17.java:35`).
+pub fn resolve_setting_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["system_setting_s", "setting"],
+        &[DEFAULT_SETTING_HOST],
+    )
 }
 
 /// Resolves the Setting service base URL (`d17.SYSTEM_SETTING_S`, `d17.java:35`).
 pub fn resolve_setting_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["system_setting_s", "setting"], DEFAULT_SETTING_HOST)
+    resolve_setting_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_SETTING_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered Friend service base URLs (`session.resolved_service_hosts("friend", ...)`).
+pub fn resolve_friend_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    let raw = resolve_session_service_hosts(
+        session,
+        &["friend", "friend_talk_s", "friend_talk"],
+        &session.friend_host,
+        DEFAULT_FRIEND_HOST,
+    )?;
+    let mut out = Vec::with_capacity(raw.len());
+    for h in raw {
+        let norm = normalize_friend_host(&h);
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+        {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        return Err(MobileError::InvalidArgument(format!(
+            "Host không hợp lệ hoặc bị chặn: {DEFAULT_FRIEND_HOST}"
+        )));
+    }
+    Ok(out)
 }
 
 /// Resolves the Friend service base URL (`session.resolved_service_host("friend", ...)`).
 pub fn resolve_friend_host(session: &MobileSession) -> Result<String, MobileError> {
-    let fallback = if session.friend_host.trim().is_empty() {
-        DEFAULT_FRIEND_HOST
-    } else {
-        session.friend_host.as_str()
-    };
-    resolve_host_candidates(
-        session,
-        &["friend", "friend_talk_s", "friend_talk"],
-        fallback,
-    )
-    .map(|h| normalize_friend_host(&h))
+    resolve_friend_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_FRIEND_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered Alias service base URLs (`d17.ALIAS_API`, `d17.java:38`).
+pub fn resolve_alias_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(session, &["alias_api_s", "alias"], &[DEFAULT_ALIAS_HOST])
 }
 
 /// Resolves the Alias service base URL (`d17.ALIAS_API`, `d17.java:38`).
 pub fn resolve_alias_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["alias_api_s", "alias"], DEFAULT_ALIAS_HOST)
+    resolve_alias_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_ALIAS_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered API-Talk service base URLs (`d17.API_TALK`, `d17.java:18`).
+pub fn resolve_api_talk_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["api_talk", "api_talk_s"],
+        &[DEFAULT_API_TALK_HOST],
+    )
 }
 
 /// Resolves the API-Talk service base URL (`d17.API_TALK`, `d17.java:18`).
 pub fn resolve_api_talk_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["api_talk", "api_talk_s"], DEFAULT_API_TALK_HOST)
+    resolve_api_talk_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_API_TALK_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered TAPI service base URLs (`session.resolved_service_hosts("tapi", ...)`).
+pub fn resolve_tapi_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_session_service_hosts(
+        session,
+        &["tapi", "tapi_m_s"],
+        &session.tapi_host,
+        DEFAULT_TAPI_HOST,
+    )
 }
 
 /// Resolves the TAPI service base URL (`session.resolved_service_host("tapi", ...)`).
 pub fn resolve_tapi_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["tapi", "tapi_m_s"], &session.tapi_host)
+    resolve_tapi_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {}",
+                session.tapi_host
+            ))
+        })
+}
+
+/// Resolves ordered Register service base URLs.
+pub fn resolve_register_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["register_talk_m_s", "register_talk_m", "register"],
+        &[DEFAULT_REGISTER_HOST],
+    )
 }
 
 /// Resolves the Register service base URL.
 pub fn resolve_register_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(
-        session,
-        &["register_talk_m_s", "register_talk_m", "register"],
-        DEFAULT_REGISTER_HOST,
-    )
+    resolve_register_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_REGISTER_HOST}"
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -340,24 +421,16 @@ fn http_status_error(method: &str, status: reqwest::StatusCode, path: &str) -> M
     }
 }
 
-/// Executes a Mode 1 plaintext signed GET request and unwraps the mobile envelope.
-pub async fn http_get_signed(
+/// Executes a Mode 1 plaintext signed GET request across ordered host candidates and unwraps the mobile envelope.
+pub async fn http_get_signed_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
 ) -> Result<Value, MobileError> {
-    let candidates = {
-        let list = session.fallback_hosts_for_base(base_url);
-        if list.is_empty() {
-            vec![base_url.to_owned()]
-        } else {
-            list
-        }
-    };
     let mut last_err: Option<MobileError> = None;
-    for candidate in &candidates {
+    for candidate in base_urls {
         let (full_url, cookie) =
             build_signed_get_request(session, candidate, path, extra_params, now_ms())?;
         let req = apply_session_box_headers(
@@ -371,18 +444,22 @@ pub async fn http_get_signed(
         );
         let attempt: Result<Value, MobileError> = async {
             let resp = req.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    MobileError::Timeout(format!("HTTP GET timeout on {path}: {e}"))
+                let is_timeout = e.is_timeout();
+                let clean = e.without_url();
+                if is_timeout {
+                    MobileError::Timeout(format!("HTTP GET timeout on {path}: {clean}"))
                 } else {
-                    MobileError::Transport(format!("HTTP GET failed on {path}: {e}"))
+                    MobileError::Transport(format!("HTTP GET failed on {path}: {clean}"))
                 }
             })?;
             let status = resp.status();
             let bytes = resp.bytes().await.map_err(|e| {
-                if e.is_timeout() {
-                    MobileError::Timeout(format!("HTTP GET body timeout on {path}: {e}"))
+                let is_timeout = e.is_timeout();
+                let clean = e.without_url();
+                if is_timeout {
+                    MobileError::Timeout(format!("HTTP GET body timeout on {path}: {clean}"))
                 } else {
-                    MobileError::Transport(format!("HTTP GET body read failed on {path}: {e}"))
+                    MobileError::Transport(format!("HTTP GET body read failed on {path}: {clean}"))
                 }
             })?;
             if status.as_u16() >= 400 {
@@ -400,6 +477,17 @@ pub async fn http_get_signed(
         }
     }
     Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP GET failed on {path}"))))
+}
+
+/// Executes a Mode 1 plaintext signed GET request and unwraps the mobile envelope.
+pub async fn http_get_signed(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    base_url: &str,
+    path: &str,
+    extra_params: &BTreeMap<String, String>,
+) -> Result<Value, MobileError> {
+    http_get_signed_hosts(client, session, &[base_url.to_owned()], path, extra_params).await
 }
 
 /// Mode 2 (`UXMutableURLRequest` `encryptParams=1` AES-256-CBC `paramKey(zcid)` + `sig`, `ZolaTransport.swift:113-167`).
@@ -495,6 +583,61 @@ pub fn build_encrypted_post_request(
     Ok((full_url, body_str, headers))
 }
 
+/// Executes a Mode 2 encrypted POST request across ordered host candidates and unwraps the mobile envelope.
+/// Retries next host ONLY on pre-send connect errors (`e.is_connect()`), never after request bytes may have been sent.
+pub async fn http_post_encrypted_hosts(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    device: Option<&MobileDeviceIdentity>,
+    base_urls: &[String],
+    path: &str,
+    inner_params: &Value,
+) -> Result<Value, MobileError> {
+    let mut last_err: Option<MobileError> = None;
+    for candidate in base_urls {
+        let (full_url, body_str, headers) =
+            build_encrypted_post_request(session, device, candidate, path, inner_params, now_ms())?;
+        let mut req = client.post(&full_url);
+        for (name, val) in headers {
+            req = req.header(name, val);
+        }
+        req = apply_session_box_headers(req, session, &full_url).body(body_str);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let pre_send_connect = e.is_connect();
+                let is_timeout = e.is_timeout();
+                let clean = e.without_url();
+                let err = if is_timeout {
+                    MobileError::Timeout(format!("HTTP POST timeout on {path}: {clean}"))
+                } else {
+                    MobileError::Transport(format!("HTTP POST failed on {path}: {clean}"))
+                };
+                if pre_send_connect {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            let is_timeout = e.is_timeout();
+            let clean = e.without_url();
+            if is_timeout {
+                MobileError::Timeout(format!("HTTP POST body timeout on {path}: {clean}"))
+            } else {
+                MobileError::Transport(format!("HTTP POST body read failed on {path}: {clean}"))
+            }
+        })?;
+        if status.as_u16() >= 400 {
+            return Err(http_status_error("POST", status, path));
+        }
+        return unwrap_mobile_envelope(&bytes, Some(&session.zcid));
+    }
+    Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP POST failed on {path}"))))
+}
+
 /// Executes a Mode 2 encrypted POST request and unwraps the mobile envelope.
 pub async fn http_post_encrypted(
     client: &reqwest::Client,
@@ -504,54 +647,15 @@ pub async fn http_post_encrypted(
     path: &str,
     inner_params: &Value,
 ) -> Result<Value, MobileError> {
-    let candidates = {
-        let list = session.fallback_hosts_for_base(base_url);
-        if list.is_empty() {
-            vec![base_url.to_owned()]
-        } else {
-            list
-        }
-    };
-    let mut last_err: Option<MobileError> = None;
-    for candidate in &candidates {
-        let (full_url, body_str, headers) =
-            build_encrypted_post_request(session, device, candidate, path, inner_params, now_ms())?;
-        let mut req = client.post(&full_url);
-        for (name, val) in headers {
-            req = req.header(name, val);
-        }
-        req = apply_session_box_headers(req, session, &full_url).body(body_str);
-        let attempt: Result<Value, MobileError> = async {
-            let resp = req.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    MobileError::Timeout(format!("HTTP POST timeout on {path}: {e}"))
-                } else {
-                    MobileError::Transport(format!("HTTP POST failed on {path}: {e}"))
-                }
-            })?;
-            let status = resp.status();
-            let bytes = resp.bytes().await.map_err(|e| {
-                if e.is_timeout() {
-                    MobileError::Timeout(format!("HTTP POST body timeout on {path}: {e}"))
-                } else {
-                    MobileError::Transport(format!("HTTP POST body read failed on {path}: {e}"))
-                }
-            })?;
-            if status.as_u16() >= 400 {
-                return Err(http_status_error("POST", status, path));
-            }
-            unwrap_mobile_envelope(&bytes, Some(&session.zcid))
-        }
-        .await;
-        match attempt {
-            Ok(v) => return Ok(v),
-            Err(err) if crate::mobile::service_map::is_retryable_host_error(&err) => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP POST failed on {path}"))))
+    http_post_encrypted_hosts(
+        client,
+        session,
+        device,
+        &[base_url.to_owned()],
+        path,
+        inner_params,
+    )
+    .await
 }
 
 fn parse_error_code_i32(val: &Value) -> Option<i32> {
@@ -1725,6 +1829,7 @@ mod tests {
             service_hosts,
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: Vec::new(),
             key_set_id: None,
             key_set_value: None,
@@ -2362,5 +2467,374 @@ mod tests {
 
         assert_eq!(err.code(), Some(429));
         assert!(matches!(err, MobileError::Server { code: 429, .. }));
+    }
+
+    #[test]
+    fn resolve_tapi_hosts_includes_final_default_and_isolates_services() {
+        let mut sess = test_session("1_ABCDEF");
+        sess.tapi_host = "https://custom-tapi.zaloapp.com".into();
+        assert_eq!(
+            resolve_tapi_hosts(&sess).unwrap(),
+            vec![
+                "https://custom-tapi.zaloapp.com".to_owned(),
+                DEFAULT_TAPI_HOST.to_owned(),
+            ]
+        );
+
+        sess.service_host_lists.insert(
+            "tapi".into(),
+            vec![
+                "https://shared.edge.zaloapp.com".into(),
+                "https://tapi2.zaloapp.com".into(),
+            ],
+        );
+        sess.service_host_lists.insert(
+            "friend".into(),
+            vec![
+                "https://shared.edge.zaloapp.com".into(),
+                "https://friend2.zaloapp.com".into(),
+            ],
+        );
+        let hosts = resolve_tapi_hosts(&sess).unwrap();
+        assert_eq!(
+            hosts,
+            vec![
+                "https://shared.edge.zaloapp.com".to_owned(),
+                "https://tapi2.zaloapp.com".to_owned(),
+                "https://custom-tapi.zaloapp.com".to_owned(),
+                DEFAULT_TAPI_HOST.to_owned(),
+            ]
+        );
+        assert!(!hosts.iter().any(|h| h.contains("friend2.zaloapp.com")));
+    }
+
+    #[test]
+    fn resolve_tapi_and_friend_hosts_keep_mobile_default_when_session_host_is_web_and_table_has_mobile_host() {
+        // 1. TAPI: web tapi_host + mobile table host -> keeps DEFAULT_TAPI_HOST at the end
+        let mut s_tapi = test_session("1_ABCDEF");
+        s_tapi.tapi_host = "https://s1-wpa.chat.zalo.me".into();
+        s_tapi
+            .service_hosts
+            .insert("tapi".into(), "https://custom-tapi.zaloapp.com".into());
+        assert_eq!(
+            resolve_tapi_hosts(&s_tapi).unwrap(),
+            vec![
+                "https://custom-tapi.zaloapp.com".to_owned(),
+                DEFAULT_TAPI_HOST.to_owned(),
+            ]
+        );
+
+        // TAPI: web tapi_host + empty/web-only table -> Err(InvalidArgument)
+        let mut s_tapi_web = test_session("1_ABCDEF");
+        s_tapi_web.tapi_host = "https://s1-wpa.chat.zalo.me".into();
+        assert!(matches!(
+            resolve_tapi_hosts(&s_tapi_web),
+            Err(MobileError::InvalidArgument(_))
+        ));
+        s_tapi_web
+            .service_hosts
+            .insert("tapi".into(), "https://wpa.chat.zalo.me".into());
+        assert!(matches!(
+            resolve_tapi_hosts(&s_tapi_web),
+            Err(MobileError::InvalidArgument(_))
+        ));
+
+        // 2. Friend: web friend_host + mobile table host -> keeps DEFAULT_FRIEND_HOST at the end
+        let mut s_friend = test_session("1_ABCDEF");
+        s_friend.friend_host = "https://s1-wpa.chat.zalo.me".into();
+        s_friend
+            .service_hosts
+            .insert("friend".into(), "https://custom-friend.zaloapp.com".into());
+        assert_eq!(
+            resolve_friend_hosts(&s_friend).unwrap(),
+            vec![
+                "https://custom-friend.zaloapp.com".to_owned(),
+                DEFAULT_FRIEND_HOST.to_owned(),
+            ]
+        );
+
+        // Friend: web friend_host + empty/web-only table -> Err(InvalidArgument)
+        let mut s_friend_web = test_session("1_ABCDEF");
+        s_friend_web.friend_host = "https://s1-wpa.chat.zalo.me".into();
+        assert!(matches!(
+            resolve_friend_hosts(&s_friend_web),
+            Err(MobileError::InvalidArgument(_))
+        ));
+        s_friend_web
+            .service_hosts
+            .insert("friend".into(), "https://wpa.chat.zalo.me".into());
+        assert!(matches!(
+            resolve_friend_hosts(&s_friend_web),
+            Err(MobileError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_post_encrypted_hosts_retries_only_on_pre_send_connect_not_5xx_or_body_error() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let sess = test_session(&dev.zcid);
+        let client = reqwest::Client::new();
+
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits_srv = secondary_hits.clone();
+        let secondary_app = Router::new().route(
+            "/api/friend/block",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "ok": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, secondary_app).await.unwrap();
+        });
+
+        // 1. Closed port -> pre-send connect error fails over to secondary
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let ok_res = http_post_encrypted_hosts(
+            &client,
+            &sess,
+            Some(&dev),
+            &[
+                format!("http://{closed_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/api/friend/block",
+            &json!({ "fid": "201" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        // 2. HTTP 502 -> Err, no failover to secondary
+        secondary_hits.store(0, Ordering::SeqCst);
+        let primary_502_hits = Arc::new(AtomicUsize::new(0));
+        let primary_502_hits_srv = primary_502_hits.clone();
+        let primary_502_app = Router::new().route(
+            "/api/friend/block",
+            post(move || {
+                let hits = primary_502_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_502_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_502_addr = primary_502_listener.local_addr().unwrap();
+        let primary_502_handle = tokio::spawn(async move {
+            axum::serve(primary_502_listener, primary_502_app)
+                .await
+                .unwrap();
+        });
+
+        let err_502 = http_post_encrypted_hosts(
+            &client,
+            &sess,
+            Some(&dev),
+            &[
+                format!("http://{primary_502_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/api/friend/block",
+            &json!({ "fid": "201" }),
+        )
+        .await;
+        assert!(matches!(err_502, Err(MobileError::Transport(_))));
+        assert_eq!(primary_502_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        // 3. HTTP 200 truncated body -> Err, no failover to secondary
+        secondary_hits.store(0, Ordering::SeqCst);
+        let primary_body_hits = Arc::new(AtomicUsize::new(0));
+        let primary_body_hits_srv = primary_body_hits.clone();
+        let primary_body_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_body_addr = primary_body_listener.local_addr().unwrap();
+        let primary_body_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary_body_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && buf.len() >= total
+                    {
+                        break;
+                    }
+                }
+                primary_body_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let err_body = http_post_encrypted_hosts(
+            &client,
+            &sess,
+            Some(&dev),
+            &[
+                format!("http://{primary_body_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/api/friend/block",
+            &json!({ "fid": "201" }),
+        )
+        .await;
+        assert!(err_body.is_err());
+        assert_eq!(primary_body_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        primary_502_handle.abort();
+        primary_body_handle.abort();
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_get_signed_hosts_retries_on_5xx_and_isolates_service_hosts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_srv = primary_hits.clone();
+        let primary_app = Router::new().route(
+            "/api/tapi/ping",
+            get(move || {
+                let hits = primary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            axum::serve(primary_listener, primary_app).await.unwrap();
+        });
+
+        let tapi_hits = Arc::new(AtomicUsize::new(0));
+        let tapi_hits_srv = tapi_hits.clone();
+        let tapi_app = Router::new().route(
+            "/api/tapi/ping",
+            get(move || {
+                let hits = tapi_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "service": "tapi" } }))
+                }
+            }),
+        );
+        let tapi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tapi_addr = tapi_listener.local_addr().unwrap();
+        let tapi_handle = tokio::spawn(async move {
+            axum::serve(tapi_listener, tapi_app).await.unwrap();
+        });
+
+        let friend_hits = Arc::new(AtomicUsize::new(0));
+        let friend_hits_srv = friend_hits.clone();
+        let friend_app = Router::new().route(
+            "/api/tapi/ping",
+            get(move || {
+                let hits = friend_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "service": "friend" } }))
+                }
+            }),
+        );
+        let friend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let friend_addr = friend_listener.local_addr().unwrap();
+        let friend_handle = tokio::spawn(async move {
+            axum::serve(friend_listener, friend_app).await.unwrap();
+        });
+
+        let mut sess = test_session("1_ABCDEF");
+        sess.service_host_lists.insert(
+            "tapi".into(),
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{tapi_addr}"),
+            ],
+        );
+        sess.service_host_lists.insert(
+            "friend".into(),
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{friend_addr}"),
+            ],
+        );
+
+        let hosts = resolve_tapi_hosts(&sess).unwrap();
+        assert_eq!(
+            hosts,
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{tapi_addr}"),
+            ]
+        );
+
+        let client = reqwest::Client::new();
+        let res = http_get_signed_hosts(&client, &sess, &hosts, "/api/tapi/ping", &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(res["service"], "tapi");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(tapi_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(friend_hits.load(Ordering::SeqCst), 0);
+
+        primary_handle.abort();
+        tapi_handle.abort();
+        friend_handle.abort();
     }
 }

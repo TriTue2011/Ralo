@@ -739,7 +739,7 @@ function findButtonByText(root, label) {
 function makeGroupFixtures() {
   const members = [
     { id: "100", name: "Tôi (Chủ nhóm)" },
-    { id: "201", name: "Lê Văn Thử" },
+    { id: "201", name: "Nguyễn Thử" },
   ];
   const groupRow = {
     type: "group",
@@ -861,7 +861,7 @@ test("1a. Thông tin nhóm (APK V2 y34.java): header, menu sửa, avatar mosaic,
   assert.equal(env.hooks.S.infoSub, "archive");
   const archSubHead = infoBox.querySelector(".info-h.sub");
   assert.ok(archSubHead && archSubHead.textContent.includes("Ảnh, file, link"));
-  findButtonByText(archSubHead, "Quay lại").click();
+  archSubHead.querySelector("button.back").click();
   assert.equal(env.hooks.S.infoSub, null);
   assert.ok(infoBox.textContent.includes("Đang tắt"));
 });
@@ -967,7 +967,7 @@ test("1b. Thông tin nhóm (APK V2 y34.java): buildExtras đầy đủ mục nh�
   findButtonByText(infoBox, "Sắp xếp và phân loại").click();
   assert.equal(env.hooks.S.infoSub, "organize");
   const orgText = infoBox.textContent;
-  assert.ok(orgText.includes("Ghim hội thoại"));
+  assert.equal(orgText.includes("Ghim hội thoại"), false);
   assert.ok(orgText.includes("Phân loại hội thoại"));
   const prioBtn = findButtonByText(infoBox, "Phân loại hội thoại");
   assert.equal(prioBtn.querySelector(".apk-row-val").textContent, "Chưa hỗ trợ");
@@ -1432,7 +1432,7 @@ test("7. Khung chat cá nhân & nhóm giống APK (tiêu đề, tên trong nhóm
   });
 
   // 1. Đầu khung chat nhóm & cá nhân
-  const groupRow = { type: "group", id: "9005", name: "Nhóm Học Thử", member_count: 2 };
+  const groupRow = { type: "group", id: "9005", name: "AI học hỏi", member_count: 2 };
   env.hooks.openThread(groupRow);
   await flush();
   assert.equal(env.byId.get("chat-sub").querySelector(".chat-sub-main").textContent, "2 thành viên");
@@ -1781,7 +1781,7 @@ test("11. Codex 2 #3: Bấm tên và ảnh người gửi trong nhóm mở trang
           changed_profiles: {
             [body.user_id]: {
               userId: body.user_id,
-              displayName: "Lê Văn Thử",
+              displayName: "Nguyễn Thử",
               phoneNumber: "84901234567",
               status: "Xin chào Ralo",
             },
@@ -1799,7 +1799,7 @@ test("11. Codex 2 #3: Bấm tên và ảnh người gửi trong nhóm mở trang
     id: "g-m1",
     kind: "text",
     sender_id: "305",
-    sender_name: "Lê Văn Thử",
+    sender_name: "Nguyễn Thử",
     text: "Chào nhóm",
     ts: 1765704600,
     out: false,
@@ -1825,7 +1825,7 @@ test("11. Codex 2 #3: Bấm tên và ảnh người gửi trong nhóm mở trang
   await flush();
   let dlg = env.doc.getElementById("user-profile-dlg");
   assert.ok(dlg);
-  assert.ok(dlg.textContent.includes("Lê Văn Thử"));
+  assert.ok(dlg.textContent.includes("Nguyễn Thử"));
   assert.ok(dlg.textContent.includes("+84901234567"));
   assert.ok(env.fetchCalls.some((c) => c.cleanUrl === "/api/svc/get_user_info" && c.body.user_id === "305"));
   findButtonByText(dlg, "Đóng").click();
@@ -1884,25 +1884,25 @@ test("12. Codex 2 #4: Ảnh, file, link / Link nhóm / Bảng tin nhóm / Nhóm 
   infoBox.querySelector(".apk-arch-go").click();
   assert.equal(env.hooks.S.infoSub, "archive");
   assert.equal(infoBox.querySelectorAll(".igrid a").length, 10);
-  findButtonByText(infoBox.querySelector(".info-h.sub"), "Quay lại").click();
+  infoBox.querySelector(".info-h.sub button.back").click();
   assert.equal(env.hooks.S.infoSub, null);
 
   // 2. Link nhóm -> mở màn con glink chứa link nhóm & quay lại Thông tin
   findButtonByText(infoBox, "Link nhóm").click();
   assert.equal(env.hooks.S.infoSub, "glink");
   assert.ok(infoBox.textContent.includes("https://zalo.me/g/sub9001"));
-  findButtonByText(infoBox.querySelector(".info-h.sub"), "Quay lại").click();
+  infoBox.querySelector(".info-h.sub button.back").click();
   assert.equal(env.hooks.S.infoSub, null);
 
   // 3. Bảng tin nhóm -> mở màn con gboard chứa mục bảng tin & quay lại Thông tin
   findButtonByText(infoBox, "Bảng tin nhóm").click();
   assert.equal(env.hooks.S.infoSub, "gboard");
   assert.ok(infoBox.textContent.includes("Thông báo họp"));
-  findButtonByText(infoBox.querySelector(".info-h.sub"), "Quay lại").click();
+  infoBox.querySelector(".info-h.sub button.back").click();
   assert.equal(env.hooks.S.infoSub, null);
 
   // 4. Thông tin người -> Nhóm chung -> mở màn con common_groups & quay lại Thông tin
-  const peerRow = { type: "user", id: "201", name: "Lê Văn Thử" };
+  const peerRow = { type: "user", id: "201", name: "Nguyễn Thử" };
   env.hooks.openThread(peerRow);
   await flush();
   env.byId.get("btn-info").click();
@@ -1910,7 +1910,7 @@ test("12. Codex 2 #4: Ảnh, file, link / Link nhóm / Bảng tin nhóm / Nhóm 
   findButtonByText(infoBox, "Nhóm chung (1)").click();
   assert.equal(env.hooks.S.infoSub, "common_groups");
   assert.ok(infoBox.textContent.includes("Nhóm Ralo APK"));
-  findButtonByText(infoBox.querySelector(".info-h.sub"), "Quay lại").click();
+  infoBox.querySelector(".info-h.sub button.back").click();
   assert.equal(env.hooks.S.infoSub, null);
 });
 
@@ -1980,8 +1980,8 @@ test("13. Codex 2 #6: Chạm video mở trình xem toàn màn hình và cho vu�
 
 test("14. Codex 2 #8: refreshPeople() giữ phụ đề nhóm '2 thành viên' trên điện thoại, không làm lộ threadId", async () => {
   const env = createVm({ innerWidth: 348 });
-  const groupRow = { type: "group", id: "9005", name: "Nhóm Học Thử", member_count: 2 };
-  env.hooks.S.conv["group|9005"] = { thread_type: "group", thread_id: "9005", name: "Nhóm Học Thử", member_count: 2 };
+  const groupRow = { type: "group", id: "9005", name: "AI học hỏi", member_count: 2 };
+  env.hooks.S.conv["group|9005"] = { thread_type: "group", thread_id: "9005", name: "AI học hỏi", member_count: 2 };
   env.hooks.openThread(groupRow);
   await flush();
 

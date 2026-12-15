@@ -556,7 +556,7 @@ fn run_message_ids_tier<P, M>(
                 );
             } else {
                 // Mã tin toàn cục chỉ thuộc MỘT hội thoại ⇒ trùng với đúng một hội thoại ĐT là đủ để ghép, kể cả khi lịch sử
-                // chưa tải hết (14/12: hoãn + chặn ở đây làm Lê Văn Thử mất cặp PC↔ĐT ⇒ hai hội thoại trùng tên, HA tự nghe hỏng).
+                // chưa tải hết (14/12: hoãn + chặn ở đây làm Nguyễn Thử mất cặp PC↔ĐT ⇒ hai hội thoại trùng tên, HA tự nghe hỏng).
                 let _ = defer_unique_matches;
                 proposals.entry(m_id).or_default().push((pc_idx, count));
             }
@@ -5337,7 +5337,7 @@ mod tests {
             "send2me_id": "900008325",
             "friends": {
                 "rows": [
-                    { "id": "900008325", "name": "Lê Văn Thử", "avatar": "" },
+                    { "id": "900008325", "name": "Nguyễn Thử", "avatar": "" },
                     { "id": "7100000000000008601", "name": "", "avatar": "https://a.jpg" },
                     { "id": "999888777", "name": "Chưa Ghép" }
                 ]
@@ -5353,7 +5353,7 @@ mod tests {
         let friends = canon_contacts["friends"]["rows"].as_array().unwrap();
         assert_eq!(friends.len(), 2);
         assert_eq!(friends[0]["id"], "7100000000000008601");
-        assert_eq!(friends[0]["name"], "Lê Văn Thử");
+        assert_eq!(friends[0]["name"], "Nguyễn Thử");
         assert_eq!(friends[0]["avatar"], "https://a.jpg");
         assert_eq!(friends[1]["id"], "999888777");
         assert_eq!(

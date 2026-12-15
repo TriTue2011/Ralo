@@ -696,7 +696,7 @@ pub(super) async fn upload_doc(
             Err(e) => return e,
         };
         if let Some(field_acc) = attachment.fields.get("account") {
-            let selected_uid = app.zalo.uid().or_else(|| {
+            let selected_uid = app.zalo.active_uid().or_else(|| {
                 let uid = app.accounts.lock().unwrap().selected_uid();
                 if uid.is_empty() { None } else { Some(uid) }
             });

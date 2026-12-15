@@ -1083,11 +1083,11 @@ mod tests {
         assert_eq!(u1.decoded_body_data, b"hello");
 
         // msgType = 2 (36B header)
-        let f2 = pack_chat_element_frame(b"msg2", 100_000_101, 2, 2, 113, 1, 8, 1, 204278670, 3, 1_793_167_535_592, 0, 2, SOCKET_KEY_DATA);
+        let f2 = pack_chat_element_frame(b"msg2", 100_000_101, 2, 2, 113, 1, 8, 1, 204_278_670, 3, 1_793_167_535_592, 0, 2, SOCKET_KEY_DATA);
         assert_eq!(f2.len(), 36 + 4);
         let u2 = unpack_chat_element_frame(&f2, SOCKET_KEY_DATA).unwrap();
         assert_eq!(u2.msg_type, 2);
-        assert_eq!(u2.des_id, 204278670);
+        assert_eq!(u2.des_id, 204_278_670);
         assert_eq!(u2.global_msg_id, 1_793_167_535_592);
         assert_eq!(u2.decoded_body_data, b"msg2");
 

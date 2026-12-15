@@ -1512,7 +1512,7 @@ async fn mobile_chat_ingests_group_admin_and_ttl_msginfo_as_system_without_ttl_b
         "id": 7104,
         "cliMsgId": 3104,
         "fromU": 202,
-        "fromD": "Lê Văn Thử",
+        "fromD": "Nguyễn Thử",
         "to": 901,
         "ts": 1_730_538_904_000_i64,
         "msgType": "webchat",
@@ -1676,4 +1676,370 @@ async fn mobile_chat_ingests_group_add_admin_cmd_201_and_245_preserving_update_m
     assert_eq!(m_b["text"], "Trần Minh đã bổ nhiệm Lê Hoa làm phó nhóm");
     assert_eq!(m_b["system_event"]["actor_id"], "7000000000000000699");
     assert_eq!(m_b["system_event"]["target_ids"], json!(["699000222"]));
+}
+
+#[tokio::test]
+async fn delete_for_me_body_supports_unsigned_32bit_uids_and_delete_message_guards() {
+    let body = crate::mobile::chat::delete_for_me_body(
+        true,
+        900001796_i64,
+        100_i64,
+        2_500_000_000_i64,
+        "8105",
+        "9105",
+        32,
+        false,
+        99999_i64,
+    );
+    assert_eq!(body["il"], 2);
+    assert_eq!(body["data"][0]["t"], 3);
+    assert_eq!(body["data"][0]["ti"], 900001796_i64);
+    assert_eq!(body["data"][0]["si"], 2_500_000_000_i64);
+    assert!(body["data"][0]["si"].as_i64().is_some_and(|v| v > 0));
+    assert_eq!(body["data"][0]["di"], 900001796_i64);
+    assert_eq!(body["data"][0]["cmi"], "8105");
+    assert_eq!(body["data"][0]["gmi"], "9105");
+    assert_eq!(body["data"][0]["mt"], 32);
+
+    let TestHarness {
+        runtime,
+        ingress,
+        sub,
+        mut server,
+        crypto,
+        dir,
+    } = setup_runtime().await;
+
+    let err_1to1 = runtime
+        .delete_message(false, 42, 42, "123", "456", 1, false)
+        .await;
+    assert!(matches!(err_1to1, Err(MobileError::InvalidArgument(_))));
+
+    let err_missing_cmi = runtime
+        .delete_message(true, 9001, 42, "", "456", 1, false)
+        .await;
+    assert!(matches!(err_missing_cmi, Err(MobileError::InvalidArgument(_))));
+
+    let err_bad_gmi = runtime
+        .delete_message(true, 9001, 42, "124", "not-a-num", 1, false)
+        .await;
+    assert!(matches!(err_bad_gmi, Err(MobileError::InvalidArgument(_))));
+
+    let mut probe = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), server.read(&mut probe))
+            .await
+            .is_err(),
+        "invalid delete_message calls must not send any socket frame"
+    );
+
+    let peer = tokio::spawn(async move {
+        let d1 = read_frame(&mut server, &crypto).await;
+        assert_eq!((d1.cmd, d1.sub_cmd, d1.msg_type), (205, 3, 1));
+        let v1: Value = serde_json::from_slice(&d1.decoded_body_data).unwrap();
+        assert_eq!(v1["il"], 2);
+        assert_eq!(v1["data"][0]["t"], 3);
+        assert_eq!(v1["data"][0]["ti"], 9001_i64);
+        assert_eq!(v1["data"][0]["si"], 2_500_000_000_i64);
+        assert_eq!(v1["data"][0]["di"], 9001_i64);
+        assert_eq!(v1["data"][0]["cmi"], "124");
+        assert_eq!(v1["data"][0]["gmi"], "457");
+        assert_eq!(v1["data"][0]["mt"], 32);
+        reply(&mut server, &crypto, 205, d1.seq_id, 3, br#"{"error_code":0}"#).await;
+
+        let d2 = read_frame(&mut server, &crypto).await;
+        assert_eq!((d2.cmd, d2.sub_cmd, d2.msg_type), (205, 3, 1));
+        let v2: Value = serde_json::from_slice(&d2.decoded_body_data).unwrap();
+        assert_eq!(v2["il"], 2);
+        assert_eq!(v2["data"][0]["t"], 3);
+        assert_eq!(v2["data"][0]["ti"], 9001_i64);
+        assert_eq!(v2["data"][0]["si"], 100_i64);
+        assert_eq!(v2["data"][0]["di"], 9001_i64);
+        assert_eq!(v2["data"][0]["cmi"], "125");
+        assert_eq!(v2["data"][0]["gmi"], "");
+        assert_eq!(v2["data"][0]["mt"], 1);
+        reply(&mut server, &crypto, 205, d2.seq_id, 3, br#"{"error_code":0}"#).await;
+    });
+
+    runtime
+        .delete_message(true, 9001, 2_500_000_000_i64, "124", "457", 32, false)
+        .await
+        .unwrap();
+
+    runtime
+        .delete_message(true, 9001, 100, "125", "125", 1, false)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(TEST_IO_TIMEOUT, peer)
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.pause().await;
+    drop(ingress);
+    drop(sub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn delivered_receipt_cmd_202_backfills_global_msg_id_for_outgoing_mobile_msg() {
+    let TestHarness {
+        runtime,
+        ingress,
+        sub,
+        mut server,
+        crypto,
+        dir,
+    } = setup_runtime().await;
+
+    ingress
+        .handle_from(
+            json!({
+                "groupMsgs": [{
+                    "msgId": "",
+                    "cliMsgId": "88001",
+                    "uidFrom": "100",
+                    "idTo": "9001",
+                    "ts": 1_730_538_800_000_i64,
+                    "msgType": "webchat",
+                    "content": "outgoing group mobile msg"
+                }]
+            }),
+            "mobile",
+        )
+        .await
+        .unwrap();
+
+    let ev = next_event(&sub).await;
+    assert_eq!(ev["type"], "message");
+    assert_eq!(ev["msg"]["text"], "outgoing group mobile msg");
+    assert!(!ingress.store.has_message_id("group", "9001", "770099").unwrap());
+
+    let r202 = br#"{"data":[{"di":9001,"seen":0,"msg":[{"si":100,"cmi":"88001","gmi":"770099"}]}]}"#;
+    reply(&mut server, &crypto, 202, 20, 3, r202).await;
+
+    let ack210 = read_frame(&mut server, &crypto).await;
+    assert_eq!((ack210.cmd, ack210.sub_cmd, ack210.msg_type), (210, 3, 1));
+    assert_eq!(
+        ingress.store.resolve_msg_id("group", "9001", "88001"),
+        Ok(Some("770099".to_owned()))
+    );
+    assert!(
+        ingress
+            .store
+            .has_message_id("group", "9001", "770099")
+            .unwrap()
+    );
+
+    runtime.pause().await;
+    drop(ingress);
+    drop(sub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn mobile_chat_stop_disappearing_notice_resets_ttl_to_zero() {
+    let TestHarness {
+        runtime,
+        ingress,
+        sub,
+        mut server,
+        crypto,
+        dir,
+    } = setup_runtime().await;
+
+    assert!(
+        ingress
+            .store
+            .set_conversation_ttl("group", "901", 86_400_000_i64, 1_730_538_800.0)
+            .unwrap()
+    );
+
+    let stop_frame = serde_json::to_vec(&json!({
+        "id": 7105,
+        "cliMsgId": 3105,
+        "fromU": 100,
+        "to": 901,
+        "ts": 1_730_538_950_000_i64,
+        "msgType": "webchat",
+        "layoutType": 1,
+        "ttl": 86_400_000_i64,
+        "attach": {
+            "action": "msginfo.actionlist",
+            "ttl_section": 2,
+            "params": {
+                "msg": {
+                    "vi": "Bạn ngừng Tin nhắn tự xóa.",
+                    "en": "You stopped disappearing messages."
+                },
+                "actions": [
+                    {
+                        "actionType": "action.open.setting.disappear.msg",
+                        "actionData": "{\"ttl\":0}",
+                        "actionLabel": "Thay đổi",
+                        "actionLabelv2": { "vi": "Thay đổi", "en": "Change" }
+                    }
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    reply(&mut server, &crypto, 201, 85, 3, &stop_frame).await;
+
+    let ack = read_frame(&mut server, &crypto).await;
+    assert_eq!((ack.cmd, ack.sub_cmd), (202, 3));
+    assert!(ingress.store.has_message_id("group", "901", "7105").unwrap());
+    assert_eq!(
+        ingress.store.get_conversation_ttl("group", "901"),
+        Ok(Some(0_i64))
+    );
+
+    let ev_a = next_event(&sub).await;
+    let ev_b = next_event(&sub).await;
+    let evs = [ev_a, ev_b];
+
+    let msg_ev = evs
+        .iter()
+        .find(|e| e["type"] == "message")
+        .expect("missing message SSE event for stop disappearing notice");
+    assert_eq!(msg_ev["msg"]["kind"], "system");
+    assert!(
+        msg_ev["msg"].get("ttl").is_none(),
+        "stop disappearing notice must strip ttl: {}",
+        msg_ev["msg"]
+    );
+    assert_eq!(
+        msg_ev["msg"]["system_event"]["section_header"],
+        "ĐÃ TẮT TIN NHẮN TỰ XÓA"
+    );
+    assert!(
+        msg_ev["msg"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Bạn ngừng Tin nhắn tự xóa.")),
+        "unexpected text: {}",
+        msg_ev["msg"]["text"]
+    );
+
+    let ttl_ev = evs
+        .iter()
+        .find(|e| e["type"] == "auto_delete_ttl")
+        .expect("missing auto_delete_ttl SSE event");
+    assert_eq!(ttl_ev["thread_type"], "group");
+    assert_eq!(ttl_ev["thread_id"], "901");
+    assert_eq!(ttl_ev["ttl"], 0_i64);
+
+    runtime.pause().await;
+    drop(ingress);
+    drop(sub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn send_text_for_gen_rejects_session_change_during_ensure_connected() {
+    use crate::mobile::ActiveSocket;
+
+    let h = setup_runtime().await;
+    let rt = Arc::new(h.runtime);
+    *rt.inner.socket.lock().await = None;
+    let connect_hold = rt.inner.connect_lock.lock().await;
+
+    let t1 = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move {
+            rt.send_text_1to1_ext_for_gen(42_i64, "stale 1to1", None, 0_u64, None, Some(0_u64))
+                .await
+        }
+    });
+    let t2 = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move {
+            rt.send_text_group_ext_for_gen(
+                555_i64,
+                "stale group",
+                &[],
+                0_u64,
+                None,
+                None,
+                Some(0_u64),
+            )
+            .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let (sock2, _tl2, mut server2, crypto2) = pair().await;
+    {
+        let mut core = rt.inner.core.lock().unwrap();
+        core.session_gen = 1_u64;
+        core.connected = true;
+    }
+    *rt.inner.socket.lock().await = Some(ActiveSocket {
+        session_gen: 1_u64,
+        zcid: String::new(),
+        sock: Arc::new(sock2),
+    });
+    drop(connect_hold);
+
+    assert_eq!(
+        t1.await.unwrap(),
+        Err(MobileError::InvalidArgument("phien_da_dong".into()))
+    );
+    assert_eq!(
+        t2.await.unwrap(),
+        Err(MobileError::InvalidArgument("phien_da_dong".into()))
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), server2.read_u32_le())
+            .await
+            .is_err()
+    );
+
+    let peer2 = tokio::spawn(async move {
+        let f1 = read_frame(&mut server2, &crypto2).await;
+        assert_eq!(
+            (f1.cmd, f1.sub_cmd, f1.des_id, f1.des_type),
+            (113_i16, 41_i8, 42_i32, 3_i8)
+        );
+        reply(&mut server2, &crypto2, 113_i16, f1.seq_id, 4_i8, b"").await;
+
+        let f2 = read_frame(&mut server2, &crypto2).await;
+        assert_eq!(
+            (f2.cmd, f2.sub_cmd, f2.des_id, f2.des_type),
+            (201_i16, 1_i8, 555_i32, 4_i8)
+        );
+        reply(&mut server2, &crypto2, 201_i16, f2.seq_id, 4_i8, b"").await;
+    });
+
+    let (cid_1to1, ack_1to1) = rt
+        .send_text_1to1_ext_for_gen(42_i64, "fresh 1to1", None, 0_u64, None, Some(1_u64))
+        .await
+        .unwrap();
+    assert!(cid_1to1 > 0_i64);
+    assert_eq!(ack_1to1.ret_code, 0_i32);
+
+    let (cid_group, ack_group) = rt
+        .send_text_group_ext_for_gen(
+            555_i64,
+            "fresh group",
+            &[],
+            0_u64,
+            None,
+            None,
+            Some(1_u64),
+        )
+        .await
+        .unwrap();
+    assert!(cid_group > 0_i64);
+    assert_eq!(ack_group.ret_code, 0_i32);
+
+    tokio::time::timeout(TEST_IO_TIMEOUT, peer2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    rt.pause().await;
+    drop(h.ingress);
+    std::fs::remove_dir_all(&h.dir).unwrap();
 }

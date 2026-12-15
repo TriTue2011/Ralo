@@ -61,7 +61,7 @@ Có khoá thì client phải gửi `Authorization: Bearer <khoá>`.
 1. Ralo → Cài đặt → **Tự trả lời** → mục **MCP server** → **Thêm**:
    - URL: `https://ralo-mcp.<tên>.workers.dev`
    - Khoá: `MCP_TOKEN` nếu đã đặt (không thì để trống).
-2. Gán nhóm/người (vd Lê Văn Thử) sang **chế độ Dùng công cụ** + chọn MCP server này.
+2. Gán nhóm/người (vd Nguyễn Thử) sang **chế độ Dùng công cụ** + chọn MCP server này.
 3. Khi người đó nhắn "thời tiết Hà Nội?" → AI tự gọi `thoi_tiet` → trả lời.
 
 > Cần nguồn AI hỗ trợ **tool-calling** (vd glm-5.3, llama của Workers AI — xem

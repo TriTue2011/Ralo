@@ -72,7 +72,7 @@ impl BrowserFeed {
 
     /// Ghi khung mới nhất vào ffmpeg mỗi 1/20 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
     pub async fn feed(self: Arc<Self>, mut stdin: ChildStdin) -> Result<(), ()> {
-        // Chờ ngắn (tối đa 1.5 s) khung webcam thật đầu tiên từ trình duyệt để tránh phát nhầm 64x36 `black.jpg` khi vừa khởi động.
+        // Chờ tối đa `FIRST_FRAME_WAIT` cho khung thật đầu tiên; `black.jpg` (64x36) chỉ là ảnh tạm khi hết thời gian chờ, còn `video.rs` đã cố định khung xuất nên `BLACK` không thể khóa encoder ở 64x36.
         if !self.first_frame_ready.load(Ordering::Acquire) {
             let notified = self.first_frame_notify.notified();
             tokio::pin!(notified);

@@ -14,12 +14,22 @@ pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
 pub const PLACEHOLDER_GROUP: &str = "Nhóm Ralo";
 pub const PLACEHOLDER_GROUP_MEMBER: &str = "Thành viên nhóm";
 pub const PLACEHOLDER_OA: &str = "Tài khoản OA";
+pub const UNNAMED_GROUP_NAME: &str = "Nhóm (chưa có tên)";
 pub const MY_DOCUMENTS_NAME: &str = "My Documents";
 /// Tên giữ chỗ CŨ (trước khi đổi tên Ralo 27/11) còn trong DB — vẫn coi là «chưa biết tên» để được làm mới.
 const LEGACY_PLACEHOLDERS: [&str; 2] = ["Người dùng Zalo", "Nhóm Zalo"];
 
 pub fn is_placeholder_name(name: &str) -> bool {
-    matches!(name.trim(), "" | "Tôi" | PLACEHOLDER_STRANGER | PLACEHOLDER_USER | PLACEHOLDER_GROUP | PLACEHOLDER_GROUP_MEMBER | PLACEHOLDER_OA) || LEGACY_PLACEHOLDERS.contains(&name.trim())
+    matches!(
+        name.trim(),
+        "" | "Tôi"
+            | PLACEHOLDER_STRANGER
+            | PLACEHOLDER_USER
+            | PLACEHOLDER_GROUP
+            | PLACEHOLDER_GROUP_MEMBER
+            | PLACEHOLDER_OA
+            | UNNAMED_GROUP_NAME
+    ) || LEGACY_PLACEHOLDERS.contains(&name.trim())
 }
 
 pub fn is_valid_display_name(name: &str, id: &str) -> bool {
@@ -39,54 +49,9 @@ pub fn placeholder_for(kind: &str, status: &str) -> &'static str {
     }
 }
 
-/// Dựng tên nhóm dự phòng từ danh sách thành viên/người gửi đã biết (giống Zalo khi nhóm chưa đặt tên),
-/// tránh trả về chuỗi giữ chỗ cố định `"Nhóm Ralo"`.
-pub fn fallback_group_name(members_or_senders: &[String], thread_id: &str) -> String {
-    let tid = thread_id.trim();
-    let char_count = tid.chars().count();
-    let short_id: String = if char_count > 4 {
-        tid.chars().skip(char_count - 4).collect()
-    } else {
-        tid.to_owned()
-    };
-    let mut names = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut saw_self = false;
-    for raw in members_or_senders {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
-        if lower == "bạn" {
-            saw_self = true;
-            continue;
-        }
-        if !is_valid_display_name(trimmed, tid) {
-            continue;
-        }
-        if seen.insert(lower) {
-            names.push(trimmed.to_owned());
-            if names.len() >= 3 {
-                break;
-            }
-        }
-    }
-    if !names.is_empty() {
-        return names.join(", ");
-    }
-    if saw_self {
-        return if short_id.is_empty() {
-            "Nhóm (Bạn)".to_owned()
-        } else {
-            format!("Nhóm (Bạn) #{short_id}")
-        };
-    }
-    if short_id.is_empty() {
-        "Nhóm chưa đặt tên".to_owned()
-    } else {
-        format!("Nhóm #{short_id}")
-    }
+/// Tên dự phòng trung tính khi nhóm chưa lấy được tên thật — không bao giờ lấy tên một thành viên hay danh sách thành viên làm tên nhóm.
+pub fn fallback_group_name(_members_or_senders: &[String], _thread_id: &str) -> String {
+    UNNAMED_GROUP_NAME.to_owned()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -459,6 +424,56 @@ impl ContactBook {
         t.to_owned()
     }
 
+    pub fn is_same_group_id(&self, candidate: &str, group_id: &str) -> bool {
+        let c = candidate.trim();
+        let g = group_id.trim();
+        if c.is_empty() || g.is_empty() || c == "0" || c == "-1" || g == "0" || g == "-1" {
+            return false;
+        }
+        if c == g {
+            return true;
+        }
+        let id_map = self.0.read().unwrap().id_map.clone();
+        if let Some(map) = id_map {
+            let c_canon = map.canonical_id(crate::mobile::id_map::IdKind::Group, c);
+            let g_canon = map.canonical_id(crate::mobile::id_map::IdKind::Group, g);
+            if !c_canon.is_empty() && c_canon == g_canon {
+                return true;
+            }
+            let aliases = map.alias_ids(crate::mobile::id_map::IdKind::Group, g);
+            if aliases
+                .iter()
+                .any(|a| a.as_str() == c || a.as_str() == c_canon.as_str())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_known_group_id(&self, id: &str) -> bool {
+        let t = id.trim();
+        if t.is_empty() || t == "0" || t == "-1" {
+            return false;
+        }
+        let (has_direct, id_map) = {
+            let inner = self.0.read().unwrap();
+            (inner.groups.contains_key(t), inner.id_map.clone())
+        };
+        if has_direct {
+            return true;
+        }
+        if let Some(map) = id_map {
+            let aliases = map.alias_ids(crate::mobile::id_map::IdKind::Group, t);
+            if aliases.len() > 1 {
+                return true;
+            }
+            let inner = self.0.read().unwrap();
+            return aliases.iter().any(|a| inner.groups.contains_key(a.as_str()));
+        }
+        false
+    }
+
     pub fn ensure_profiles(&self, ids: &[String]) {
         if ids.is_empty() { return; }
         let ensurer = self.0.read().unwrap().ensurer.clone();
@@ -741,10 +756,10 @@ impl ContactBook {
     pub fn add_group(&self, id: &str, name: &str) {
         if id.is_empty() { return; }
         let mut inner = self.0.write().unwrap();
-        if !inner.ready { return; }
-        let entry = inner.groups.entry(id.to_owned()).or_default();
         if is_valid_display_name(name, id) {
-            *entry = name.trim().to_owned();
+            inner.groups.insert(id.to_owned(), name.trim().to_owned());
+        } else if inner.ready {
+            inner.groups.entry(id.to_owned()).or_default();
         }
     }
 

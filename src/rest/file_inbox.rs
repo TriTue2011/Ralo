@@ -52,24 +52,50 @@ fn resolve_thread_aliases(app: &App, kind: &str, id: &str) -> (String, Vec<Strin
 async fn lookup(store: &Arc<crate::store::Store>, thread: Thread, id: &str) -> Result<Option<Attachment>, Response> {
     let store = store.clone();
     let id = id.to_owned();
-    tokio::task::spawn_blocking(move || store.m7_attachment(&thread.kind, &thread.id, &id).map(|row|
-        row.and_then(|message| {
-            let canonical_id = crate::store::first(&message, &["id", "client_id"]);
-            Attachment::from_message(&thread.kind, &thread.id, &canonical_id, message)
-        })))
-        .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
+    tokio::task::spawn_blocking(move || {
+        let row = store.m7_attachment(&thread.kind, &thread.id, &id)?;
+        let Some(message) = row else {
+            return Ok::<Option<Attachment>, crate::store::Error>(None);
+        };
+        if store.zalo_ttl_expired_policy() == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let now = crate::auth::now();
+            let healed = crate::ingress::heal(&message, store.uid());
+            if crate::store::is_zalo_ttl_expired(&healed, now) {
+                let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(
+                    &thread.kind,
+                    std::slice::from_ref(&thread.id),
+                    now,
+                );
+                return Ok(None);
+            }
+        }
+        let canonical_id = crate::store::first(&message, &["id", "client_id"]);
+        Ok(Attachment::from_message(&thread.kind, &thread.id, &canonical_id, message))
+    })
+    .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
 }
 
 async fn lookup_many(store: &Arc<crate::store::Store>, kind: &str, aliases: Vec<String>, id: &str) -> Result<Option<Attachment>, Response> {
     let store = store.clone();
     let kind = kind.to_owned();
     let id = id.to_owned();
-    tokio::task::spawn_blocking(move || store.m7_attachment_many(&kind, &aliases, &id).map(|row|
-        row.and_then(|(actual_thread, message)| {
-            let canonical_id = crate::store::first(&message, &["id", "client_id"]);
-            Attachment::from_message(&kind, &actual_thread, &canonical_id, message)
-        })))
-        .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
+    tokio::task::spawn_blocking(move || {
+        let row = store.m7_attachment_many(&kind, &aliases, &id)?;
+        let Some((actual_thread, message)) = row else {
+            return Ok::<Option<Attachment>, crate::store::Error>(None);
+        };
+        if store.zalo_ttl_expired_policy() == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let now = crate::auth::now();
+            let healed = crate::ingress::heal(&message, store.uid());
+            if crate::store::is_zalo_ttl_expired(&healed, now) {
+                let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind, &aliases, now);
+                return Ok(None);
+            }
+        }
+        let canonical_id = crate::store::first(&message, &["id", "client_id"]);
+        Ok(Attachment::from_message(&kind, &actual_thread, &canonical_id, message))
+    })
+    .await.unwrap().map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
 }
 
 fn missing_keys() -> Response { send::bad("thieu thread_type/thread_id/msg_id") }
@@ -81,16 +107,28 @@ pub(super) async fn list(State(app): State<Arc<App>>, request: Request) -> Respo
     let include_expired = super::receive::include_expired_param(&query);
     let (canonical, aliases) = resolve_thread_aliases(&app, &thread.kind, &thread.id);
     let response = tokio::task::spawn_blocking(move || {
-        let rows = ingress.store.m7_attachments_many_with_options(&thread.kind, &aliases, include_expired)?;
+        let policy = ingress.store.zalo_ttl_expired_policy();
+        if policy == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let _ = ingress.store.purge_expired_zalo_ttl_in_threads_if_enabled(&thread.kind, &aliases, crate::auth::now());
+        }
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
+        let rows = ingress.store.m7_attachments_many_with_visibility(&thread.kind, &aliases, vis)?;
         let mut files = Vec::new();
         for (actual_thread, id, row) in rows {
             let expired = row["expired"] == true;
+            let ralo_deleted = row["ralo_deleted"] == true;
             if let Some(file) = Attachment::from_message(&thread.kind, &actual_thread, &id, row) {
                 let mut info = inbox.describe(&file);
                 if info["status"] == "downloaded" || info["status"] == "failed" {
                     info["thread_id"] = json!(canonical);
                     if expired {
                         info["expired"] = json!(true);
+                    }
+                    if ralo_deleted {
+                        info["ralo_deleted"] = json!(true);
                     }
                     files.push(info);
                 }

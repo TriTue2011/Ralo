@@ -417,7 +417,7 @@ function findNodes(root, pred) {
   walk(root, (n) => { if (pred(n)) out.push(n); });
   return out;
 }
-function flushMicrotasks(n = 30) {
+function flushMicrotasks(n = 60) {
   let p = Promise.resolve();
   for (let i = 0; i < n; i++) p = p.then(() => {});
   return p;
@@ -432,6 +432,7 @@ function loadApp(opts = {}) {
   const timers = [];
   const intervals = [];
   const eventSources = [];
+  const esWaiters = [];
   const confirmCalls = [];
   const promptCalls = [];
   const windowOpens = [];
@@ -450,10 +451,40 @@ function loadApp(opts = {}) {
   FakeAudioContext.prototype.setSinkId = async () => {};
 
   class FakeEventSource {
-    constructor(url) { this.url = url; this.listeners = {}; this.closed = false; eventSources.push(this); }
+    constructor(url) {
+      this.url = url;
+      this.listeners = {};
+      this.closed = false;
+      eventSources.push(this);
+      while (esWaiters.length && eventSources.length >= esWaiters[0].count) {
+        const w = esWaiters.shift();
+        w.resolve(eventSources[w.count - 1]);
+      }
+    }
     addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
     open() { this.onopen?.(); }
     close() { this.closed = true; }
+  }
+
+  function waitForEventSource(count = 1, timeoutMs = 2000) {
+    if (eventSources.length >= count) return Promise.resolve(eventSources[count - 1]);
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        count,
+        resolve(es) {
+          clearTimeout(timer);
+          resolve(es);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = esWaiters.indexOf(waiter);
+        if (idx >= 0) esWaiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for EventSource #${count} (got ${eventSources.length})`));
+      }, timeoutMs);
+      timer.unref?.();
+      esWaiters.push(waiter);
+      esWaiters.sort((a, b) => a.count - b.count);
+    });
   }
 
   let selection = {
@@ -479,6 +510,7 @@ function loadApp(opts = {}) {
     if (base === "/api/calls") return { ok: true, status: 200, json: async () => ({ calls: [], active: null }) };
     if (base === "/api/settings/ha_devices") return { ok: true, status: 200, json: async () => ({ devices: { mic: [], speaker: [], camera: [] } }) };
     if (base === "/api/settings/devices") return { ok: true, status: 200, json: async () => ({ client: "pc", active: "pc", devices: { video: {} } }) };
+    if (base === "/api/svc/get_hidden_conversations") return { ok: true, status: 200, json: async () => ({ ok: true, data: { threads: [] } }) };
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   };
 
@@ -586,7 +618,7 @@ function loadApp(opts = {}) {
 
   return {
     hook, sandbox, document, docListeners, elements, getEl, storage, fetchCalls,
-    createdUrls, revokedUrls, timers, intervals, eventSources, confirmCalls, promptCalls,
+    createdUrls, revokedUrls, timers, intervals, eventSources, waitForEventSource, confirmCalls, promptCalls,
     windowOpens, lowLatCalls, selection,
   };
 }
@@ -1018,7 +1050,7 @@ describe("zalo audit fixes", () => {
         return undefined;
       },
     });
-    await flushMicrotasks(600); // boot chờ thêm loadHiddenState (ẩn trò chuyện) trước khi mở SSE
+    await env.waitForEventSource(1);
     assert.equal(env.eventSources.length, 1);
 
     // Transient 502 error on /api/status (no boolean login) must NOT trigger kickout

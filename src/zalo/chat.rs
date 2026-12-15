@@ -31,7 +31,8 @@ pub struct Chat {
     pub(super) files:Arc<super::file_async::FileAsync>,
     pub file_timeout:Duration,
     call_observation: std::sync::Mutex<(Option<Arc<crate::calls::trace::CallTrace>>, Option<(std::time::Instant, f64, u32)>)>,
-    ttl_cache:tokio::sync::Mutex<(Option<std::time::Instant>,std::collections::HashMap<String,u64>)>,
+    ttl_epoch: AtomicU64,
+    ttl_cache:tokio::sync::Mutex<(Option<std::time::Instant>,u64,std::collections::HashMap<String,u64>)>,
 }
 #[derive(Debug)]
 pub struct Sent {pub data:Value,pub client_id:u64,pub file_url:Option<String>,pub thumb_url:Option<String>}
@@ -43,7 +44,7 @@ pub struct TextPart {pub sent:Sent,pub text:String,pub mentions:Vec<Value>,pub s
 
 impl Chat {
     pub fn new(http:Arc<ZaloHttp>,endpoints:ZaloEndpoints,session:Session,identity:(i64,i64),valid:Arc<AtomicBool>,files:Arc<super::file_async::FileAsync>)->Self {
-        Self {http,endpoints,session,identity,valid,files,file_timeout:Duration::from_secs(120),call_observation:std::sync::Mutex::new((None,None)),ttl_cache:tokio::sync::Mutex::new((None,std::collections::HashMap::new()))}
+        Self {http,endpoints,session,identity,valid,files,file_timeout:Duration::from_secs(120),call_observation:std::sync::Mutex::new((None,None)),ttl_epoch:AtomicU64::new(0),ttl_cache:tokio::sync::Mutex::new((None,0,std::collections::HashMap::new()))}
     }
     pub fn own(&self)->String {self.session.uid_text()}
     pub fn device(&self)->&str {&self.session.device_id}
@@ -215,15 +216,38 @@ impl Chat {
         };
         self.request(true,host,path,body).await
     }
-    pub async fn invalidate_ttl(&self){let mut cache=self.ttl_cache.lock().await;cache.0=None;cache.1.clear();}
-    pub async fn conversation_ttl(&self,id:&str)->u64 {
-        let mut cache=self.ttl_cache.lock().await;
-        if cache.0.is_none_or(|until|std::time::Instant::now()>=until){
-            match self.request(false,"https://tt-convers-wpa.chat.zalo.me","/api/conv/autodelete/getConvers",json!({})).await {
-                Ok(data)=>{cache.1=data["convers"].as_array().into_iter().flatten().filter_map(|v|Some((super::cursor::text(&v["destId"]),integer(&v["ttl"])?))).collect();cache.0=Some(std::time::Instant::now()+Duration::from_secs(600));}
-                Err(_)=>cache.0=Some(std::time::Instant::now()+Duration::from_secs(30)),
+    pub fn invalidate_ttl_sync(&self) {
+        self.ttl_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+    pub async fn invalidate_ttl(&self) {
+        self.ttl_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut cache = self.ttl_cache.lock().await;
+        cache.0 = None;
+        cache.1 = self.ttl_epoch.load(Ordering::Acquire);
+        cache.2.clear();
+    }
+    pub async fn conversation_ttl(&self, id: &str) -> u64 {
+        let mut cache = self.ttl_cache.lock().await;
+        let epoch = self.ttl_epoch.load(Ordering::Acquire);
+        if cache.0.is_none_or(|until| std::time::Instant::now() >= until) || cache.1 != epoch {
+            match self.request(false, "https://tt-convers-wpa.chat.zalo.me", "/api/conv/autodelete/getConvers", json!({})).await {
+                Ok(data) => {
+                    cache.2 = data["convers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| Some((super::cursor::text(&v["destId"]), integer(&v["ttl"])?)))
+                        .collect();
+                    cache.0 = Some(std::time::Instant::now() + Duration::from_secs(600));
+                    cache.1 = epoch;
+                }
+                Err(_) => {
+                    cache.0 = Some(std::time::Instant::now() + Duration::from_secs(30));
+                    cache.1 = epoch;
+                }
             }
-        }cache.1.get(id).copied().unwrap_or(0)
+        }
+        cache.2.get(id).copied().unwrap_or(0)
     }
     pub(super) async fn post_retry(&self,host:&str,path:&str,body:Value)->Result<Value,Error>{
         for attempt in 0..3 {
@@ -628,6 +652,64 @@ mod tests {
         assert_eq!(chat.conversation_ttl("peer").await,0);
         let until=chat.ttl_cache.lock().await.0.unwrap();
         assert!(until>=before+Duration::from_secs(25));
+    }
+
+    #[tokio::test]
+    async fn invalidate_ttl_sync_forces_refetch_even_within_cache_window() {
+        use std::sync::atomic::AtomicUsize;
+        use axum::{Router, routing::any};
+        use crate::test_support::FakeZalo;
+
+        const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let server = FakeZalo::spawn(Router::new().route(
+            "/api/conv/autodelete/getConvers",
+            any(move || {
+                let hits_handler = hits_handler.clone();
+                async move {
+                    let n = hits_handler.fetch_add(1, Ordering::AcqRel);
+                    let convers = if n == 0 {
+                        json!([{"destId": "peer", "ttl": 86_400_000_u64}])
+                    } else {
+                        json!([])
+                    };
+                    let inner = json!({"error_code": 0, "data": {"convers": convers}});
+                    axum::Json(json!({
+                        "error_code": 0,
+                        "data": crate::zalo::crypto::session_encrypt(KEY, &inner).unwrap()
+                    }))
+                }
+            }),
+        ))
+        .await;
+        let endpoints = ZaloEndpoints::loopback(server.addr);
+        let http = Arc::new(ZaloHttp::new(endpoints.clone(), "fake-agent").unwrap());
+        let session: Session = serde_json::from_value(json!({
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": KEY,
+            "device_id": "fake-device",
+            "uid": "fake-own",
+            "client": "pc"
+        }))
+        .unwrap();
+        let chat = Chat::new(
+            http,
+            endpoints,
+            session,
+            (24, 697),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::zalo::file_async::FileAsync::default()),
+        );
+
+        assert_eq!(chat.conversation_ttl("peer").await, 86_400_000);
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        assert_eq!(chat.conversation_ttl("peer").await, 86_400_000);
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        chat.invalidate_ttl_sync();
+        assert_eq!(chat.conversation_ttl("peer").await, 0);
+        assert_eq!(hits.load(Ordering::Acquire), 2);
     }
 
     #[tokio::test]

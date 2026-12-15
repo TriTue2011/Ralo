@@ -11,19 +11,22 @@ use serde_json::{Value, json};
 
 use super::super::{
     App, error,
-    send::{bad, explicit_ttl_given, resolve_mobile_conv_ttl},
+    send::{
+        attach_ralo_auto_delete, bad, explicit_ttl_given, parse_ralo_auto_delete,
+        resolve_mobile_conv_ttl, send_json_response,
+    },
 };
 use super::mobile_common::{
     dispatch_with, http_post, mobile_error_response, parse_bool_default, parse_i64_default,
     parse_ids_i64, parse_optional_i64, parse_optional_str, parse_page_param, parse_positive_i32,
-    parse_positive_i64, parse_required_str, parse_str_list, parse_thread_kind, resolve_host,
+    parse_positive_i64, parse_required_str, parse_str_list, parse_thread_kind, resolve_hosts,
     socket_checked,
 };
 use crate::mobile::{
     id_map::{IdKind, IdMapStore, is_pc_id},
     msg_ops::*,
     session::MobileSession,
-    svc_common::resolve_mfetch_host,
+    svc_common::resolve_mfetch_hosts,
 };
 
 /// Domain D actions routed through the native Mobile runtime (`mobile: true` in capability matrix).
@@ -66,14 +69,14 @@ async fn mfetch_post(
     path: &str,
     inner_params: &Value,
 ) -> Result<Value, Response> {
-    let host = resolve_host(app, session_gen, resolve_mfetch_host(session)).await?;
+    let hosts = resolve_hosts(app, session_gen, resolve_mfetch_hosts(session)).await?;
     let device = app.zalo.mobile.login_snapshot().device;
     http_post(
         app,
         session_gen,
         session,
         device.as_ref(),
-        &host,
+        &hosts,
         path,
         inner_params,
     )
@@ -1356,6 +1359,7 @@ async fn execute(
                 (qmsg_text, attach)
             };
 
+            let (ralo_seconds, ralo_mode) = parse_ralo_auto_delete(body)?;
             let ttl_arg = explicit_ttl_given(body)?;
             let explicit_qmsg_ttl = parse_optional_i64(body, &["qmsg_ttl", "qmsgTTL"])?;
             let explicit_raw_ttl = parse_optional_i64(body, &["ttl"])?;
@@ -1474,31 +1478,34 @@ async fn execute(
             } else {
                 String::new()
             };
-            if let Some(ref ingress) = ingress_opt {
-                let mut raw = json!({
-                    "msgId": mid,
-                    "cliMsgId": cid.to_string(),
-                    "uidFrom": ingress.own_uid(),
-                    "idTo": canonical_tid,
-                    "ts": cid,
-                    "msgType": "webchat",
-                    "content": text,
-                    "quote": {
-                        "ownerId": owner_id_i64.to_string(),
-                        "cliMsgId": cli_msg_id.to_string(),
-                        "globalMsgId": global_msg_id.to_string(),
-                        "cliMsgType": wire_mt,
-                        "ts": ts_ms,
-                        "msg": qmsg,
-                        "attach": attach_json,
-                    }
-                });
-                if reply_ttl_ms > 0 {
-                    raw["ttl"] = json!(reply_ttl_ms);
+            let mut raw = json!({
+                "msgId": mid,
+                "cliMsgId": cid.to_string(),
+                "uidFrom": ingress_opt
+                    .as_ref()
+                    .map(|i| i.own_uid().to_owned())
+                    .unwrap_or_else(|| session.uid.to_string()),
+                "idTo": canonical_tid,
+                "ts": cid,
+                "msgType": "webchat",
+                "content": text,
+                "quote": {
+                    "ownerId": owner_id_i64.to_string(),
+                    "cliMsgId": cli_msg_id.to_string(),
+                    "globalMsgId": global_msg_id.to_string(),
+                    "cliMsgType": wire_mt,
+                    "ts": ts_ms,
+                    "msg": qmsg,
+                    "attach": attach_json,
                 }
-                if !mentions.is_empty() {
-                    raw["mentions"] = json!(mentions);
-                }
+            });
+            if reply_ttl_ms > 0 {
+                raw["ttl"] = json!(reply_ttl_ms);
+            }
+            if !mentions.is_empty() {
+                raw["mentions"] = json!(mentions);
+            }
+            let normalized = if let Some(ref ingress) = ingress_opt {
                 crate::mobile::id_map::canonicalize_mentions_and_quote(
                     &mut raw,
                     &id_map,
@@ -1506,9 +1513,76 @@ async fn execute(
                     ingress.own_uid(),
                 );
                 let key = if is_group { "groupMsgs" } else { "msgs" };
-                let _ = ingress.handle_from(json!({ key: [raw] }), "mobile").await;
+                let payload = json!({ key: [raw] });
+                let norm = crate::ingress::messages(&payload, ingress.own_uid())
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| json!({
+                        "id": mid,
+                        "client_id": cid.to_string(),
+                        "sender_id": ingress.own_uid(),
+                        "sender_name": "Tôi",
+                        "text": text,
+                        "time": crate::auth::now() as u64,
+                        "kind": "text",
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": payload[key][0].clone(),
+                    }));
+                let _ = ingress.handle_from(payload, "mobile").await;
+                norm
+            } else {
+                let own_str = session.uid.to_string();
+                crate::mobile::id_map::canonicalize_mentions_and_quote(
+                    &mut raw,
+                    &id_map,
+                    session.uid,
+                    &own_str,
+                );
+                json!({
+                    "id": mid,
+                    "client_id": cid.to_string(),
+                    "sender_id": own_str,
+                    "sender_name": "Tôi",
+                    "text": text,
+                    "time": crate::auth::now() as u64,
+                    "kind": "text",
+                    "direction": "out",
+                    "is_self": true,
+                    "raw": raw,
+                })
+            };
+            if ralo_seconds > 0 {
+                let mut resp = json!({
+                    "ok": true,
+                    "action": "quote_message",
+                    "data": { "msgId": mid, "cliMsgId": cid.to_string() },
+                    "message": normalized,
+                });
+                match attach_ralo_auto_delete(
+                    &app.zalo.deletion,
+                    kind,
+                    &canonical_tid,
+                    &mut resp,
+                    ralo_seconds,
+                    &ralo_mode,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        app.zalo.start_mobile_local_workers();
+                        Ok(json!({
+                            "msgId": mid,
+                            "cliMsgId": cid.to_string(),
+                            "__ralo_auto_delete": resp["ralo_auto_delete"],
+                            "__ralo_message": resp["message"],
+                        }))
+                    }
+                    Err(_) => Err(send_json_response(resp)),
+                }
+            } else {
+                Ok(json!({ "msgId": mid, "cliMsgId": cid.to_string() }))
             }
-            Ok(json!({ "msgId": mid, "cliMsgId": cid.to_string() }))
         }
         "forward_message" => {
             let dest_ids = parse_ids_i64(

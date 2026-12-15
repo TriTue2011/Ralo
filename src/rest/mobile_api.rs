@@ -419,6 +419,7 @@ pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> R
     }
     match app.zalo.mobile.logout().await {
         Ok(()) => {
+            app.zalo.stop_mobile_local_workers();
             let id = {
                 let mut accounts = app.accounts.lock().unwrap();
                 let id = accounts.pending_mobile.iter().find(|(_, r)| Arc::ptr_eq(&r.runtime, &app.zalo)).map(|(id, _)| id.clone());

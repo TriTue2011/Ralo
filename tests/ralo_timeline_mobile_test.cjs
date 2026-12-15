@@ -1958,9 +1958,11 @@ test("mobile gửi chữ dùng API thread hiện có, lỗi chưa rõ không t�
     api:async (url,method,body)=>{calls.push({url,method,body});return unknown?{error:"chua_ro_da_gui",delivery:"unknown",client_id:"123",message:"Chưa rõ đã gửi; hãy đối chiếu tin nhắn trước khi gửi lại"}:{ok:true};},
     setNotice:(s)=>{notice=s;},toast:()=>{},touchConv:()=>{},NETWORK_ERR_MSG:"network"};
   vm.createContext(ctx);
-  const start=appJs.indexOf("async function sendRaw(");
-  const end=appJs.indexOf("\nfunction ",start);
-  vm.runInContext(appJs.slice(start,end),ctx);
+  const start = appJs.indexOf("function isSentWithoutSchedule(");
+  const sendStart = appJs.indexOf("async function sendRaw(", start);
+  const end = appJs.indexOf("\nfunction ", sendStart);
+  assert.ok(start > 0 && sendStart > start && end > sendStart);
+  vm.runInContext(appJs.slice(start, end), ctx);
   assert.equal(await ctx.sendRaw("hello"),true);
   assert.equal(calls[0].url,"/api/thread/42/send");assert.equal(calls[0].method,"POST");
   assert.equal(calls[0].body.message,"hello");assert.equal(calls[0].body.type,"user");

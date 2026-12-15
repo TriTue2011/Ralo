@@ -622,6 +622,7 @@ describe("macOS standalone video window (app.js + call-video.*)", () => {
     };
     const env = createMainAppHarness({ desktop: "macos", uid: "acc-mac-1", getActive: () => activeCall });
     await flushMicrotasks();
+    env.ipcMessages.length = 0; // Bỏ qua IPC khởi động (set_notification_badge) trước khi kiểm IPC cuộc gọi
 
     env.hook.S.desktop = "macos";
     env.hook.S.uid = "acc-mac-1";
@@ -681,6 +682,7 @@ describe("macOS standalone video window (app.js + call-video.*)", () => {
   it("2. macOS voice call sends NO video window IPC and hides mac-vwin-bar", async () => {
     const env = createMainAppHarness({ desktop: "macos", uid: "acc-mac-2" });
     await flushMicrotasks();
+    env.ipcMessages.length = 0; // Bỏ qua IPC khởi động (set_notification_badge) trước khi kiểm IPC cuộc gọi
 
     env.hook.S.desktop = "macos";
     env.hook.S.calls.active = {
@@ -706,6 +708,7 @@ describe("macOS standalone video window (app.js + call-video.*)", () => {
   it("3. voice -> video upgrade opens video window and video -> voice downgrade closes it", async () => {
     const env = createMainAppHarness({ desktop: "macos", uid: "acc-mac-3" });
     await flushMicrotasks();
+    env.ipcMessages.length = 0; // Bỏ qua IPC khởi động (set_notification_badge) trước khi kiểm IPC cuộc gọi
 
     env.hook.S.desktop = "macos";
     env.hook.S.uid = "acc-mac-3";

@@ -183,9 +183,13 @@ pub(crate) fn translate_body(
             translate_single_keys(
                 &ctx,
                 body,
-                &["group_id", "grid", "thread_id"],
+                &["group_id", "groupId", "grid", "thread_id"],
                 IdKind::Group,
-                TokenOpts::default(),
+                TokenOpts {
+                    strip_g: true,
+                    strip_zero_suffix: true,
+                    ..Default::default()
+                },
             )?;
         }
 
@@ -567,14 +571,12 @@ pub(crate) fn translate_body(
         }
         "get_group_link"
         | "get_group_link_info"
-        | "get_pending_group_members"
         | "get_group_invite_box_info"
         | "change_group_name"
         | "update_group_settings"
         | "enable_group_link"
         | "disable_group_link"
         | "join_group"
-        | "leave_group"
         | "disperse_group" => {
             translate_single_keys(
                 &ctx,
@@ -583,6 +585,54 @@ pub(crate) fn translate_body(
                 IdKind::Group,
                 TokenOpts {
                     strip_g: true,
+                    strip_zero_suffix: true,
+                    ..Default::default()
+                },
+            )?;
+        }
+        "get_pending_group_members" => {
+            translate_single_keys(
+                &ctx,
+                body,
+                &["group_id", "groupId", "grid", "thread_id"],
+                IdKind::Group,
+                TokenOpts {
+                    strip_g: true,
+                    strip_zero_suffix: true,
+                    ..Default::default()
+                },
+            )?;
+            translate_single_keys(
+                &ctx,
+                body,
+                &["last_uid", "lastUid", "last_id", "lastId"],
+                IdKind::User,
+                TokenOpts {
+                    allow_zero: true,
+                    strip_zero_suffix: true,
+                    ..Default::default()
+                },
+            )?;
+        }
+        "leave_group" => {
+            translate_single_keys(
+                &ctx,
+                body,
+                &["group_id", "groupId", "grid", "thread_id"],
+                IdKind::Group,
+                TokenOpts {
+                    strip_g: true,
+                    strip_zero_suffix: true,
+                    ..Default::default()
+                },
+            )?;
+            translate_single_keys(
+                &ctx,
+                body,
+                &["new_owner_id", "newOwnerId", "newAdminId"],
+                IdKind::User,
+                TokenOpts {
+                    allow_zero: true,
                     strip_zero_suffix: true,
                     ..Default::default()
                 },

@@ -1500,6 +1500,8 @@ impl Receive {
             valid.clone(),
             ingress.files.clone(),
         ));
+        let chat_for_ttl = chat.clone();
+        ingress.set_ttl_invalidate(Arc::new(move || chat_for_ttl.invalidate_ttl_sync()));
         let calls = crate::calls::service::CallService::new_with_trace(chat.clone(), hooks, events, media, &settings.dir, trace.clone());
         ingress.set_call_service(calls.clone());
         {
@@ -1897,6 +1899,18 @@ impl Receive {
                 })
                 .await;
                 tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        }));
+        let (ttl_store, ttl_valid) = (ingress.store.clone(), valid.clone());
+        workers.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            while ttl_valid.load(Ordering::Acquire) {
+                let store = ttl_store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.purge_expired_zalo_ttl_if_enabled(crate::auth::now());
+                })
+                .await;
+                tokio::time::sleep(Duration::from_secs(300)).await;
             }
         }));
         let (backup_store, backup_valid, backup_data_dir) =

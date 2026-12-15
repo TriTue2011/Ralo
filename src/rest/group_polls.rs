@@ -276,10 +276,10 @@ async fn load_mobile(app: &App, raw_id: &str) -> Result<(u64, i32, String, Group
     };
     let own = canon_user(&sess_uid_str);
 
-    let host = super::svc::mobile_common::resolve_host(
+    let _hosts = super::svc::mobile_common::resolve_hosts(
         app,
         session_gen,
-        crate::mobile::svc_common::resolve_group_api_host(&session),
+        crate::mobile::svc_common::resolve_group_api_hosts(&session),
     )
     .await?;
     let client = match app.zalo.mobile.http_client() {
@@ -294,7 +294,7 @@ async fn load_mobile(app: &App, raw_id: &str) -> Result<(u64, i32, String, Group
         &client,
         &session,
         i64::from(gid_u32),
-        Some(&host),
+        None,
     )
     .await
     {

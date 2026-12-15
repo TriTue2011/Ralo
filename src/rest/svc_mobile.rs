@@ -74,14 +74,14 @@ async fn execute(
 ) -> Result<Value, Response> {
     match action {
         "get_settings" => {
-            let host = resolve_host(app, session_gen, resolve_setting_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_setting_hosts(&session)).await?;
             let mut params = BTreeMap::new();
             params.insert("inc_mute".to_owned(), "0".to_owned());
             let raw = http_get(
                 app,
                 session_gen,
                 &session,
-                &host,
+                &hosts,
                 "/api/setting/getAll?",
                 &params,
             )
@@ -142,7 +142,7 @@ async fn execute(
         "get_block_list" => {
             let page = parse_page_param(body, "page", 1, usize::MAX)?;
             let count = parse_page_param(body, "count", 50, 200)?;
-            let host = resolve_host(app, session_gen, resolve_friend_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_friend_hosts(&session)).await?;
             let mut params = BTreeMap::new();
             params.insert("actiontime".to_owned(), "1".to_owned());
             params.insert("isSorted".to_owned(), "1".to_owned());
@@ -150,7 +150,7 @@ async fn execute(
                 app,
                 session_gen,
                 &session,
-                &host,
+                &hosts,
                 "/api/friend/getblocklist?",
                 &params,
             )
@@ -178,10 +178,10 @@ async fn execute(
         }
         "get_alias_list" => {
             let page = parse_page_param(body, "page", 1, usize::MAX)?;
-            let host = resolve_host(app, session_gen, resolve_alias_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_alias_hosts(&session)).await?;
             let mut params = BTreeMap::new();
             params.insert("page".to_owned(), page.to_string());
-            let raw = http_get(app, session_gen, &session, &host, "/api/list-v2", &params).await?;
+            let raw = http_get(app, session_gen, &session, &hosts, "/api/list-v2", &params).await?;
             Ok(normalize_alias_list(&raw))
         }
         "change_friend_alias" => {
@@ -234,7 +234,7 @@ async fn execute(
         "block_view_feed" => {
             let uid = parse_positive_i32(&app.zalo.mobile.id_map(), body, &["user_id"])?;
             let is_block = parse_bool_default(body, "is_block_feed", false)?;
-            let host = resolve_host(app, session_gen, resolve_api_talk_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_api_talk_hosts(&session)).await?;
             let mut params = BTreeMap::new();
             params.insert("sourceType".to_owned(), "19".to_owned());
             params.insert("sourceParams".to_owned(), String::new());
@@ -246,11 +246,11 @@ async fn execute(
                 params.insert("userId".to_owned(), uid.to_string());
                 "/api/feed/blacklist/delete?"
             };
-            http_get(app, session_gen, &session, &host, path, &params).await?;
+            http_get(app, session_gen, &session, &hosts, path, &params).await?;
             Ok(json!({ "user_id": uid.to_string(), "is_block_feed": is_block }))
         }
         "get_my_profile" => {
-            let host = resolve_host(app, session_gen, resolve_tapi_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_tapi_hosts(&session)).await?;
             let mut params = BTreeMap::new();
             params.insert("id".to_owned(), session.uid.to_string());
             params.insert("avatarSize".to_owned(), "240".to_owned());
@@ -260,7 +260,7 @@ async fn execute(
                 app,
                 session_gen,
                 &session,
-                &host,
+                &hosts,
                 "/api/contact/getProfile?",
                 &params,
             )
@@ -353,13 +353,13 @@ async fn execute(
                 "advertising_id": imei,
                 "zcid": session.zcid,
             });
-            let host = resolve_host(app, session_gen, resolve_register_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_register_hosts(&session)).await?;
             let raw = http_post(
                 app,
                 session_gen,
                 &session,
                 device.as_ref(),
-                &host,
+                &hosts,
                 "/api/update.UpdateAccount",
                 &inner,
             )
@@ -463,7 +463,7 @@ async fn execute(
         }
         "get_user_info" => {
             let targets = parse_user_ids_list(&app.zalo.mobile.id_map(), body)?;
-            let host = resolve_host(app, session_gen, resolve_tapi_host(&session)).await?;
+            let hosts = resolve_hosts(app, session_gen, resolve_tapi_hosts(&session)).await?;
             let client = match app.zalo.mobile.http_client() {
                 Ok(c) => c,
                 Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
@@ -475,10 +475,10 @@ async fn execute(
                 params.insert("avatarSize".to_owned(), "240".to_owned());
                 params.insert("method".to_owned(), "getProfile".to_owned());
                 params.insert("fromProfilePage".to_owned(), "1".to_owned());
-                let raw = match http_get_signed(
+                let raw = match http_get_signed_hosts(
                     &client,
                     &session,
-                    &host,
+                    &hosts,
                     "/api/contact/getProfile?",
                     &params,
                 )
@@ -624,13 +624,13 @@ async fn mobile_error_response(app: &App, session_gen: u64, err: MobileError) ->
         .into_response()
 }
 
-async fn resolve_host(
+async fn resolve_hosts(
     app: &App,
     session_gen: u64,
-    res: Result<String, MobileError>,
-) -> Result<String, Response> {
+    res: Result<Vec<String>, MobileError>,
+) -> Result<Vec<String>, Response> {
     match res {
-        Ok(host) => Ok(host),
+        Ok(hosts) => Ok(hosts),
         Err(err) => Err(mobile_error_response(app, session_gen, err).await),
     }
 }
@@ -639,7 +639,7 @@ async fn http_get(
     app: &App,
     session_gen: u64,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
 ) -> Result<Value, Response> {
@@ -647,7 +647,7 @@ async fn http_get(
         Ok(c) => c,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
-    match http_get_signed(&client, session, base_url, path, extra_params).await {
+    match http_get_signed_hosts(&client, session, base_urls, path, extra_params).await {
         Ok(val) => Ok(val),
         Err(e) => Err(mobile_error_response(app, session_gen, e).await),
     }
@@ -658,7 +658,7 @@ async fn http_post(
     session_gen: u64,
     session: &MobileSession,
     device: Option<&MobileDeviceIdentity>,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     inner_params: &Value,
 ) -> Result<Value, Response> {
@@ -666,7 +666,7 @@ async fn http_post(
         Ok(c) => c,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
-    match http_post_encrypted(&client, session, device, base_url, path, inner_params).await {
+    match http_post_encrypted_hosts(&client, session, device, base_urls, path, inner_params).await {
         Ok(val) => Ok(val),
         Err(e) => Err(mobile_error_response(app, session_gen, e).await),
     }

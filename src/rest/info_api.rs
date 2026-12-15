@@ -1,8 +1,8 @@
 use super::*;
 
 pub(super) fn engine(app: &App) -> Value {
-    let attached = app.zalo.receive().is_some_and(|receive| {
-        receive.calls.snapshot()["calls"].as_array().is_some_and(|calls|
+    let attached = app.zalo.call_service().is_some_and(|calls| {
+        calls.snapshot()["calls"].as_array().is_some_and(|calls|
             calls.iter().any(|call| call["media"].is_object() && call["status"].as_str()
                 .is_some_and(|status| crate::calls::LIVE_STATUSES.contains(&status))))
     });

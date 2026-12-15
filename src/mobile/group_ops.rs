@@ -86,6 +86,9 @@ pub const SUBCMD_DELETE_GROUP_INVITE_BOX: i8 = 0; // g1v.java:1894-1927, v3c.jav
 pub const CMD_LEAVE_GROUP: i16 = 223;
 pub const SUBCMD_LEAVE_GROUP: i8 = 0; // g1v.java:2690-2719
 
+pub const CMD_LEAVE_GROUP_V2: i16 = 239;
+pub const SUBCMD_LEAVE_GROUP_V2: i8 = 1; // LeaveGroupConfirmViewBottomSheet.java, yyd.java:256-345
+
 pub const CMD_DISPERSE_GROUP: i16 = 242;
 pub const SUBCMD_DISPERSE_GROUP: i8 = 0; // g1v.java:5852-5883
 
@@ -105,6 +108,9 @@ pub const GROUP_SETTING_MAP: &[(&str, i16)] = &[
 
 /// Resolves a group setting field name to its native setting ID.
 pub fn resolve_group_setting_id(key: &str) -> Option<i16> {
+    if key == "lockSetNickname" {
+        return Some(9); // APK JSON flag (pv20.java:277), alias of "nickname"
+    }
     GROUP_SETTING_MAP
         .iter()
         .find(|&&(k, _)| k == key)
@@ -394,6 +400,26 @@ pub fn build_leave_group_params(gid: i32) -> Vec<u8> {
     buf.into_vec()
 }
 
+/// `cmd = 239, sub_cmd = 1` (`LeaveGroupConfirmViewBottomSheet.java`, `yyd.java:256-345`).
+pub fn build_leave_group_v2_params(
+    gid: i32,
+    new_owner_uid: i32,
+    prevent_add: bool,
+    silent: bool,
+) -> Result<Vec<u8>, MobileError> {
+    let tracking = if new_owner_uid > 0 {
+        r#"{"srcType":2}"#
+    } else {
+        r#"{"srcType":3}"#
+    };
+    let mut buf = header_with_tracking(tracking)?;
+    buf.write_i32(gid)
+        .write_i32(new_owner_uid)
+        .write_bool_u8(prevent_add)
+        .write_bool_u8(silent);
+    Ok(buf.into_vec())
+}
+
 /// `cmd = 242, sub_cmd = 0` (`g1v.java:5852-5883`).
 pub fn build_disperse_group_params(gid: i32) -> Vec<u8> {
     let mut buf = PacketBuf::with_capacity(9);
@@ -589,6 +615,62 @@ pub fn normalize_e2ee_group_list(rows: &[Value], raw: &Value) -> Value {
     })
 }
 
+fn extract_uid_from_value(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Object(obj) => {
+            let s = first_non_empty(obj, &["id", "userId", "uid"]);
+            (!s.is_empty()).then_some(s)
+        }
+        _ => None,
+    }
+}
+
+fn extract_uid_strings(arr: &[Value]) -> Vec<String> {
+    arr.iter().filter_map(extract_uid_from_value).collect()
+}
+
+fn canonicalize_id_slot(
+    slot: &mut Value,
+    kind: crate::mobile::id_map::IdKind,
+    id_map: &crate::mobile::id_map::IdMapStore,
+) {
+    let raw = val_str(Some(&*slot));
+    if !raw.is_empty() {
+        let canon = id_map.canonical_id(kind, &raw);
+        if canon != raw {
+            *slot = Value::String(canon);
+        }
+    }
+}
+
+fn canonicalize_user_obj_fields(
+    obj: &mut Map<String, Value>,
+    id_map: &crate::mobile::id_map::IdMapStore,
+) {
+    for key in ["id", "userId", "uid"] {
+        if let Some(slot) = obj.get_mut(key) {
+            canonicalize_id_slot(slot, crate::mobile::id_map::IdKind::User, id_map);
+        }
+    }
+}
+
+fn canonicalize_user_array(arr: &mut [Value], id_map: &crate::mobile::id_map::IdMapStore) {
+    for elem in arr.iter_mut() {
+        match elem {
+            Value::Object(obj) => canonicalize_user_obj_fields(obj, id_map),
+            Value::String(_) | Value::Number(_) => {
+                canonicalize_id_slot(elem, crate::mobile::id_map::IdKind::User, id_map);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Normalizes a detailed group info object (`group/info` / socket `225/3`), parsing JSON-encoded `setting` / `extraInfo`.
 pub fn normalize_group_detail(gid: i64, raw: &Value) -> Value {
     let mut obj = raw.as_object().cloned().unwrap_or_default();
@@ -608,6 +690,44 @@ pub fn normalize_group_detail(gid: i64, raw: &Value) -> Value {
     let avatar = first_non_empty(&obj, &["avt", "avatar", "fullAvt"]);
     if !avatar.is_empty() {
         obj.insert("avatar".to_owned(), json!(avatar));
+    }
+    let creator = first_non_empty(&obj, &["creatorId", "owner_id", "ownerId"]);
+    if !creator.is_empty() {
+        obj.insert("creatorId".to_owned(), json!(creator));
+    }
+    let norm_admins: Option<Vec<String>> = obj
+        .get("adminIds")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| extract_uid_strings(a))
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            obj.get("admins")
+                .and_then(Value::as_array)
+                .map(|a| extract_uid_strings(a))
+                .filter(|v| !v.is_empty())
+        });
+    if let Some(admins) = norm_admins {
+        obj.insert("adminIds".to_owned(), json!(admins));
+    }
+    let norm_members: Option<Vec<String>> = obj
+        .get("memberIds")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|a| extract_uid_strings(a))
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            ["currentMems", "members", "updateMems"]
+                .iter()
+                .find_map(|k| {
+                    obj.get(*k)
+                        .and_then(Value::as_array)
+                        .map(|a| extract_uid_strings(a))
+                        .filter(|v| !v.is_empty())
+                })
+        });
+    if let Some(members) = norm_members {
+        obj.insert("memberIds".to_owned(), json!(members));
     }
     if let Some(parsed_setting) = parse_json_subobject(obj.get("setting").or_else(|| obj.get("groupSetting"))) {
         obj.insert("setting".to_owned(), parsed_setting);
@@ -630,6 +750,91 @@ pub fn normalize_group_detail(gid: i64, raw: &Value) -> Value {
         });
     obj.entry("member_count".to_owned()).or_insert_with(|| json!(member_count));
     Value::Object(obj)
+}
+
+/// Canonicalizes group and user IDs inside a normalized group detail object using `id_map`.
+pub fn canonicalize_group_detail_ids(
+    detail: &mut Value,
+    id_map: &crate::mobile::id_map::IdMapStore,
+) {
+    let Some(obj) = detail.as_object_mut() else {
+        return;
+    };
+    for key in ["id", "groupId", "grid"] {
+        if let Some(slot) = obj.get_mut(key) {
+            canonicalize_id_slot(slot, crate::mobile::id_map::IdKind::Group, id_map);
+        }
+    }
+    for key in ["creatorId", "owner_id", "ownerId"] {
+        if let Some(slot) = obj.get_mut(key) {
+            canonicalize_id_slot(slot, crate::mobile::id_map::IdKind::User, id_map);
+        }
+    }
+    for key in [
+        "adminIds",
+        "admins",
+        "memberIds",
+        "currentMems",
+        "members",
+        "updateMems",
+    ] {
+        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            canonicalize_user_array(arr, id_map);
+        }
+    }
+    if let Some(uids) = obj
+        .get_mut("pendingApprove")
+        .and_then(|v| v.get_mut("uids"))
+        .and_then(Value::as_array_mut)
+    {
+        canonicalize_user_array(uids, id_map);
+    }
+}
+
+/// Canonicalizes user IDs inside normalized blocked/pending member list responses.
+pub fn canonicalize_member_list_ids(
+    resp: &mut Value,
+    list_key: &str,
+    id_map: &crate::mobile::id_map::IdMapStore,
+) {
+    let Some(obj) = resp.as_object_mut() else {
+        return;
+    };
+    if let Some(arr) = obj.get_mut(list_key).and_then(Value::as_array_mut) {
+        canonicalize_user_array(arr, id_map);
+    }
+    for key in ["users", "members", "items"] {
+        if key != list_key
+            && let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut)
+        {
+            canonicalize_user_array(arr, id_map);
+        }
+    }
+}
+
+/// Canonicalizes user IDs inside normalized `get_group_members_info` responses (`members` and `profiles`).
+pub fn canonicalize_group_members_info(
+    resp: &mut Value,
+    id_map: &crate::mobile::id_map::IdMapStore,
+) {
+    let Some(obj) = resp.as_object_mut() else {
+        return;
+    };
+    if let Some(arr) = obj.get_mut("members").and_then(Value::as_array_mut) {
+        canonicalize_user_array(arr, id_map);
+    }
+    if let Some(Value::Object(profiles_map)) = obj.get_mut("profiles") {
+        let old_map = std::mem::take(profiles_map);
+        let mut new_map = Map::new();
+        for (k, mut v) in old_map {
+            let canon_k = id_map.canonical_id(crate::mobile::id_map::IdKind::User, &k);
+            if let Some(v_obj) = v.as_object_mut() {
+                canonicalize_user_obj_fields(v_obj, id_map);
+            }
+            new_map.insert(canon_k, v);
+        }
+        *profiles_map = new_map;
+    }
 }
 
 /// Normalizes socket `cmd = 394, sub_cmd = 1` profile batches into `{"profiles": {...}, "members": [...], "unchangeds_profile": []}`.
@@ -740,6 +945,7 @@ pub fn normalize_member_list_response(raw: &Value, list_key: &str) -> Value {
         .get("hasMore")
         .or_else(|| raw.get("has_more"))
         .or_else(|| raw.get("isMore"))
+        .or_else(|| raw.get("loadMore"))
         .is_some_and(|v| val_bool(Some(v)));
 
     let arr = raw.as_array().or_else(|| {
@@ -747,8 +953,10 @@ pub fn normalize_member_list_response(raw: &Value, list_key: &str) -> Value {
             list_key,
             "blocked_members",
             "blockedMems",
+            "blockMembers",
             "pending_members",
             "pendingMems",
+            "lstRequestUser",
             "users",
             "members",
             "profiles",
@@ -792,10 +1000,11 @@ pub fn normalize_invite_box_list(raw: &Value) -> Value {
         .get("hasMore")
         .or_else(|| raw.get("has_more"))
         .or_else(|| raw.get("isMore"))
+        .or_else(|| raw.get("isHasMore"))
         .is_some_and(|v| val_bool(Some(v)));
 
     let arr = raw.as_array().or_else(|| {
-        ["invitations", "invInfo", "groups", "items", "list", "data"]
+        ["invitations", "invites", "invInfo", "groups", "items", "list", "data"]
             .iter()
             .find_map(|k| raw.get(*k).and_then(Value::as_array))
     });

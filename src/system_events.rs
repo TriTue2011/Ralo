@@ -182,6 +182,8 @@ pub fn parse_ttl_change_ms(val: &Value, text_hint: &str) -> Option<i64> {
     let p_action = parsed(&sub_params["actionData"]);
     let p_setting = parsed(&sub_params["setting"]);
     let p_extra = parsed(&sub_params["extraInfo"]);
+    let v_act0 = parsed(&parsed(&parsed_val["actions"])[0]["actionData"]);
+    let p_act0 = parsed(&parsed(&sub_params["actions"])[0]["actionData"]);
 
     let sources = [
         &parsed_val,
@@ -194,19 +196,57 @@ pub fn parse_ttl_change_ms(val: &Value, text_hint: &str) -> Option<i64> {
         &p_extra,
         &sub_custom,
         &sub_data,
+        &v_act0,
+        &p_act0,
     ];
 
     for src in &sources {
         if !src.is_object() {
             continue;
         }
+        if parse_i64_val(src.get("days")) == Some(0_i64) {
+            return Some(0_i64);
+        }
+        for key in ["ttl", "newTtl", "new_ttl", "duration"] {
+            if parse_i64_val(src.get(key)) == Some(0_i64) {
+                return Some(0_i64);
+            }
+        }
+    }
+
+    let norm = text_hint.trim().to_lowercase().replace("xoá", "xóa");
+    if !norm.is_empty()
+        && (norm.contains("tắt tin nhắn tự xóa")
+            || norm.contains("ngừng tin nhắn tự xóa")
+            || norm.contains("ngưng tin nhắn tự xóa")
+            || norm.contains("ngừng tự xóa")
+            || norm.contains("ngưng tự xóa")
+            || norm.contains("hủy tin nhắn tự xóa")
+            || norm.contains("huỷ tin nhắn tự xóa")
+            || norm.contains("hủy tự xóa")
+            || norm.contains("huỷ tự xóa")
+            || norm.contains("không tự xóa")
+            || norm.contains("tắt tự xóa")
+            || norm.contains("turned off disappearing")
+            || norm.contains("disabled disappearing")
+            || norm.contains("stopped disappearing")
+            || norm.contains("stop disappearing"))
+    {
+        return Some(0_i64);
+    }
+
+    for src in &sources {
+        if !src.is_object() {
+            continue;
+        }
         if let Some(days) = parse_i64_val(src.get("days"))
-            && days >= 0_i64
+            && days > 0_i64
         {
             return Some(days.saturating_mul(86_400_000_i64));
         }
         for key in ["ttl", "newTtl", "new_ttl", "duration"] {
             if let Some(raw) = parse_i64_val(src.get(key))
+                && raw > 0_i64
                 && let Some(ms) = normalize_ttl_number(raw)
             {
                 return Some(ms);
@@ -214,17 +254,8 @@ pub fn parse_ttl_change_ms(val: &Value, text_hint: &str) -> Option<i64> {
         }
     }
 
-    let norm = text_hint.trim().to_lowercase().replace("xoá", "xóa");
     if norm.is_empty() {
         return None;
-    }
-    if norm.contains("tắt tin nhắn tự xóa")
-        || norm.contains("không tự xóa")
-        || norm.contains("tắt tự xóa")
-        || norm.contains("turned off disappearing")
-        || norm.contains("disabled disappearing")
-    {
-        return Some(0_i64);
     }
 
     let words: Vec<&str> = norm.split_whitespace().collect();
@@ -335,6 +366,8 @@ fn text_looks_like_ttl(rendered: &str, template: &str) -> bool {
             || lower.contains("thời gian tự xóa")
             || lower.contains("tắt tự xóa")
             || lower.contains("không tự xóa")
+            || lower.contains("ngừng tự xóa")
+            || lower.contains("ngưng tự xóa")
             || lower.contains("disappear")
         {
             return true;
@@ -381,11 +414,25 @@ fn resolve_user_name(
     None
 }
 
+fn raw_text_data_container(raw: &Value) -> Option<Value> {
+    let text_val = raw.get("text")?;
+    let text_obj = parsed(text_val);
+    let data_raw = text_obj.get("data")?;
+    let data_val = parsed(data_raw);
+    if data_val.as_object().is_some_and(|obj| !obj.is_empty()) {
+        Some(data_val)
+    } else {
+        None
+    }
+}
+
 fn extra_raw_containers(raw: &Value, parsed_content: &Value) -> Vec<Value> {
     let mut out = Vec::new();
+    let raw_text_data = raw_text_data_container(raw);
     let candidates = [
         parsed_content.get("data"),
         parsed_content.get("extra"),
+        raw_text_data.as_ref(),
         raw.get("paramsExt"),
         raw.get("extraData"),
         raw.get("propertyExt"),
@@ -405,49 +452,99 @@ fn extra_raw_containers(raw: &Value, parsed_content: &Value) -> Vec<Value> {
     out
 }
 
+fn collect_group_ids(
+    raw: &Value,
+    parsed_content: &Value,
+    params: &Value,
+    extra_containers: &[Value],
+    is_group: bool,
+    extra_thread_id: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(tid) = extra_thread_id {
+        push_unique_id(&mut out, tid);
+    }
+    let raw_keys: &[&str] = if is_group {
+        &["idTo", "to", "groupId", "gId", "grid"]
+    } else {
+        &["groupId", "gId", "grid"]
+    };
+    for k in raw_keys {
+        let val = text(&raw[*k]);
+        push_unique_id(&mut out, &val);
+    }
+    for container in [parsed_content, params]
+        .into_iter()
+        .chain(extra_containers.iter())
+    {
+        for k in ["groupId", "gId", "grid"] {
+            let val = text(&container[k]);
+            push_unique_id(&mut out, &val);
+        }
+    }
+    out
+}
+
+fn is_group_alias(candidate: &str, group_ids: &[String], book: Option<&ContactBook>) -> bool {
+    let c = candidate.trim();
+    if c.is_empty() || c == "0" || c == "-1" {
+        return false;
+    }
+    group_ids
+        .iter()
+        .any(|g| c == g.as_str() || book.is_some_and(|b| b.is_same_group_id(c, g)))
+}
+
 fn extract_actor_id(
     parsed_content: &Value,
     params: &Value,
     raw: &Value,
     extra_containers: &[Value],
+    is_group: bool,
     own: &str,
     book: Option<&ContactBook>,
+    group_thread_id: Option<&str>,
 ) -> String {
-    let from_content = first(
+    let group_ids = collect_group_ids(
+        raw,
         parsed_content,
-        &["senderId", "sourceId", "actorId", "uidFrom", "fromU"],
+        params,
+        extra_containers,
+        is_group,
+        group_thread_id,
     );
-    let found = if !from_content.is_empty() {
-        from_content
-    } else {
-        let from_params = first(
-            params,
-            &["senderId", "sourceId", "actorId", "uidFrom", "fromU"],
-        );
-        if !from_params.is_empty() {
-            from_params
-        } else {
-            let from_raw = first(
-                raw,
-                &["uidFrom", "fromU", "senderId", "sourceId", "actorId"],
-            );
-            if !from_raw.is_empty() {
-                from_raw
-            } else {
-                extra_containers
-                    .iter()
-                    .map(|c| {
-                        first(
-                            c,
-                            &["senderId", "sourceId", "actorId", "uidFrom", "fromU"],
-                        )
-                    })
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_default()
+    let pick_valid = |container: &Value, keys: &[&str]| -> String {
+        for k in keys {
+            let v = text(&container[*k]);
+            let t = v.trim();
+            if t.is_empty() || t == "0" || t == "-1" || is_group_alias(t, &group_ids, book) {
+                continue;
+            }
+            return t.to_owned();
+        }
+        String::new()
+    };
+
+    let mut found = String::new();
+    'outer: for keys in [&["senderId", "sourceId", "actorId"][..], &["uidFrom", "fromU"][..]] {
+        for container in [parsed_content, params]
+            .into_iter()
+            .chain(extra_containers.iter())
+            .chain(std::iter::once(raw))
+        {
+            let cand = pick_valid(container, keys);
+            if !cand.is_empty() {
+                found = cand;
+                break 'outer;
             }
         }
-    };
-    canonicalize_uid(&found, own, book)
+    }
+
+    if found.is_empty() {
+        String::new()
+    } else {
+        canonicalize_uid(&found, own, book)
+    }
 }
 
 fn push_unique_id(list: &mut Vec<String>, uid: &str) {
@@ -495,6 +592,7 @@ fn normalize_msg_info(
     params: &Value,
     own: &str,
     book: Option<&ContactBook>,
+    group_thread_id: Option<&str>,
 ) -> NormalizedSystemEvent {
     let info_params = if matches!(msg_type, "chat.webcontent" | "chat.webcontent.v2") {
         parsed(&params["customMsg"])
@@ -545,13 +643,55 @@ fn normalize_msg_info(
                 .filter(Value::is_array)
         });
 
+    let is_group = msg_type.starts_with("group.")
+        || group_thread_id.is_some()
+        || !first(raw, &["groupId", "gId", "grid"]).is_empty()
+        || book.is_some_and(|b| b.is_known_group_id(&first(raw, &["idTo", "to"])));
+    let group_ids = if is_group {
+        collect_group_ids(
+            raw,
+            parsed_content,
+            &info_params,
+            &extra_containers,
+            true,
+            group_thread_id,
+        )
+    } else {
+        Vec::new()
+    };
+    let raw_uid_from = first(raw, &["uidFrom", "fromU"]);
+    let raw_uid_is_group = is_group && is_group_alias(&raw_uid_from, &group_ids, book);
+    let is_group_name_or_alias = |cand: &str| -> bool {
+        let t = cand.trim();
+        is_group
+            && !t.is_empty()
+            && (is_group_alias(t, &group_ids, book)
+                || book.is_some_and(|b| {
+                    group_ids
+                        .iter()
+                        .filter_map(|gid| b.name("group", gid))
+                        .any(|gname| gname.trim() == t)
+                })
+                || [parsed_content, &info_params]
+                    .into_iter()
+                    .chain(extra_containers.iter())
+                    .map(|c| first_text(c, &["groupName", "gName"]))
+                    .any(|gname| !gname.trim().is_empty() && gname.trim() == t))
+    };
+    let safe_raw_dname = if raw_uid_is_group || is_group_name_or_alias(&raw_dname) {
+        ""
+    } else {
+        raw_dname.as_str()
+    };
     let mut actor_id = extract_actor_id(
         parsed_content,
         &info_params,
         raw,
         &extra_containers,
+        is_group,
         own,
         book,
+        group_thread_id,
     );
     let mut target_ids: Vec<String> = Vec::new();
     let mut highlights: Vec<HighlightEntry> = Vec::new();
@@ -572,6 +712,9 @@ fn normalize_msg_info(
                 .unwrap_or(0_i64);
             let dpn = first_text(hl, &["dpn", "dName", "name", "text"]);
             let placeholder = format!("%{}$s", idx + 1);
+            let hl_uid_is_group = is_group
+                && (is_group_alias(&raw_uid, &group_ids, book)
+                    || is_group_alias(&uid, &group_ids, book));
 
             let (resolved_text, resolved_uid, bold) = if !own.is_empty() && uid == own {
                 let word = if idx == 0 { "Bạn" } else { "bạn" };
@@ -579,9 +722,33 @@ fn normalize_msg_info(
             } else if hl_type == 1_i64 && hl_ts > 0_i64 {
                 let formatted = format_vn_hm_dmy(hl_ts);
                 (formatted, String::new(), true)
+            } else if hl_uid_is_group {
+                if idx == 0_usize {
+                    if !actor_id.is_empty() {
+                        if !own.is_empty() && actor_id == own {
+                            ("Bạn".to_owned(), actor_id.clone(), false)
+                        } else {
+                            (
+                                resolve_user_name(&actor_id, own, book, &[])
+                                    .unwrap_or_else(|| "Ai đó".to_owned()),
+                                actor_id.clone(),
+                                true,
+                            )
+                        }
+                    } else {
+                        ("Ai đó".to_owned(), String::new(), true)
+                    }
+                } else {
+                    let clean_dpn = if dpn.trim() == raw_uid {
+                        String::new()
+                    } else {
+                        dpn.clone()
+                    };
+                    (clean_dpn, String::new(), true)
+                }
             } else if !uid.is_empty() && uid != "0" {
                 let raw_match = if uid == sender_id || (!raw_sender_id.is_empty() && raw_uid == raw_sender_id) {
-                    raw_dname.as_str()
+                    safe_raw_dname
                 } else {
                     ""
                 };
@@ -600,10 +767,12 @@ fn normalize_msg_info(
                 (dpn.clone(), String::new(), true)
             };
 
-            if idx == 0 && !uid.is_empty() && uid != "0" && actor_id.is_empty() {
-                actor_id = uid.clone();
-            } else if !uid.is_empty() && uid != "0" && uid != actor_id {
-                push_unique_id(&mut target_ids, &uid);
+            if !hl_uid_is_group && !uid.is_empty() && uid != "0" {
+                if idx == 0_usize && actor_id.is_empty() {
+                    actor_id = uid.clone();
+                } else if uid != actor_id {
+                    push_unique_id(&mut target_ids, &uid);
+                }
             }
 
             if text_out.contains(&placeholder) {
@@ -648,6 +817,16 @@ fn normalize_msg_info(
     } else if !text_out.is_empty() {
         let info_dname = first_text(&info_params, &["dName", "senderName", "sourceName"]);
         let content_dname = first_text(parsed_content, &["dName", "senderName", "sourceName"]);
+        let safe_info_dname = if is_group_name_or_alias(&info_dname) {
+            ""
+        } else {
+            info_dname.as_str()
+        };
+        let safe_content_dname = if is_group_name_or_alias(&content_dname) {
+            ""
+        } else {
+            content_dname.as_str()
+        };
         let actor_str = if !own.is_empty() && actor_id == own {
             "Bạn".to_owned()
         } else if !actor_id.is_empty() {
@@ -655,13 +834,13 @@ fn normalize_msg_info(
                 &actor_id,
                 own,
                 book,
-                &[&info_dname, &content_dname, &raw_dname],
+                &[safe_info_dname, safe_content_dname, safe_raw_dname],
             )
             .unwrap_or_else(|| "Ai đó".to_owned())
         } else {
-            clean_opt_name(&info_dname, "")
-                .or_else(|| clean_opt_name(&content_dname, ""))
-                .or_else(|| clean_opt_name(&raw_dname, ""))
+            clean_opt_name(safe_info_dname, "")
+                .or_else(|| clean_opt_name(safe_content_dname, ""))
+                .or_else(|| clean_opt_name(safe_raw_dname, ""))
                 .unwrap_or_else(|| "Ai đó".to_owned())
         };
         let obj = first_text(
@@ -756,9 +935,7 @@ fn normalize_msg_info(
 
     if is_ttl_event {
         ttl_change_ms = if ttl_section_raw == Some(2_i64) {
-            parse_ttl_change_ms(&info_params, &text_out)
-                .or_else(|| parse_ttl_change_ms(parsed_content, &text_out))
-                .or(Some(0_i64))
+            Some(0_i64)
         } else {
             parse_ttl_change_ms(&info_params, &text_out)
                 .or_else(|| parse_ttl_change_ms(parsed_content, &text_out))
@@ -830,6 +1007,11 @@ fn normalize_msg_info(
             "type": action_type,
             "label": action_label,
         }));
+    } else if matches!(msg_type, "group.update.topic" | "group.pin") {
+        action_meta = Some(json!({
+            "type": "open_pin_list",
+            "label": "Xem",
+        }));
     }
 
     if text_out.is_empty() {
@@ -871,6 +1053,12 @@ fn normalize_msg_info(
                     "calendar"
                 } else if action_type.contains("note") {
                     "note"
+                } else if matches!(
+                    msg_type,
+                    "group.update.topic" | "group.pin" | "group.remove.topic" | "group.unpin"
+                ) || action_type.contains("pin")
+                {
+                    "pin"
                 } else if msg_type == "chat.sync.theme" {
                     "theme"
                 } else if icon_type.is_none() {
@@ -949,6 +1137,80 @@ fn format_other_targets(
     }
 }
 
+fn is_mobile_group_event_raw(raw: &Value) -> bool {
+    raw_text_data_container(raw).is_some()
+        || raw.get("paramsExt").is_some_and(|v| {
+            v.is_object() || v.as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+        || raw
+            .get("fromU")
+            .is_some_and(|v| !v.is_null() && !text(v).trim().is_empty())
+}
+
+fn collect_group_targets_from_container(
+    container: &Value,
+    keys: &[&str],
+    own: &str,
+    book: Option<&ContactBook>,
+    actor_id: &str,
+    actor_name: Option<&str>,
+    seen: &mut HashSet<String>,
+    target_ids: &mut Vec<String>,
+    others: &mut Vec<(String, String)>,
+) -> bool {
+    for &key in keys {
+        let arr_val = container.get(key).map(parsed);
+        let Some(arr) = arr_val.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let (raw_uid, cand_name) = if let Some(obj) = item.as_object() {
+                let id = obj
+                    .get("id")
+                    .or_else(|| obj.get("uid"))
+                    .or_else(|| obj.get("userId"))
+                    .map(text)
+                    .unwrap_or_default();
+                let name = ["dName", "dpn", "displayName", "zaloName", "name"]
+                    .iter()
+                    .filter_map(|k| obj.get(*k))
+                    .map(text)
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or_default();
+                (id.trim().to_owned(), name)
+            } else {
+                (text(item).trim().to_owned(), String::new())
+            };
+
+            let uid = canonicalize_uid(&raw_uid, own, book);
+            if uid.is_empty() || uid == "0" || !seen.insert(uid.clone()) {
+                continue;
+            }
+            target_ids.push(uid.clone());
+            if !own.is_empty() && uid == own {
+                continue;
+            }
+            let actor_cand = if uid == actor_id || (!raw_uid.is_empty() && raw_uid == actor_id) {
+                actor_name.unwrap_or("")
+            } else {
+                ""
+            };
+            let clean_cand = if !raw_uid.is_empty() && cand_name.trim() == raw_uid {
+                ""
+            } else {
+                cand_name.as_str()
+            };
+            let resolved = resolve_user_name(&uid, own, book, &[clean_cand, actor_cand])
+                .unwrap_or_else(|| "Thành viên nhóm".to_owned());
+            others.push((uid, resolved));
+        }
+        if !target_ids.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_group_targets(
     parsed_content: &Value,
     params: &Value,
@@ -964,55 +1226,62 @@ fn extract_group_targets(
     let mut others: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for container in [parsed_content, params, extra_info, raw]
-        .into_iter()
-        .chain(extra_containers.iter())
-    {
-        for key in ["updateMems", "updateMembers", "members"] {
-            let arr_val = container.get(key).map(parsed);
-            let Some(arr) = arr_val.as_ref().and_then(Value::as_array) else {
-                continue;
-            };
-            for item in arr {
-                let (raw_uid, cand_name) = if let Some(obj) = item.as_object() {
-                    let id = obj
-                        .get("id")
-                        .or_else(|| obj.get("uid"))
-                        .or_else(|| obj.get("userId"))
-                        .map(text)
-                        .unwrap_or_default();
-                    let name = ["dName", "dpn", "displayName", "zaloName", "name"]
-                        .iter()
-                        .filter_map(|k| obj.get(*k))
-                        .map(text)
-                        .find(|s| !s.trim().is_empty())
-                        .unwrap_or_default();
-                    (id.trim().to_owned(), name)
-                } else {
-                    (text(item).trim().to_owned(), String::new())
-                };
+    let is_mobile = is_mobile_group_event_raw(raw);
+    let text_data = raw_text_data_container(raw);
 
-                let uid = canonicalize_uid(&raw_uid, own, book);
-                if uid.is_empty() || uid == "0" || !seen.insert(uid.clone()) {
-                    continue;
-                }
-                target_ids.push(uid.clone());
-                if !own.is_empty() && uid == own {
-                    continue;
-                }
-                let actor_cand = if uid == actor_id || (!raw_uid.is_empty() && raw_uid == actor_id) {
-                    actor_name.unwrap_or("")
-                } else {
-                    ""
-                };
-                let clean_cand = if !raw_uid.is_empty() && cand_name.trim() == raw_uid {
-                    ""
-                } else {
-                    cand_name.as_str()
-                };
-                let resolved = resolve_user_name(&uid, own, book, &[clean_cand, actor_cand])
-                    .unwrap_or_else(|| "Thành viên nhóm".to_owned());
-                others.push((uid, resolved));
+    // Pass 1: mobile text.data.updateMems priority
+    if let Some(ref td) = text_data {
+        collect_group_targets_from_container(
+            td,
+            &["updateMems"],
+            own,
+            book,
+            actor_id,
+            actor_name,
+            &mut seen,
+            &mut target_ids,
+            &mut others,
+        );
+    }
+
+    // Pass 2: general updateMems / updateMembers
+    if target_ids.is_empty() {
+        for container in [parsed_content, params, extra_info]
+            .into_iter()
+            .chain(extra_containers.iter())
+            .chain(std::iter::once(raw))
+        {
+            if collect_group_targets_from_container(
+                container,
+                &["updateMems", "updateMembers"],
+                own,
+                book,
+                actor_id,
+                actor_name,
+                &mut seen,
+                &mut target_ids,
+                &mut others,
+            ) {
+                break;
+            }
+        }
+    }
+
+    // Pass 3: PC/Web cd40d05 fallback members only when !is_mobile
+    if target_ids.is_empty() && !is_mobile {
+        for container in [parsed_content, params, extra_info] {
+            if collect_group_targets_from_container(
+                container,
+                &["members"],
+                own,
+                book,
+                actor_id,
+                actor_name,
+                &mut seen,
+                &mut target_ids,
+                &mut others,
+            ) {
+                break;
             }
         }
     }
@@ -1045,6 +1314,7 @@ fn normalize_group_event(
     params: &Value,
     own: &str,
     book: Option<&ContactBook>,
+    group_thread_id: Option<&str>,
 ) -> NormalizedSystemEvent {
     let extra_containers = extra_raw_containers(raw, parsed_content);
     let extra_info = parsed_content
@@ -1065,49 +1335,106 @@ fn normalize_group_event(
         params,
         raw,
         &extra_containers,
+        true,
         own,
         book,
+        group_thread_id,
     );
     let actor_is_self = !own.is_empty() && actor_id == own;
     let content_actor = first_text(parsed_content, &["senderName", "sourceName", "actorName", "dName"]);
     let params_actor = first_text(params, &["senderName", "sourceName", "actorName", "dName"]);
     let raw_dname = text(&raw["dName"]);
+    let group_ids = collect_group_ids(
+        raw,
+        parsed_content,
+        params,
+        &extra_containers,
+        true,
+        group_thread_id,
+    );
+    let raw_uid_from = first(raw, &["uidFrom", "fromU"]);
+    let raw_uid_is_group = is_group_alias(&raw_uid_from, &group_ids, book);
+    let extra_actor = extra_containers
+        .iter()
+        .map(|c| first_text(c, &["senderName", "sourceName", "actorName"]))
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default();
 
     let actor_name = if actor_is_self {
         Some("Bạn".to_owned())
     } else if !actor_id.is_empty() && actor_id != "0" {
         let raw_actor = first(raw, &["uidFrom", "fromU", "senderId", "sourceId"]);
-        let raw_canon = canonicalize_uid(&raw_actor, own, book);
-        let raw_match = if raw_actor == actor_id || raw_canon == actor_id {
+        let raw_sender_id = first(raw, &["senderId", "sourceId", "actorId"]);
+        let raw_uid_matches = !raw_uid_from.is_empty()
+            && (raw_uid_from == actor_id
+                || canonicalize_uid(&raw_uid_from, own, book) == actor_id);
+        let raw_sender_matches = !raw_sender_id.is_empty()
+            && !is_group_alias(&raw_sender_id, &group_ids, book)
+            && (raw_sender_id == actor_id
+                || canonicalize_uid(&raw_sender_id, own, book) == actor_id);
+        let raw_dname_trimmed = raw_dname.trim();
+        let matches_group_name = !raw_dname_trimmed.is_empty()
+            && (book.is_some_and(|b| {
+                group_ids
+                    .iter()
+                    .filter_map(|gid| b.name("group", gid))
+                    .any(|gname| gname.trim() == raw_dname_trimmed)
+            }) || [parsed_content, params, &extra_info]
+                .into_iter()
+                .chain(extra_containers.iter())
+                .map(|c| first_text(c, &["groupName", "gName"]))
+                .any(|gname| !gname.trim().is_empty() && gname.trim() == raw_dname_trimmed));
+        let raw_match = if !raw_uid_is_group
+            && !matches_group_name
+            && (raw_uid_matches || raw_sender_matches)
+        {
             raw_dname.as_str()
         } else {
             ""
         };
-        let raw_cand = if !raw_actor.is_empty() && raw_match.trim() == raw_actor {
+        let raw_cand = if (!raw_actor.is_empty() && raw_match.trim() == raw_actor)
+            || is_group_alias(raw_match, &group_ids, book)
+        {
             ""
         } else {
             raw_match
         };
-        let content_cand = if !raw_actor.is_empty() && content_actor.trim() == raw_actor {
+        let content_cand = if (!raw_actor.is_empty() && content_actor.trim() == raw_actor)
+            || is_group_alias(&content_actor, &group_ids, book)
+        {
             ""
         } else {
             content_actor.as_str()
         };
-        let params_cand = if !raw_actor.is_empty() && params_actor.trim() == raw_actor {
+        let params_cand = if (!raw_actor.is_empty() && params_actor.trim() == raw_actor)
+            || is_group_alias(&params_actor, &group_ids, book)
+        {
             ""
         } else {
             params_actor.as_str()
+        };
+        let extra_actor_cand = if (!raw_actor.is_empty() && extra_actor.trim() == raw_actor)
+            || is_group_alias(&extra_actor, &group_ids, book)
+        {
+            ""
+        } else {
+            extra_actor.as_str()
         };
         resolve_user_name(
             &actor_id,
             own,
             book,
-            &[content_cand, params_cand, raw_cand],
+            &[content_cand, params_cand, extra_actor_cand, raw_cand],
         )
     } else {
         clean_opt_name(&content_actor, "")
             .or_else(|| clean_opt_name(&params_actor, ""))
-            .or_else(|| clean_opt_name(&raw_dname, ""))
+            .or_else(|| clean_opt_name(&extra_actor, ""))
+            .or_else(|| {
+                (!raw_uid_is_group)
+                    .then(|| clean_opt_name(&raw_dname, ""))
+                    .flatten()
+            })
     };
 
     let (mut target_ids, mut self_in_targets, mut other_targets) = extract_group_targets(
@@ -1124,6 +1451,7 @@ fn normalize_group_event(
 
     let mut highlights: Vec<HighlightEntry> = Vec::new();
     let mut icon = "info";
+    let mut action_meta: Option<Value> = None;
 
     let push_actor = |hls: &mut Vec<HighlightEntry>| {
         if let Some(ref name) = actor_name {
@@ -1726,6 +2054,7 @@ fn normalize_group_event(
                     params,
                     own,
                     book,
+                    group_thread_id,
                 );
             }
 
@@ -1745,15 +2074,19 @@ fn normalize_group_event(
             let p = actor_prefix(&mut highlights);
             match msg_type {
                 "group.update.topic" | "group.pin" => {
-                    icon = "note";
+                    icon = "pin";
+                    action_meta = Some(json!({
+                        "type": "open_pin_list",
+                        "label": "Xem",
+                    }));
                     if !title.is_empty() {
-                        capitalize_first(&format!("{p}đã ghim: {title}"))
+                        capitalize_first(&format!("{p}đã ghim tin nhắn {title}"))
                     } else {
                         capitalize_first(&format!("{p}đã ghim tin nhắn"))
                     }
                 }
                 "group.remove.topic" | "group.unpin" => {
-                    icon = "note";
+                    icon = "pin";
                     capitalize_first(&format!("{p}đã bỏ ghim tin nhắn"))
                 }
                 "group.note" => {
@@ -1805,7 +2138,7 @@ fn normalize_group_event(
         &highlights,
         None,
         None,
-        None,
+        action_meta,
         None,
         &actor_id,
         &target_ids,
@@ -1824,15 +2157,21 @@ fn normalize_theme_event(
     params: &Value,
     own: &str,
     book: Option<&ContactBook>,
+    group_thread_id: Option<&str>,
 ) -> NormalizedSystemEvent {
     let extra_containers = extra_raw_containers(raw, parsed_content);
+    let is_group = group_thread_id.is_some()
+        || !first(raw, &["groupId", "gId", "grid"]).is_empty()
+        || book.is_some_and(|b| b.is_known_group_id(&first(raw, &["idTo", "to"])));
     let actor_id = extract_actor_id(
         parsed_content,
         params,
         raw,
         &extra_containers,
+        is_group,
         own,
         book,
+        group_thread_id,
     );
     let actor_is_self = !own.is_empty() && actor_id == own;
     let content_dname = first_text(parsed_content, &["senderName", "sourceName", "dName"]);
@@ -1886,6 +2225,17 @@ pub fn normalize_system_event(
     own: &str,
     book: Option<&ContactBook>,
 ) -> Option<NormalizedSystemEvent> {
+    normalize_system_event_with_thread(msg_type, raw, content, own, book, None)
+}
+
+pub fn normalize_system_event_with_thread(
+    msg_type: &str,
+    raw: &Value,
+    content: &Value,
+    own: &str,
+    book: Option<&ContactBook>,
+    group_thread_id: Option<&str>,
+) -> Option<NormalizedSystemEvent> {
     if !is_system_msg_type(msg_type, raw, content) {
         return None;
     }
@@ -1903,6 +2253,7 @@ pub fn normalize_system_event(
             &params,
             own,
             book,
+            group_thread_id,
         ));
     }
 
@@ -1929,6 +2280,7 @@ pub fn normalize_system_event(
             &params,
             own,
             book,
+            group_thread_id,
         ))
     } else if msg_type.starts_with("group.") {
         Some(normalize_group_event(
@@ -1938,6 +2290,7 @@ pub fn normalize_system_event(
             &params,
             own,
             book,
+            group_thread_id,
         ))
     } else {
         None
@@ -2023,6 +2376,9 @@ pub fn remember_event_member_profiles_from_raw(raw: &Value, book: &ContactBook) 
         remember_event_member_profiles(content, book);
     }
     scan_profile_keys_in_obj(raw, book);
+    if let Some(text_data) = raw_text_data_container(raw) {
+        scan_profile_keys_in_obj(&text_data, book);
+    }
     for container_key in [
         "params",
         "paramsExt",
@@ -2054,7 +2410,18 @@ pub fn resolve_system_event_names(
 
     let raw = msg["raw"].clone();
     let msg_type = first(&raw, &["msgType", "type"]);
-    if let Some(ev) = normalize_system_event(&msg_type, &raw, &raw["content"], own, book) {
+    let group_thread_id = (msg["thread_type"].as_str() == Some("group"))
+        .then(|| msg["thread_id"].as_str())
+        .flatten()
+        .map(str::to_owned);
+    if let Some(ev) = normalize_system_event_with_thread(
+        &msg_type,
+        &raw,
+        &raw["content"],
+        own,
+        book,
+        group_thread_id.as_deref(),
+    ) {
         msg["text"] = json!(ev.text);
         msg["system_event"] = ev.meta;
     }
@@ -2088,6 +2455,23 @@ pub fn resolve_system_event_names(
     let c = parsed(&raw["content"]);
     let params = c.get("params").map(parsed).unwrap_or(Value::Null);
     let custom = params.get("customMsg").map(parsed).unwrap_or(Value::Null);
+    let is_group = msg_type.starts_with("group.")
+        || group_thread_id.is_some()
+        || !first(&raw, &["groupId", "gId", "grid"]).is_empty()
+        || book.is_some_and(|b| b.is_known_group_id(&first(&raw, &["idTo", "to"])));
+    let extra_containers = extra_raw_containers(&raw, &c);
+    let group_ids = if is_group {
+        collect_group_ids(
+            &raw,
+            &c,
+            &params,
+            &extra_containers,
+            true,
+            group_thread_id.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
     for src in [&c, &params, &custom] {
         let hl_val = src.get("highLightsV2").map(parsed);
         if let Some(arr) = hl_val.as_ref().and_then(Value::as_array) {
@@ -2096,6 +2480,9 @@ pub fn resolve_system_event_names(
                     continue;
                 }
                 let uid = text(&hl["uid"]);
+                if is_group && is_group_alias(&uid, &group_ids, book) {
+                    continue;
+                }
                 check_uid(&uid);
             }
         }
@@ -2136,7 +2523,16 @@ pub fn is_legacy_plain_webchat_system_text(s: &str) -> bool {
             && !t.contains('!')
             && !t.contains('?')
     };
-    for suffix in [" đã tắt tin nhắn tự xóa", " tắt tin nhắn tự xóa"] {
+    for suffix in [
+        " đã tắt tin nhắn tự xóa",
+        " tắt tin nhắn tự xóa",
+        " đã ngừng tin nhắn tự xóa",
+        " ngừng tin nhắn tự xóa",
+        " đã ngưng tin nhắn tự xóa",
+        " ngưng tin nhắn tự xóa",
+        " đã ngừng tự xóa",
+        " ngừng tự xóa",
+    ] {
         if let Some(subj) = norm.strip_suffix(suffix)
             && valid_subject(subj)
         {
@@ -2171,11 +2567,11 @@ pub fn is_legacy_plain_webchat_system(message: &Value) -> bool {
             .is_some_and(is_legacy_plain_webchat_system_text)
 }
 
-fn container_has_group_targets(container: &Value) -> bool {
+fn container_has_group_targets_for_keys(container: &Value, keys: &[&str]) -> bool {
     if !container.is_object() {
         return false;
     }
-    for key in ["updateMems", "updateMembers", "members"] {
+    for &key in keys {
         let Some(arr_raw) = container.get(key) else {
             continue;
         };
@@ -2202,8 +2598,19 @@ fn container_has_group_targets(container: &Value) -> bool {
     false
 }
 
-fn raw_has_group_targets(raw: &Value) -> bool {
-    if container_has_group_targets(raw) {
+pub(crate) fn raw_has_group_targets(raw: &Value) -> bool {
+    let text_data = raw_text_data_container(raw);
+    if let Some(ref td) = text_data
+        && container_has_group_targets_for_keys(td, &["updateMems"])
+    {
+        return true;
+    }
+    if container_has_group_targets_for_keys(raw, &["updateMems", "updateMembers"]) {
+        return true;
+    }
+    if let Some(ref td) = text_data
+        && container_has_group_targets_for_keys(td, &["updateMems", "updateMembers"])
+    {
         return true;
     }
     let parsed_content = raw
@@ -2211,7 +2618,7 @@ fn raw_has_group_targets(raw: &Value) -> bool {
         .filter(|v| !v.is_null())
         .map(parsed)
         .unwrap_or(Value::Null);
-    if container_has_group_targets(&parsed_content) {
+    if container_has_group_targets_for_keys(&parsed_content, &["updateMems", "updateMembers"]) {
         return true;
     }
     for sub in [
@@ -2233,8 +2640,25 @@ fn raw_has_group_targets(raw: &Value) -> bool {
             continue;
         }
         let p = parsed(sub);
-        if container_has_group_targets(&p) {
+        if container_has_group_targets_for_keys(&p, &["updateMems", "updateMembers"]) {
             return true;
+        }
+    }
+    if !is_mobile_group_event_raw(raw) {
+        if container_has_group_targets_for_keys(&parsed_content, &["members"]) {
+            return true;
+        }
+        for sub in [parsed_content.get("params"), parsed_content.get("extraInfo")]
+            .into_iter()
+            .flatten()
+        {
+            if sub.is_null() {
+                continue;
+            }
+            let p = parsed(sub);
+            if container_has_group_targets_for_keys(&p, &["members"]) {
+                return true;
+            }
         }
     }
     false
@@ -2300,6 +2724,10 @@ pub fn is_ttl_setting_notice(message: &Value) -> bool {
 }
 
 pub fn needs_system_heal(message: &Value) -> bool {
+    needs_system_heal_with_book(message, None)
+}
+
+pub fn needs_system_heal_with_book(message: &Value, book: Option<&ContactBook>) -> bool {
     if message["recalled"] == true || !message["raw"].is_object() {
         return false;
     }
@@ -2311,15 +2739,141 @@ pub fn needs_system_heal(message: &Value) -> bool {
         return false;
     }
     let txt = text(&message["text"]);
-    message["kind"].as_str() != Some("system")
+    if message["kind"].as_str() != Some("system")
         || message["system_event"].is_null()
         || txt.trim().is_empty()
         || txt.trim() == "sendBubbleMessage"
         || (is_ttl_setting_notice(message) && message.get("ttl").is_some())
-        || (msg_type.starts_with("group.")
-            && !group_event_uses_msg_info(&msg_type, &raw["content"])
-            && message["system_event"]["target_ids"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-            && raw_has_group_targets(raw))
+    {
+        return true;
+    }
+    if msg_type.starts_with("group.") || message["thread_type"].as_str() == Some("group") {
+        let actor_id = text(&message["system_event"]["actor_id"]);
+        let actor_trimmed = actor_id.trim();
+        if !actor_trimmed.is_empty() && actor_trimmed != "0" {
+            let parsed_content = parsed(&raw["content"]);
+            let params = parsed_content
+                .get("params")
+                .map(parsed)
+                .unwrap_or(Value::Null);
+            let extra_containers = extra_raw_containers(raw, &parsed_content);
+            let thread_id = (message["thread_type"].as_str() == Some("group"))
+                .then(|| message["thread_id"].as_str())
+                .flatten();
+            let group_ids = collect_group_ids(
+                raw,
+                &parsed_content,
+                &params,
+                &extra_containers,
+                true,
+                thread_id,
+            );
+            if is_group_alias(&actor_id, &group_ids, book) {
+                return true;
+            }
+        }
+    }
+    msg_type.starts_with("group.")
+        && !group_event_uses_msg_info(&msg_type, &raw["content"])
+        && message["system_event"]["target_ids"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && raw_has_group_targets(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_pin_and_unpin_events_use_pin_icon_and_open_pin_list_action() {
+        let pin_with_title = normalize_system_event(
+            "group.update.topic",
+            &json!({
+                "uidFrom": "222",
+                "dName": "An"
+            }),
+            &json!({
+                "title": "Họp 9h sáng"
+            }),
+            "100",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pin_with_title.text, "An đã ghim tin nhắn Họp 9h sáng");
+        assert_eq!(pin_with_title.meta["icon"], "pin");
+        assert_eq!(
+            pin_with_title.meta["action"],
+            json!({"type": "open_pin_list", "label": "Xem"})
+        );
+
+        let pin_without_title = normalize_system_event(
+            "group.pin",
+            &json!({
+                "uidFrom": "100"
+            }),
+            &json!({}),
+            "100",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pin_without_title.text, "Bạn đã ghim tin nhắn");
+        assert_eq!(pin_without_title.meta["icon"], "pin");
+        assert_eq!(
+            pin_without_title.meta["action"],
+            json!({"type": "open_pin_list", "label": "Xem"})
+        );
+
+        let unpin_ev = normalize_system_event(
+            "group.remove.topic",
+            &json!({
+                "uidFrom": "222",
+                "dName": "Bình"
+            }),
+            &json!({}),
+            "100",
+            None,
+        )
+        .unwrap();
+        assert_eq!(unpin_ev.text, "Bình đã bỏ ghim tin nhắn");
+        assert_eq!(unpin_ev.meta["icon"], "pin");
+        assert!(unpin_ev.meta["action"].is_null());
+
+        let unpin_alt = normalize_system_event(
+            "group.unpin",
+            &json!({
+                "uidFrom": "100"
+            }),
+            &json!({}),
+            "100",
+            None,
+        )
+        .unwrap();
+        assert_eq!(unpin_alt.text, "Bạn đã bỏ ghim tin nhắn");
+        assert_eq!(unpin_alt.meta["icon"], "pin");
+        assert!(unpin_alt.meta["action"].is_null());
+
+        let pin_template = normalize_system_event(
+            "group.update.topic",
+            &json!({
+                "uidFrom": "222",
+                "dName": "An"
+            }),
+            &json!({
+                "params": {
+                    "msg": { "vi": "%1$s đã ghim tin nhắn" },
+                    "highLightsV2": [{ "uid": "222", "dpn": "An", "type": 0 }]
+                }
+            }),
+            "100",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pin_template.text, "An đã ghim tin nhắn");
+        assert_eq!(pin_template.meta["icon"], "pin");
+        assert_eq!(
+            pin_template.meta["action"],
+            json!({"type": "open_pin_list", "label": "Xem"})
+        );
+    }
 }

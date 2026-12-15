@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crypto::{ChatElementFrame, aes_cbc_decrypt, aes_cbc_encrypt, md5_hex};
 use transport::BinaryCommand;
-use upload::{ChatUploadKind, UploadedChatMedia, upload_chat_media};
+use upload::{ChatUploadKind, UploadWithCache, UploadedChatMedia, upload_chat_media_caching};
 
 pub const CMD_LAST_SEEN_REACTION_PUSH: i16 = 137;
 
@@ -284,12 +284,15 @@ pub fn recall_body(
     out
 }
 
-/// Native delete JSON payload (`iqv.java:18-53`, `he7.java:18-21`, `c20.java:510`, `qe7.java:144`).
+/// Native delete JSON payload (`kqv.java:39-61`, `u6x.java:131-147`, `iqv.java:23-63`,
+/// `he7.java:17-22`, `qe7.java:29-196`, `bb20.java:66-86`).
+/// `thread_id`, `own_uid`, `owner_uid` are `i64` so unsigned 32-bit IDs > `i32::MAX`
+/// (`2_147_483_648..=4_294_967_295`) stay positive in JSON `"ti"`, `"si"`, `"di"`.
 pub fn delete_for_me_body(
     is_group: bool,
-    thread_id: i32,
-    own_uid: i32,
-    owner_uid: i32,
+    thread_id: i64,
+    own_uid: i64,
+    owner_uid: i64,
     cli_msg_id: &str,
     global_msg_id: &str,
     wire_mt: i32,
@@ -1147,7 +1150,7 @@ fn is_msginfo_webchat(mt: &str, v: &Value) -> bool {
     false
 }
 
-fn extract_group_event_payload(v: &Value) -> Value {
+fn extract_group_event_payload(v: &Value, crypt_key: &[u8]) -> Result<Value, MobileError> {
     const KEYS: &[&str] = &[
         "id",
         "groupId",
@@ -1182,7 +1185,6 @@ fn extract_group_event_payload(v: &Value) -> Value {
         "updateMems",
         "updateMembers",
         "currentMems",
-        "members",
         "hideMsgInfo",
         "ttl",
         "ts",
@@ -1191,33 +1193,48 @@ fn extract_group_event_payload(v: &Value) -> Value {
     ];
     let mut map = serde_json::Map::new();
     for &k in KEYS {
+        if k == "msg" && v.get("msg").is_some_and(Value::is_string) {
+            continue;
+        }
         if let Some(val) = v.get(k).filter(|val| !val.is_null()) {
             map.insert(k.to_owned(), val.clone());
         }
     }
-    Value::Object(map)
+    if let Some(plain) = decrypt_optional_msg_str(v, crypt_key)? {
+        map.insert("msg".to_owned(), Value::String(plain));
+    }
+    Ok(Value::Object(map))
+}
+
+fn decrypt_optional_msg_str(v: &Value, crypt_key: &[u8]) -> Result<Option<String>, MobileError> {
+    let Some(m_str) = v["msg"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "sendBubbleMessage")
+    else {
+        return Ok(None);
+    };
+    let mcrypt = number(v, &["mcrypt"]);
+    if !matches!(mcrypt, 0 | 1) {
+        return Err(MobileError::InvalidArgument(format!(
+            "mcrypt không được hỗ trợ: {mcrypt}"
+        )));
+    }
+    let plain = if mcrypt == 1 {
+        decrypt(m_str, v["iv"].as_str(), crypt_key)?
+    } else {
+        m_str.to_owned()
+    };
+    if plain.trim().is_empty() || plain == "sendBubbleMessage" {
+        Ok(None)
+    } else {
+        Ok(Some(plain))
+    }
 }
 
 fn build_params_content_fallback(v: &Value, crypt_key: &[u8]) -> Result<Value, MobileError> {
     let mut obj = json!({ "params": v["params"].clone() });
-    if let Some(m_str) = v["msg"]
-        .as_str()
-        .filter(|s| !s.is_empty() && *s != "sendBubbleMessage")
-    {
-        let mcrypt = number(v, &["mcrypt"]);
-        if !matches!(mcrypt, 0 | 1) {
-            return Err(MobileError::InvalidArgument(format!(
-                "mcrypt không được hỗ trợ: {mcrypt}"
-            )));
-        }
-        let plain = if mcrypt == 1 {
-            decrypt(m_str, v["iv"].as_str(), crypt_key)?
-        } else {
-            m_str.to_owned()
-        };
-        if !plain.trim().is_empty() && plain != "sendBubbleMessage" {
-            obj["msg"] = Value::String(plain);
-        }
+    if let Some(plain) = decrypt_optional_msg_str(v, crypt_key)? {
+        obj["msg"] = Value::String(plain);
     }
     Ok(obj)
 }
@@ -1784,13 +1801,44 @@ pub async fn ingest_frame_with_id_map(
         let mut applied_reads = 0usize;
         for entry in entries {
             let dest = number(entry, &["di"]);
-            let entry_seen = is_seen_queue || number(entry, &["seen"]) == 1;
-            if !entry_seen || dest <= 0 {
+            if dest <= 0 {
                 continue;
             }
+            let dest_str = dest.to_string();
+            let kind = if is_group {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            let aliases = match id_map {
+                Some(map) => map.alias_ids(kind, &dest_str),
+                None => vec![dest_str.clone()],
+            };
             let Some(msgs) = entry.get("msg").and_then(Value::as_array) else {
                 continue;
             };
+            for m in msgs {
+                let cmi = number(m, &["cmi", "cliMsgId"]);
+                let gmi = number(m, &["gmi", "globalMsgId", "msgId"]);
+                if cmi > 0 && gmi > 0 && gmi != cmi {
+                    let store = ingress.store.clone();
+                    let k = thread_kind.to_owned();
+                    let aliases_bf = aliases.clone();
+                    let cmi_s = cmi.to_string();
+                    let gmi_s = gmi.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store.backfill_global_msg_id_many(&k, &aliases_bf, &cmi_s, &gmi_s)
+                    })
+                    .await;
+                }
+            }
+            let entry_seen = is_seen_queue || number(entry, &["seen"]) == 1;
+            if !entry_seen {
+                continue;
+            }
+            let canonical_tid = id_map
+                .map(|m| m.canonical_id(kind, &dest_str))
+                .unwrap_or_else(|| dest_str.clone());
             for m in msgs {
                 let sid = number(m, &["sid", "si"]);
                 if sid != session.uid && entry.get("is_self") != Some(&Value::Bool(true)) {
@@ -1802,24 +1850,12 @@ pub async fn ingest_frame_with_id_map(
                     .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                     .filter(|t| t.is_finite() && *t > 0.0);
                 let mid_opt = (gmi > 0).then(|| gmi.to_string());
-                let dest_str = dest.to_string();
-                let kind = if is_group {
-                    crate::mobile::id_map::IdKind::Group
-                } else {
-                    crate::mobile::id_map::IdKind::User
-                };
-                let canonical_tid = id_map
-                    .map(|m| m.canonical_id(kind, &dest_str))
-                    .unwrap_or_else(|| dest_str.clone());
-                let aliases = match id_map {
-                    Some(map) => map.alias_ids(kind, &dest_str),
-                    None => vec![dest_str.clone()],
-                };
                 let store = ingress.store.clone();
                 let k = thread_kind.to_owned();
+                let aliases_mr = aliases.clone();
                 let mid_clone = mid_opt.clone();
                 if let Ok(Ok((true, remaining))) = tokio::task::spawn_blocking(move || {
-                    store.mark_read_up_to_many(&k, &aliases, ts, mid_clone.as_deref())
+                    store.mark_read_up_to_many(&k, &aliases_mr, ts, mid_clone.as_deref())
                 })
                 .await
                 {
@@ -2286,7 +2322,11 @@ pub async fn ingest_frame_with_id_map(
         }
         let mut sender = number(
             v,
-            &["fromU", "uidFrom", "src", "si", "senderId", "sourceId", "actorId"],
+            if is_group_event {
+                &["senderId", "sourceId", "actorId", "fromU", "uidFrom", "src", "si"]
+            } else {
+                &["fromU", "uidFrom", "src", "si", "senderId", "sourceId", "actorId"]
+            },
         );
         let mut dest = number(v, &["to", "idTo", "des", "gId", "groupId", "grid", "di"]);
         if frame.msg_type != 3 {
@@ -2304,9 +2344,19 @@ pub async fn ingest_frame_with_id_map(
         if !is_group_cmd && sender == 0 && dest > 0 && dest != session.uid {
             sender = session.uid;
         }
+        if !is_group_cmd
+            && session.send_to_me_id > 0
+            && sender == session.uid
+            && (dest == 0 || dest == session.uid)
+        {
+            dest = session.send_to_me_id;
+        }
         let is_group = is_group_cmd || session.group_ids.contains(&dest);
         if is_group {
             ack_is_group = true;
+        }
+        if is_group_event && dest > 0 && sender == dest {
+            sender = 0;
         }
         let allow_zero_sender =
             (is_group_event || is_msginfo || mt == "chat.sync.theme" || mt == "group.poll")
@@ -2349,11 +2399,15 @@ pub async fn ingest_frame_with_id_map(
                 .map(|m| m.canonical_id(crate::mobile::id_map::IdKind::User, &raw))
                 .unwrap_or(raw)
         };
-        let d_name = v["fromD"]
-            .as_str()
-            .or_else(|| v["dName"].as_str())
-            .or_else(|| v["senderName"].as_str())
-            .unwrap_or("");
+        let d_name = if is_group_event && sender <= 0 {
+            v["senderName"].as_str().unwrap_or("")
+        } else {
+            v["fromD"]
+                .as_str()
+                .or_else(|| v["dName"].as_str())
+                .or_else(|| v["senderName"].as_str())
+                .unwrap_or("")
+        };
 
         let mut msg = if is_text {
             let text = v["msg"]
@@ -2375,6 +2429,7 @@ pub async fn ingest_frame_with_id_map(
             };
             json!({
                 "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
                 "cliMsgId": cmi.to_string(),
                 "uidFrom": sender_uid,
                 "idTo": dest_uid,
@@ -2398,6 +2453,7 @@ pub async fn ingest_frame_with_id_map(
             }
             json!({
                 "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
                 "cliMsgId": cmi.to_string(),
                 "uidFrom": sender_uid,
                 "idTo": dest_uid,
@@ -2422,6 +2478,7 @@ pub async fn ingest_frame_with_id_map(
             };
             json!({
                 "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
                 "cliMsgId": cmi.to_string(),
                 "uidFrom": sender_uid,
                 "idTo": dest_uid,
@@ -2432,7 +2489,9 @@ pub async fn ingest_frame_with_id_map(
             })
         } else {
             let content_val = if is_group_event {
-                let mut payload = extract_group_event_payload(v);
+                // Giải mã `msg` (mcrypt) trong extract_group_event_payload; gộp thêm attach / data / nội dung JSON của msg
+                // để tìm đủ người làm & người bị tác động (sự kiện nhóm).
+                let mut payload = extract_group_event_payload(v, &session.crypt_key)?;
                 if let Some(payload_map) = payload.as_object_mut() {
                     let merge_missing =
                         |dst: &mut serde_json::Map<String, Value>, src: Option<Value>| {
@@ -2446,42 +2505,8 @@ pub async fn ingest_frame_with_id_map(
                         };
                     merge_missing(payload_map, extract_attach(v));
                     merge_missing(payload_map, v.get("data").and_then(parse_json_obj_value));
-                    if let Some(m_str) = v["msg"].as_str() {
-                        let trimmed_msg = m_str.trim();
-                        if !trimmed_msg.is_empty() && trimmed_msg != "sendBubbleMessage" {
-                            if let Some(msg_obj) =
-                                parse_json_obj_value(&Value::String(m_str.to_owned()))
-                            {
-                                merge_missing(payload_map, Some(msg_obj));
-                            } else {
-                                let mcrypt = number(v, &["mcrypt"]);
-                                if !matches!(mcrypt, 0 | 1) {
-                                    return Err(MobileError::InvalidArgument(format!(
-                                        "mcrypt không được hỗ trợ: {mcrypt}"
-                                    )));
-                                }
-                                if mcrypt == 1 {
-                                    let plain =
-                                        decrypt(m_str, v["iv"].as_str(), &session.crypt_key)?;
-                                    if payload_map.get("msg").and_then(Value::as_str) == Some(m_str) {
-                                        payload_map.remove("msg");
-                                    }
-                                    if let Some(msg_obj) =
-                                        parse_json_obj_value(&Value::String(plain.clone()))
-                                    {
-                                        merge_missing(payload_map, Some(msg_obj));
-                                    } else if !plain.trim().is_empty()
-                                        && plain != "sendBubbleMessage"
-                                        && !payload_map.contains_key("msg")
-                                    {
-                                        payload_map.insert("msg".to_owned(), Value::String(plain));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        merge_missing(payload_map, v.get("msg").and_then(parse_json_obj_value));
-                    }
+                    let msg_obj = payload_map.get("msg").and_then(parse_json_obj_value);
+                    merge_missing(payload_map, msg_obj);
                 }
                 payload
             } else if is_msginfo {
@@ -2569,6 +2594,7 @@ pub async fn ingest_frame_with_id_map(
             };
             let mut built = json!({
                 "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
                 "cliMsgId": cmi.to_string(),
                 "uidFrom": sender_uid,
                 "idTo": dest_uid,
@@ -2678,8 +2704,14 @@ pub async fn ingest_frame_with_id_map(
                         let tk = thread_kind.to_owned();
                         let content_owned = change_content.clone();
                         let is_del = mt == "chat.delete";
-                        if let Ok(Ok(changed)) = tokio::task::spawn_blocking(move || {
-                            store.change_message_many(&tk, &aliases, &content_owned, is_del)
+                        if let Ok(Ok((changed, ralo_kept_match))) = tokio::task::spawn_blocking(move || {
+                            let changed = store.change_message_many(&tk, &aliases, &content_owned, is_del)?;
+                            let ralo_kept_match = if changed.is_empty() {
+                                store.has_ralo_auto_deleted_match(&tk, &aliases, &content_owned)?
+                            } else {
+                                false
+                            };
+                            Ok::<_, crate::store::Error>((changed, ralo_kept_match))
                         })
                         .await
                         {
@@ -2695,6 +2727,8 @@ pub async fn ingest_frame_with_id_map(
                                         "at": crate::auth::now(),
                                     }),
                                 );
+                            } else if ralo_kept_match {
+                                handled_pc_change = true;
                             }
                         }
                     }
@@ -2825,6 +2859,308 @@ pub async fn ingest_frame_with_id_map(
     })
 }
 
+/// Normalizes Cloud history items (`/api/cm/femc`) into unified ingress message objects
+/// and returns `(out_msgs, oldest_cursor)` where `oldest_cursor` is `(cmi, mid)` for the smallest positive `mid`.
+pub(crate) fn normalize_my_cloud_history_items(
+    raw_items: &[Value],
+    session: &MobileSession,
+    own_uid: &str,
+    canonical_cloud_tid: &str,
+    id_map: Option<&Arc<crate::mobile::id_map::IdMapStore>>,
+) -> (Vec<Value>, Option<(i64, i64)>) {
+    let mut out_msgs = Vec::with_capacity(raw_items.len());
+    let mut oldest_cursor: Option<(i64, i64)> = None;
+
+    for item in raw_items {
+        if !item.is_object() {
+            continue;
+        }
+        let mut merged = item.clone();
+        let text_obj = item.get("text").and_then(parse_json_obj_value);
+        if let Some(inner_val) = text_obj
+            .as_ref()
+            .and_then(|t| t.get("data"))
+            .and_then(parse_json_obj_value)
+            && let Some(inner) = inner_val.as_object()
+        {
+            for (key, value) in inner {
+                merged[key] = value.clone();
+            }
+        }
+        let v = &merged;
+        let mt_num_owned;
+        let mt = if let Some(s) = text_obj
+            .as_ref()
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .or_else(|| v["msgType"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            s
+        } else if let Some(n) = v["msgType"].as_i64() {
+            mt_num_owned = n.to_string();
+            mt_num_owned.as_str()
+        } else {
+            "webchat"
+        };
+
+        if matches!(mt, "chat.undo" | "chat.delete" | "chat.reaction") {
+            continue;
+        }
+        let mid = number(v, &["globalMsgId", "msgId", "id", "gmi"]);
+        if mid <= 0 {
+            continue;
+        }
+        let cmi = number(v, &["cliMsgId", "cmi"]);
+        let ts = number(v, &["ts", "timestamp"]);
+        if oldest_cursor.is_none_or(|(_, cur_mid)| mid < cur_mid) {
+            oldest_cursor = Some((cmi.max(0_i64), mid));
+        }
+
+        let raw_sender = number(
+            v,
+            &["fromU", "uidFrom", "src", "si", "senderId", "sourceId", "actorId"],
+        );
+        let (sender_uid, dest_uid) = if (session.send_to_me_id > 0
+            && raw_sender == session.send_to_me_id)
+            || (raw_sender > 0 && raw_sender.to_string() == canonical_cloud_tid)
+        {
+            (canonical_cloud_tid.to_owned(), own_uid.to_owned())
+        } else {
+            (own_uid.to_owned(), canonical_cloud_tid.to_owned())
+        };
+        let d_name = v["fromD"]
+            .as_str()
+            .or_else(|| v["dName"].as_str())
+            .or_else(|| v["senderName"].as_str())
+            .unwrap_or("");
+
+        let is_msginfo = is_msginfo_webchat(mt, v);
+        let is_text = matches!(mt, "webchat" | "chat.text" | "text") && !is_msginfo;
+        let is_media = matches!(
+            mt,
+            "chat.photo"
+                | "chat.gif"
+                | "chat.doodle"
+                | "share.file"
+                | "chat.file"
+                | "chat.sticker"
+                | "chat.voice"
+                | "chat.video.msg"
+        );
+
+        let mut msg = if is_text {
+            let Some(raw_text) = v["msg"].as_str().or_else(|| v["content"].as_str()) else {
+                continue;
+            };
+            let mcrypt = number(v, &["mcrypt"]);
+            if !matches!(mcrypt, 0 | 1) {
+                continue;
+            }
+            let plain = if mcrypt == 1 {
+                let Ok(dec) = decrypt(raw_text, v["iv"].as_str(), &session.crypt_key) else {
+                    continue;
+                };
+                dec
+            } else {
+                raw_text.to_owned()
+            };
+            json!({
+                "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
+                "cliMsgId": cmi.to_string(),
+                "uidFrom": sender_uid,
+                "idTo": dest_uid,
+                "ts": ts,
+                "msgType": "webchat",
+                "content": plain,
+                "dName": d_name,
+            })
+        } else if is_media {
+            let Some(mut attach) = extract_attach(v) else {
+                continue;
+            };
+            if !has_media_url_or_sticker(mt, &mut attach) {
+                let has_meta_text = |obj: &Value| {
+                    ["title", "fileName", "description"].iter().any(|k| {
+                        obj.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                };
+                let attach_params = attach.get("params").and_then(parse_json_obj_value);
+                if !has_meta_text(&attach) && !attach_params.as_ref().is_some_and(has_meta_text) {
+                    continue;
+                }
+            }
+            json!({
+                "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
+                "cliMsgId": cmi.to_string(),
+                "uidFrom": sender_uid,
+                "idTo": dest_uid,
+                "ts": ts,
+                "msgType": mt,
+                "content": attach,
+                "dName": d_name,
+            })
+        } else {
+            let content_val = if is_msginfo {
+                let base = v
+                    .get("attach")
+                    .and_then(parse_json_obj_value)
+                    .or_else(|| v.get("content").and_then(parse_json_obj_value));
+                if let Some(mut obj_val) = base {
+                    if let Some(map) = obj_val.as_object_mut() {
+                        for k in ["params", "ttl_section", "layoutType"] {
+                            if !map.contains_key(k)
+                                && let Some(val) = v.get(k).filter(|x| !x.is_null())
+                            {
+                                map.insert(k.to_owned(), val.clone());
+                            }
+                        }
+                    }
+                    obj_val
+                } else if v.get("params").is_some_and(|p| !p.is_null()) {
+                    let Ok(mut obj) = build_params_content_fallback(v, &session.crypt_key) else {
+                        continue;
+                    };
+                    if let Some(map) = obj.as_object_mut() {
+                        if v["msg"].is_object() {
+                            map.insert("msg".to_owned(), v["msg"].clone());
+                        }
+                        if let Some(ts_sec) = v.get("ttl_section").filter(|x| !x.is_null()) {
+                            map.insert("ttl_section".to_owned(), ts_sec.clone());
+                        }
+                    }
+                    obj
+                } else if let Some(msg_obj) = v.get("msg").and_then(parse_json_obj_value) {
+                    msg_obj
+                } else if let Some(m_str) = v["msg"].as_str() {
+                    let mcrypt = number(v, &["mcrypt"]);
+                    if !matches!(mcrypt, 0 | 1) {
+                        continue;
+                    }
+                    let plain = if mcrypt == 1 {
+                        let Ok(dec) = decrypt(m_str, v["iv"].as_str(), &session.crypt_key) else {
+                            continue;
+                        };
+                        dec
+                    } else {
+                        m_str.to_owned()
+                    };
+                    if plain == "sendBubbleMessage" || plain.trim().is_empty() {
+                        json!({})
+                    } else {
+                        let s_val = Value::String(plain.clone());
+                        parse_json_obj_value(&s_val)
+                            .or_else(|| parse_json_array_value(&s_val))
+                            .unwrap_or_else(|| json!({ "msg": plain }))
+                    }
+                } else {
+                    json!({})
+                }
+            } else if let Some(a) = extract_attach(v).or_else(|| extract_attach_array(v)) {
+                a
+            } else if let Some(c) = non_empty_payload_value(v.get("content")) {
+                c
+            } else if let Some(a) = non_empty_payload_value(v.get("attach")) {
+                a
+            } else if v.get("params").is_some_and(|p| !p.is_null()) {
+                let Ok(obj) = build_params_content_fallback(v, &session.crypt_key) else {
+                    continue;
+                };
+                obj
+            } else if let Some(m_str) = v["msg"].as_str() {
+                let mcrypt = number(v, &["mcrypt"]);
+                if !matches!(mcrypt, 0 | 1) {
+                    continue;
+                }
+                let plain = if mcrypt == 1 {
+                    let Ok(dec) = decrypt(m_str, v["iv"].as_str(), &session.crypt_key) else {
+                        continue;
+                    };
+                    dec
+                } else {
+                    m_str.to_owned()
+                };
+                if plain == "sendBubbleMessage" || plain.trim().is_empty() {
+                    json!({})
+                } else {
+                    let s_val = Value::String(plain);
+                    parse_json_obj_value(&s_val)
+                        .or_else(|| parse_json_array_value(&s_val))
+                        .unwrap_or(s_val)
+                }
+            } else {
+                json!({})
+            };
+            let mut built = json!({
+                "msgId": mid.to_string(),
+                "globalMsgId": mid.to_string(),
+                "cliMsgId": cmi.to_string(),
+                "uidFrom": sender_uid,
+                "idTo": dest_uid,
+                "ts": ts,
+                "msgType": mt,
+                "content": content_val,
+                "dName": d_name,
+            });
+            if let Some(map) = id_map {
+                crate::mobile::id_map::canonicalize_system_event_raw(
+                    &mut built,
+                    map,
+                    session.uid,
+                    own_uid,
+                );
+            }
+            built
+        };
+
+        if let Some(lt) = v.get("layoutType").filter(|x| !x.is_null()) {
+            msg["layoutType"] = lt.clone();
+        }
+        for extra_key in [
+            "paramsExt",
+            "extraData",
+            "propertyExt",
+            "cliMsgType",
+            "mt",
+            "action",
+        ] {
+            if let Some(val) = v.get(extra_key).filter(|val| !val.is_null()) {
+                msg[extra_key] = val.clone();
+            }
+        }
+        if let Some(m) = v.get("mentions").and_then(parse_json_array_value) {
+            msg["mentions"] = m;
+        } else if v["mentions"].is_array() {
+            msg["mentions"] = v["mentions"].clone();
+        }
+        if let Some(q) = v.get("quote").and_then(parse_json_obj_value) {
+            msg["quote"] = q;
+        } else if v["quote"].is_object() {
+            msg["quote"] = v["quote"].clone();
+        }
+        if let Some(map) = id_map {
+            crate::mobile::id_map::canonicalize_mentions_and_quote(
+                &mut msg,
+                map,
+                session.uid,
+                own_uid,
+            );
+        }
+        let ttl = number(v, &["ttl", "msgTtl"]);
+        if ttl > 0 {
+            msg["ttl"] = json!(ttl);
+        }
+        out_msgs.push(msg);
+    }
+
+    (out_msgs, oldest_cursor)
+}
+
 /// Unsupported commands/media/receipts never enter the message store or get a text ACK.
 pub async fn ingest(
     ingress: &crate::ingress::Ingress,
@@ -2846,6 +3182,30 @@ pub async fn ingest(
 
 impl MobileRuntime {
     pub fn set_chat_hooks(&self,hooks:Arc<crate::webhooks::Webhooks>) { *self.inner.chat_hooks.lock().unwrap()=Some(hooks); }
+    pub fn set_chat_autoreply(
+        &self,
+        sender: Option<tokio::sync::mpsc::Sender<crate::ai::autoreply::IncomingMessage>>,
+    ) {
+        *self.inner.chat_autoreply.lock().unwrap() = sender.clone();
+        if let Some(ing) = self.chat_ingress() {
+            match sender {
+                Some(tx) => ing.set_autoreply(tx),
+                None => ing.clear_autoreply(),
+            }
+        }
+    }
+    pub fn has_chat_autoreply(&self) -> bool {
+        self.inner.chat_autoreply.lock().unwrap().is_some()
+    }
+    pub(crate) fn set_chat_file_downloads(
+        &self,
+        sender: Option<tokio::sync::mpsc::Sender<crate::zalo::file_inbox::Attachment>>,
+    ) {
+        *self.inner.chat_file_downloads.lock().unwrap() = sender.clone();
+        if let Some(ing) = self.chat_ingress() {
+            ing.set_file_downloads(sender);
+        }
+    }
     pub fn configure_chat(&self,dir:&std::path::Path,hooks:Arc<crate::webhooks::Webhooks>)->Result<Arc<crate::ingress::Ingress>,MobileError> {
         let session=self.session_snapshot().filter(|s|!s.is_expired()).ok_or_else(invalid)?;
         let own=self.routing_uid().unwrap_or_else(||session.uid.to_string());
@@ -2869,10 +3229,103 @@ impl MobileRuntime {
         }
         ingress.set_contacts(self.inner.contact_book.clone());
         *slot=Some(ingress.clone());
+        drop(slot);
+        if let Some(tx) = self.inner.chat_autoreply.lock().unwrap().clone() {
+            ingress.set_autoreply(tx);
+        }
+        if let Some(tx) = self.inner.chat_file_downloads.lock().unwrap().clone() {
+            ingress.set_file_downloads(Some(tx));
+        }
+        if let Some(calls) = self.inner.call_service.lock().unwrap().clone() {
+            ingress.set_call_service(calls);
+        }
+        if let Some(raw) = self.inner.contacts_cache.cached_data() {
+            let canon = crate::mobile::id_map::canonicalize_contacts_value(raw, &self.inner.id_map);
+            let ids: HashSet<String> = canon["friends"]["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                .collect();
+            *ingress.friends.lock().unwrap() = Some(ids);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let hydrate_store = ingress.store.clone();
+            let hydrate_book = self.inner.contact_book.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || hydrate_store.threads()).await {
+                    for row in rows {
+                        if row["thread_type"].as_str() != Some("user") {
+                            continue;
+                        }
+                        let tid = row["thread_id"].as_str().unwrap_or("");
+                        if tid.is_empty() {
+                            continue;
+                        }
+                        let meta = crate::zalo::contacts::classify_contact_meta(&row, false, false);
+                        if !meta.is_empty() {
+                            hydrate_book.remember_meta(tid, meta);
+                        }
+                    }
+                }
+            });
+        }
         Ok(ingress)
     }
 
-    async fn send_checked_frame(
+    fn check_expected_gen(&self, expected_gen: Option<u64>) -> Result<(), MobileError> {
+        if let Some(exp) = expected_gen {
+            let matches = self.session_with_gen().is_some_and(|(cur_gen, sess)| {
+                cur_gen == exp && !sess.is_expired() && self.is_session_active()
+            });
+            if !matches {
+                return Err(MobileError::InvalidArgument("phien_da_dong".into()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn connect_and_check_gen(
+        &self,
+        expected_gen: Option<u64>,
+    ) -> Result<(ActiveSocket, MobileSession), MobileError> {
+        self.check_expected_gen(expected_gen)?;
+        if let Err(err) = self.ensure_connected().await {
+            self.check_expected_gen(expected_gen)?;
+            return Err(err);
+        }
+        let stale_err = || {
+            if expected_gen.is_some() {
+                MobileError::InvalidArgument("phien_da_dong".into())
+            } else {
+                invalid()
+            }
+        };
+        let active = self
+            .inner
+            .socket
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(&stale_err)?;
+        let (generation, session) = self.session_with_gen().ok_or_else(&stale_err)?;
+        if generation != active.session_gen {
+            return Err(stale_err());
+        }
+        if let Some(exp) = expected_gen {
+            if active.session_gen != exp
+                || generation != exp
+                || session.is_expired()
+                || !self.is_session_active()
+            {
+                return Err(MobileError::InvalidArgument("phien_da_dong".into()));
+            }
+        }
+        Ok((active, session))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_checked_frame_for_gen(
         &self,
         cmd: i16,
         sub_cmd: i8,
@@ -2881,13 +3334,9 @@ impl MobileRuntime {
         client_id: i64,
         body: &[u8],
         reject_msg: &str,
+        expected_gen: Option<u64>,
     ) -> Result<ChatElementFrame, MobileError> {
-        self.ensure_connected().await?;
-        let active = self.inner.socket.lock().await.clone().ok_or_else(invalid)?;
-        let (generation, _) = self.session_with_gen().ok_or_else(invalid)?;
-        if generation != active.session_gen {
-            return Err(invalid());
-        }
+        let (active, _session) = self.connect_and_check_gen(expected_gen).await?;
         // One attempt only: once handed to transport, loss of ACK is ambiguous.
         let ack = match active
             .sock
@@ -2925,23 +3374,42 @@ impl MobileRuntime {
         Ok(ack)
     }
 
-    pub async fn send_text_1to1_ext(
+    async fn send_checked_frame(
+        &self,
+        cmd: i16,
+        sub_cmd: i8,
+        destination: i32,
+        destination_type: i8,
+        client_id: i64,
+        body: &[u8],
+        reject_msg: &str,
+    ) -> Result<ChatElementFrame, MobileError> {
+        self.send_checked_frame_for_gen(
+            cmd,
+            sub_cmd,
+            destination,
+            destination_type,
+            client_id,
+            body,
+            reject_msg,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_text_1to1_ext_for_gen(
         &self,
         to: i64,
         text: &str,
         quote: Option<(&crate::mobile::msg_ops::QuoteData<'_>, i16)>,
         ttl_ms: u64,
         text_properties_json: Option<&str>,
+        expected_gen: Option<u64>,
     ) -> Result<(i64, ChatElementFrame), MobileError> {
         if to <= 0 {
             return Err(invalid());
         }
-        self.ensure_connected().await?;
-        let active = self.inner.socket.lock().await.clone().ok_or_else(invalid)?;
-        let (generation, session) = self.session_with_gen().ok_or_else(invalid)?;
-        if generation != active.session_gen {
-            return Err(invalid());
-        }
+        let (active, session) = self.connect_and_check_gen(expected_gen).await?;
         if session.group_ids.contains(&to) {
             return Err(MobileError::InvalidArgument(
                 "chua_ho_tro_dien_thoai".into(),
@@ -2994,8 +3462,53 @@ impl MobileRuntime {
         Ok((cid, ack))
     }
 
+    pub async fn send_text_1to1_ext(
+        &self,
+        to: i64,
+        text: &str,
+        quote: Option<(&crate::mobile::msg_ops::QuoteData<'_>, i16)>,
+        ttl_ms: u64,
+        text_properties_json: Option<&str>,
+    ) -> Result<(i64, ChatElementFrame), MobileError> {
+        self.send_text_1to1_ext_for_gen(to, text, quote, ttl_ms, text_properties_json, None)
+            .await
+    }
+
     pub async fn send_text_1to1(&self, to: i64, text: &str) -> Result<(i64, ChatElementFrame), MobileError> {
         self.send_text_1to1_ext(to, text, None, 0, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_text_group_ext_for_gen(
+        &self,
+        gid: i64,
+        text: &str,
+        mentions: &[Value],
+        ttl_ms: u64,
+        quote: Option<(&crate::mobile::msg_ops::QuoteData<'_>, i16)>,
+        text_properties_json: Option<&str>,
+        expected_gen: Option<u64>,
+    ) -> Result<(i64, ChatElementFrame), MobileError> {
+        if gid <= 0 {
+            return Err(invalid());
+        }
+        let destination = u32::try_from(gid).map_err(|_| invalid())? as i32;
+        let (cmd, body) =
+            group_text_body_ext(text, mentions, ttl_ms, quote, text_properties_json)?;
+        let cid = crate::zalo::chat::new_client_id() as i64;
+        let ack = self
+            .send_checked_frame_for_gen(
+                cmd,
+                1,
+                destination,
+                4,
+                cid,
+                &body,
+                "Gửi chữ nhóm bị từ chối",
+                expected_gen,
+            )
+            .await?;
+        Ok((cid, ack))
     }
 
     pub async fn send_text_group_ext(
@@ -3007,17 +3520,8 @@ impl MobileRuntime {
         quote: Option<(&crate::mobile::msg_ops::QuoteData<'_>, i16)>,
         text_properties_json: Option<&str>,
     ) -> Result<(i64, ChatElementFrame), MobileError> {
-        if gid <= 0 {
-            return Err(invalid());
-        }
-        let destination = u32::try_from(gid).map_err(|_| invalid())? as i32;
-        let (cmd, body) =
-            group_text_body_ext(text, mentions, ttl_ms, quote, text_properties_json)?;
-        let cid = crate::zalo::chat::new_client_id() as i64;
-        let ack = self
-            .send_checked_frame(cmd, 1, destination, 4, cid, &body, "Gửi chữ nhóm bị từ chối")
-            .await?;
-        Ok((cid, ack))
+        self.send_text_group_ext_for_gen(gid, text, mentions, ttl_ms, quote, text_properties_json, None)
+            .await
     }
 
     /// Sends native group text (`201/1` plain, `207/1` with Tag 11 mentions / Tag 8 ttl;
@@ -3124,8 +3628,9 @@ impl MobileRuntime {
         }
     }
 
-    /// Deletes a message (`118/3` 1-1, `205/3` group; `kqv.java:27-49`, `u6x.java:99-115`,
-    /// `iqv.java:15-55`). Checks JSON `error_code == 0`.
+    /// Deletes a message (`118/3` 1-1, `205/3` group; `kqv.java:39-61`, `u6x.java:131-147`,
+    /// `iqv.java:23-63`, `he7.java:17-22`, `qe7.java:29-196`, `bb20.java:66-86`).
+    /// Checks JSON `error_code == 0`.
     pub async fn delete_message(
         &self,
         is_group: bool,
@@ -3139,15 +3644,52 @@ impl MobileRuntime {
         if thread_id <= 0 || owner_id <= 0 {
             return Err(invalid());
         }
-        let cli_clean = cli_msg_id.trim();
-        let gmi_clean = global_msg_id.trim();
-        if cli_clean.is_empty() && gmi_clean.is_empty() {
+        let tid = i64::from(u32::try_from(thread_id).map_err(|_| invalid())?);
+        let owner_uid = i64::from(u32::try_from(owner_id).map_err(|_| invalid())?);
+        if tid <= 0 || owner_uid <= 0 {
             return Err(invalid());
         }
-        let tid = u32::try_from(thread_id).map_err(|_| invalid())? as i32;
-        let owner_uid = u32::try_from(owner_id).map_err(|_| invalid())? as i32;
+        let cli_clean = cli_msg_id.trim();
+        let gmi_clean = global_msg_id.trim();
+        let gmi_wire: &str = if !only_me {
+            if !is_group {
+                return Err(MobileError::InvalidArgument(
+                    "Xoá cho mọi người chỉ áp dụng cho tin nhắn nhóm".into(),
+                ));
+            }
+            if !cli_clean.parse::<i64>().is_ok_and(|v| v > 0) {
+                return Err(MobileError::InvalidArgument(
+                    "Thiếu cliMsgId hợp lệ để xoá cho mọi người".into(),
+                ));
+            }
+            if gmi_clean.is_empty() || gmi_clean == "0" || gmi_clean == cli_clean {
+                ""
+            } else if gmi_clean.parse::<i64>().is_ok_and(|v| v > 0) {
+                gmi_clean
+            } else {
+                return Err(MobileError::InvalidArgument(
+                    "globalMsgId không hợp lệ để xoá cho mọi người".into(),
+                ));
+            }
+        } else {
+            if cli_clean.is_empty() && gmi_clean.is_empty() {
+                return Err(invalid());
+            }
+            if !cli_clean.is_empty() && (gmi_clean == "0" || gmi_clean == cli_clean) {
+                ""
+            } else {
+                gmi_clean
+            }
+        };
         let session = self.session_snapshot().filter(|s| !s.is_expired()).ok_or_else(invalid)?;
-        let own_uid = u32::try_from(session.uid).map_err(|_| invalid())? as i32;
+        if session.uid <= 0 {
+            return Err(invalid());
+        }
+        let own_uid = i64::from(u32::try_from(session.uid).map_err(|_| invalid())?);
+        if own_uid <= 0 {
+            return Err(invalid());
+        }
+        let effective_mt = if wire_mt > 0 { wire_mt } else { 1 };
         let action_cmi = crate::zalo::chat::new_client_id() as i64;
         let body_val = delete_for_me_body(
             is_group,
@@ -3155,8 +3697,8 @@ impl MobileRuntime {
             own_uid,
             owner_uid,
             cli_clean,
-            gmi_clean,
-            wire_mt,
+            gmi_wire,
+            effective_mt,
             only_me,
             action_cmi,
         );
@@ -3239,10 +3781,10 @@ impl MobileRuntime {
     async fn handle_upload_result(
         &self,
         start_gen: u64,
-        res: Result<UploadedChatMedia, MobileError>,
+        res: Result<UploadWithCache<UploadedChatMedia>, MobileError>,
     ) -> Result<UploadedChatMedia, MobileError> {
         match res {
-            Ok(uploaded) => Ok(uploaded),
+            Ok(outcome) => Ok(outcome.value),
             Err(MobileError::SessionExpired { code, message }) => {
                 self.mark_session_expired_for_gen(start_gen, code, &message)
                     .await;
@@ -3274,11 +3816,6 @@ impl MobileRuntime {
             .session_with_gen()
             .filter(|(_, s)| !s.is_expired())
             .ok_or_else(invalid)?;
-        let session = if upload_config_override.is_none() {
-            self.ensure_service_map_ready(start_gen, session).await
-        } else {
-            session
-        };
         let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
         let upload_dest_id = i64::from(destination as u32);
         let (w, h) = if width > 0 && height > 0 {
@@ -3304,7 +3841,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media(
+                upload_chat_media_caching(
                     &client,
                     &session,
                     data,
@@ -3315,6 +3852,7 @@ impl MobileRuntime {
                     w,
                     h,
                     upload_config_override,
+                    Some((self, start_gen)),
                 )
                 .await,
             )
@@ -3448,11 +3986,6 @@ impl MobileRuntime {
             .session_with_gen()
             .filter(|(_, s)| !s.is_expired())
             .ok_or_else(invalid)?;
-        let session = if upload_config_override.is_none() {
-            self.ensure_service_map_ready(start_gen, session).await
-        } else {
-            session
-        };
         let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
         let upload_dest_id = i64::from(destination as u32);
         let checksum = md5_hex(data);
@@ -3471,7 +4004,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media(
+                upload_chat_media_caching(
                     &client,
                     &session,
                     data,
@@ -3482,6 +4015,7 @@ impl MobileRuntime {
                     0,
                     0,
                     upload_config_override,
+                    Some((self, start_gen)),
                 )
                 .await,
             )
@@ -3571,11 +4105,6 @@ impl MobileRuntime {
             .session_with_gen()
             .filter(|(_, s)| !s.is_expired())
             .ok_or_else(invalid)?;
-        let session = if upload_config_override.is_none() {
-            self.ensure_service_map_ready(start_gen, session).await
-        } else {
-            session
-        };
         let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
         let upload_dest_id = i64::from(destination as u32);
         let file_name = format!("{}.aac", md5_hex(data));
@@ -3584,7 +4113,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media(
+                upload_chat_media_caching(
                     &client,
                     &session,
                     data,
@@ -3595,6 +4124,7 @@ impl MobileRuntime {
                     0,
                     0,
                     upload_config_override,
+                    Some((self, start_gen)),
                 )
                 .await,
             )
@@ -3748,11 +4278,6 @@ impl MobileRuntime {
             .session_with_gen()
             .filter(|(_, s)| !s.is_expired())
             .ok_or_else(invalid)?;
-        let session = if upload_config_override.is_none() {
-            self.ensure_service_map_ready(start_gen, session).await
-        } else {
-            session
-        };
         let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
         let upload_dest_id = i64::from(destination as u32);
         let (w, h) = if width > 0 && height > 0 {
@@ -3791,7 +4316,7 @@ impl MobileRuntime {
         let mut uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media(
+                upload_chat_media_caching(
                     &client,
                     &session,
                     data,
@@ -3802,6 +4327,7 @@ impl MobileRuntime {
                     w,
                     h,
                     upload_config_override,
+                    Some((self, start_gen)),
                 )
                 .await,
             )
@@ -3821,7 +4347,7 @@ impl MobileRuntime {
             match self
                 .handle_upload_result(
                     start_gen,
-                    upload_chat_media(
+                    upload_chat_media_caching(
                         &client,
                         &session,
                         tb,
@@ -3832,6 +4358,7 @@ impl MobileRuntime {
                         tw,
                         th,
                         upload_config_override,
+                        Some((self, start_gen)),
                     )
                     .await,
                 )
@@ -4080,11 +4607,6 @@ impl MobileRuntime {
             .session_with_gen()
             .filter(|(_, s)| !s.is_expired())
             .ok_or_else(invalid)?;
-        let session = if image.is_some() && upload_config_override.is_none() {
-            self.ensure_service_map_ready(start_gen, session).await
-        } else {
-            session
-        };
         let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
         let (resolved_id, bg_url, color) = if let Some((file_name, data)) = image {
             if data.is_empty() {
@@ -4100,7 +4622,7 @@ impl MobileRuntime {
             let uploaded = self
                 .handle_upload_result(
                     start_gen,
-                    upload_chat_media(
+                    upload_chat_media_caching(
                         &client,
                         &session,
                         data,
@@ -4111,6 +4633,7 @@ impl MobileRuntime {
                         w,
                         h,
                         upload_config_override,
+                        Some((self, start_gen)),
                     )
                     .await,
                 )
@@ -5274,6 +5797,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ingest_group_event_with_params_decrypts_mcrypt_msg_and_rejects_invalid_mcrypt() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/mobile-chat-grp-mcrypt-{}", crate::zalo::chat::new_client_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventHub::default());
+        let hooks = crate::webhooks::Webhooks::open(&dir, &json!({}));
+        let store = Arc::new(crate::store::Store::open(&dir, "100").unwrap());
+        let ingress = crate::ingress::Ingress::new(store.clone(), events, hooks, "100".into());
+        let session: MobileSession = serde_json::from_value(json!({
+            "uid": 100,
+            "session_key": "fake",
+            "crypt_key": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]
+        }))
+        .unwrap();
+
+        let make_frame = |cmd: i16, payload: Value| -> ChatElementFrame {
+            let raw_bytes = serde_json::to_vec(&payload).unwrap();
+            let wire = crypto::pack_chat_element_frame(
+                &raw_bytes,
+                42,
+                3,
+                3,
+                cmd,
+                0,
+                1,
+                1,
+                900,
+                3,
+                0,
+                0,
+                constants::CHAT_ELEMENT_VERSION,
+                constants::SOCKET_KEY_DATA,
+            );
+            crypto::unpack_chat_element_frame(&wire, constants::SOCKET_KEY_DATA).unwrap()
+        };
+
+        let iv: [u8; 16] = [0x33_u8; 16];
+        let encrypted_msg = aes_cbc_encrypt(
+            &session.crypt_key,
+            &iv,
+            b"Noi dung su kien nhom giai ma",
+        )
+        .unwrap();
+        let f_ok = make_frame(
+            201,
+            json!({
+                "id": 6010,
+                "cliMsgId": 210,
+                "fromU": 42,
+                "to": 900,
+                "groupId": 900,
+                "ts": 1_730_538_900_000_i64,
+                "msgType": "group.update_settings",
+                "groupName": "Nhom Bi Mat",
+                "params": { "topic": "ghim" },
+                "mcrypt": 1,
+                "iv": STANDARD.encode(iv),
+                "msg": STANDARD.encode(encrypted_msg)
+            }),
+        );
+        let out_ok = ingest_frame(&ingress, &session, &f_ok).await.unwrap();
+        assert_eq!(out_ok.saved_count, 1);
+
+        let (hist, _) = store.history("group", "900", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["raw"]["content"]["groupName"], "Nhom Bi Mat");
+        assert_eq!(hist[0]["raw"]["content"]["params"]["topic"], "ghim");
+        assert_eq!(
+            hist[0]["raw"]["content"]["msg"],
+            "Noi dung su kien nhom giai ma"
+        );
+
+        let f_bad_mcrypt = make_frame(
+            201,
+            json!({
+                "id": 6011,
+                "cliMsgId": 211,
+                "fromU": 42,
+                "to": 900,
+                "groupId": 900,
+                "ts": 1_730_538_901_000_i64,
+                "msgType": "group.update_settings",
+                "groupName": "Nhom Bi Mat",
+                "params": { "topic": "ghim" },
+                "mcrypt": 2,
+                "msg": "ciphertext"
+            }),
+        );
+        assert!(ingest_frame(&ingress, &session, &f_bad_mcrypt).await.is_err());
+
+        drop(ingress);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn ingest_chat_list_action_array_and_stringified_array_into_link_list() {
         let root = crate::test_support::Fixture::new();
         let events = Arc::new(crate::events::EventHub::default());
@@ -6313,5 +6933,155 @@ mod tests {
         drop(ingress);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn normalize_my_cloud_history_items_handles_cloud_types_and_skips_errors() {
+        let session: MobileSession = serde_json::from_value(json!({
+            "uid": 100,
+            "session_key": "fake",
+            "send_to_me_id": 23683521,
+            "crypt_key": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]
+        }))
+        .unwrap();
+        let iv: [u8; 16] = [0x42_u8; 16];
+        let enc_text = STANDARD.encode(
+            aes_cbc_encrypt(&session.crypt_key, &iv, b"Ghi chu ma hoa").unwrap(),
+        );
+        let iv_b64 = STANDARD.encode(iv);
+
+        let raw_items = vec![
+            json!({
+                "text": {
+                    "type": "chat.text",
+                    "data": {
+                        "globalMsgId": 5005,
+                        "cliMsgId": 105,
+                        "fromU": 100,
+                        "ts": 1_730_538_900_000_i64,
+                        "mcrypt": 1,
+                        "iv": iv_b64,
+                        "msg": enc_text,
+                        "ttl": 60000
+                    }
+                }
+            }),
+            json!({
+                "id": 5003,
+                "cliMsgId": 103,
+                "fromU": 23683521,
+                "ts": 1_730_538_899_000_i64,
+                "msgType": "chat.file",
+                "attach": { "fileName": "bao-cao.pdf", "title": "Bao cao" }
+            }),
+            json!({
+                "id": 5002,
+                "cliMsgId": 102,
+                "fromU": 100,
+                "ts": 1_730_538_898_000_i64,
+                "msgType": "chat.webcontent.v2",
+                "attach": { "title": "Bai viet", "href": "https://example.com" },
+                "paramsExt": { "tag": "cloud" }
+            }),
+            json!({
+                "id": 5001,
+                "cliMsgId": 101,
+                "fromU": 100,
+                "msgType": "webchat",
+                "mcrypt": 1,
+                "iv": "bad-iv",
+                "msg": "not-valid-cipher"
+            }),
+            json!({
+                "id": 5000,
+                "cliMsgId": 100,
+                "msgType": "chat.undo",
+                "attach": { "globalMsgId": "5005" }
+            }),
+            json!({
+                "id": 4999,
+                "cliMsgId": 99,
+                "msgType": "chat.reaction",
+                "content": { "rIcon": ":-h", "rMsg": [] }
+            }),
+            json!({
+                "id": 0,
+                "msgType": "webchat",
+                "msg": "invalid id"
+            }),
+        ];
+
+        let (msgs, oldest) =
+            normalize_my_cloud_history_items(&raw_items, &session, "own-700", "cloud-pc-1", None);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(oldest, Some((101_i64, 5001_i64)));
+
+        assert_eq!(msgs[0]["msgId"], "5005");
+        assert_eq!(msgs[0]["globalMsgId"], "5005");
+        assert_eq!(msgs[0]["uidFrom"], "own-700");
+        assert_eq!(msgs[0]["idTo"], "cloud-pc-1");
+        assert_eq!(msgs[0]["content"], "Ghi chu ma hoa");
+        assert_eq!(msgs[0]["ttl"], 60000);
+
+        assert_eq!(msgs[1]["msgId"], "5003");
+        assert_eq!(msgs[1]["uidFrom"], "cloud-pc-1");
+        assert_eq!(msgs[1]["idTo"], "own-700");
+        assert_eq!(msgs[1]["msgType"], "chat.file");
+        assert_eq!(msgs[1]["content"]["fileName"], "bao-cao.pdf");
+
+        assert_eq!(msgs[2]["msgId"], "5002");
+        assert_eq!(msgs[2]["msgType"], "chat.webcontent.v2");
+        assert_eq!(msgs[2]["paramsExt"], json!({ "tag": "cloud" }));
+    }
+
+    #[tokio::test]
+    async fn ingest_frame_routes_self_dest_to_send_to_me_and_sets_global_msg_id() {
+        let root = crate::test_support::Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let hooks = crate::webhooks::Webhooks::open(&root.0, &json!({}));
+        let store = Arc::new(crate::store::Store::open(&root.0, "100").unwrap());
+        let ingress = crate::ingress::Ingress::new(store.clone(), events, hooks, "100".into());
+        let session: MobileSession = serde_json::from_value(json!({
+            "uid": 100,
+            "session_key": "fake",
+            "send_to_me_id": 23683521,
+            "crypt_key": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]
+        }))
+        .unwrap();
+
+        let payload = json!({
+            "id": 9201,
+            "cliMsgId": 921,
+            "fromU": 100,
+            "to": 100,
+            "ts": 1_730_538_910_000_i64,
+            "msgType": "webchat",
+            "msg": "Ghi chu tren may chu"
+        });
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
+        let wire = crypto::pack_chat_element_frame(
+            &raw_bytes,
+            100,
+            3,
+            2,
+            101,
+            0,
+            1,
+            1,
+            100,
+            3,
+            0,
+            0,
+            constants::CHAT_ELEMENT_VERSION,
+            constants::SOCKET_KEY_DATA,
+        );
+        let frame = crypto::unpack_chat_element_frame(&wire, constants::SOCKET_KEY_DATA).unwrap();
+        let out = ingest_frame(&ingress, &session, &frame).await.unwrap();
+        assert_eq!(out.saved_count, 1);
+
+        let (hist, _) = store.history("user", "23683521", 10, 0, None).unwrap();
+        let saved = hist.iter().find(|m| m["id"] == "9201").unwrap();
+        assert_eq!(saved["global_msg_id"], "9201");
+        assert_eq!(saved["text"], "Ghi chu tren may chu");
     }
 }

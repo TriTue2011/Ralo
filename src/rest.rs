@@ -68,7 +68,11 @@ mod mobile_id_map_tests;
 #[cfg(test)]
 mod mobile_svc_id_tests;
 #[cfg(test)]
+mod mobile_cloud_history_tests;
+#[cfg(test)]
 mod unified_identity_tests;
+#[cfg(test)]
+mod mobile_autoreply_tests;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -114,7 +118,16 @@ pub(crate) fn router_with_endpoints(config: Config, endpoints: ZaloEndpoints) ->
     router_with_call_transport(config,endpoints,None)
 }
 
+#[cfg(test)]
+fn router_and_app_with_endpoints(config: Config, endpoints: ZaloEndpoints) -> (Router, Arc<App>) {
+    build_router_with_app(config, endpoints, None)
+}
+
 fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<dyn crate::calls::MediaTransport>>)->Router {
+    build_router_with_app(config, endpoints, media).0
+}
+
+fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<dyn crate::calls::MediaTransport>>)->(Router, Arc<App>) {
     let endpoints=endpoints.with_proxy_store(config.data_dir.join("proxy.json"));
     let auth = Arc::new(Mutex::new(Auth::load(&config)));
     let media_slot=Arc::new(tokio::sync::Semaphore::new(1));
@@ -248,6 +261,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/thread/{id}/seen",post(svc::seen_route))
         .route("/api/thread/{id}/pins", get(pin_hidden_api::get_pins))
         .route("/api/thread/{id}/pin", post(pin_hidden_api::pin_message))
+        .route("/api/thread/{id}/pins/reorder", post(pin_hidden_api::reorder_pins))
         .route("/api/thread/{id}/unpin", post(pin_hidden_api::unpin_message))
         .route("/api/hidden", get(pin_hidden_api::get_hidden_state))
         .route("/api/hidden/verify", post(pin_hidden_api::verify_hidden_pin))
@@ -314,6 +328,7 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
             get(group_polls::non_voters).post(group_polls::non_voters))
         .route("/api/group/{id}/remove_members", post(group_polls::remove_members))
         .route("/api/thread/{id}/history",get(receive::history))
+        .route("/api/thread/{id}/auto_delete_keep", get(auto_delete::get_keep).post(auto_delete::set_keep))
         .route("/api/thread/{id}/updates",get(receive::updates))
         .route("/api/conversations",get(receive::conversations))
         .route("/api/watch",get(receive::watch))
@@ -326,6 +341,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
         .route("/api/settings/wallpapers",get(receive::wallpapers).post(receive::save_wallpaper))
         .route("/api/settings/wallpapers/upload",post(receive::upload_wallpaper))
         .route("/api/settings/theme_sync",get(receive::theme_sync).post(receive::save_theme_sync))
+        .route("/api/settings/zalo_ttl_expired", get(receive::zalo_ttl_expired).post(receive::save_zalo_ttl_expired))
+        .route("/api/settings/zalo_ttl_expired/preview", get(receive::zalo_ttl_expired_preview).post(receive::zalo_ttl_expired_preview))
         .route("/api/settings/wallpapers/image/{name}",get(receive::wallpaper_image))
         .route("/api/settings/wallpapers/pack",get(receive::wallpaper_pack))
         .route("/api/settings/wallpapers/pack/{name}",get(receive::wallpaper_pack_image))
@@ -372,9 +389,10 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
     for path in POST_STUBS { routes = routes.route(path, post(stub)); }
     for path in GET_ZALO_STUBS { routes = routes.route(path, get(zalo_stub)); }
     for path in POST_ZALO_STUBS { routes = routes.route(path, post(zalo_stub)); }
+    let app_out = Arc::clone(&app);
     let routes=routes.fallback(async || error(StatusCode::NOT_FOUND, "not_found"))
         .layer(axum::middleware::from_fn_with_state(app.clone(), privacy::middleware));
-    Router::new().fallback_service(tower::service_fn(move |mut request:Request| {
+    let router = Router::new().fallback_service(tower::service_fn(move |mut request:Request| {
         let routes=routes.clone();let app=app.clone();
         async move {
             let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
@@ -410,7 +428,8 @@ fn router_with_call_transport(config:Config,endpoints:ZaloEndpoints,media:Option
             };
             Ok::<_,std::convert::Infallible>(response)
         }
-    }))
+    }));
+    (router, app_out)
 }
 
 fn error(status: StatusCode, code: &str) -> Response { (status, Json(json!({"error":code}))).into_response() }

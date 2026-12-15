@@ -174,7 +174,15 @@ fn parse_string_list(value: &Value, err_msg: &str) -> Result<Vec<String>, Respon
 }
 
 fn review_pending_member_request(input: &Value) -> Result<Value, Response> {
-    let grid = super::id(input, "groupId")?;
+    let grid_key = ["groupId", "group_id", "thread_id", "grid"]
+        .into_iter()
+        .find(|&k| {
+            input
+                .get(k)
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+        })
+        .unwrap_or("groupId");
+    let grid = super::id(input, grid_key)?;
     let payload_val = input
         .get("payload")
         .filter(|v| !v.is_null() && *v != "")
@@ -488,9 +496,40 @@ fn coerce(value: &Value, kind: &str) -> Result<Value, Response> {
     Ok(value.clone())
 }
 
+fn parse_nonempty_topics_array(input: &Value) -> Result<Value, Response> {
+    let topics_val = input
+        .get("topics")
+        .filter(|v| !v.is_null() && *v != "")
+        .ok_or_else(|| bad("thieu topics"))?;
+    match topics_val {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(bad("thieu topics"));
+            }
+            Ok(Value::Array(arr.clone()))
+        }
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s.trim())
+                .ok()
+                .filter(Value::is_array)
+                .ok_or_else(|| bad("topics phai la danh sach JSON"))?;
+            if parsed.as_array().is_none_or(Vec::is_empty) {
+                return Err(bad("thieu topics"));
+            }
+            Ok(parsed)
+        }
+        _ => Err(bad("topics phai la danh sach JSON")),
+    }
+}
+
 fn build_friend_pin_action(action: &str, input: &Value) -> Result<Value, Response> {
     let conv_id = super::id(input, "conversationId")?;
-    let version = match input.get("version").filter(|v| !v.is_null() && *v != "") {
+    let version = match input
+        .get("version")
+        .or_else(|| input.get("boardVersion"))
+        .or_else(|| input.get("board_version"))
+        .filter(|v| !v.is_null() && *v != "")
+    {
         Some(v) => coerce(v, "number")?,
         None => json!(0),
     };
@@ -514,29 +553,7 @@ fn build_friend_pin_action(action: &str, input: &Value) -> Result<Value, Respons
             "lang": "vi",
         }))
     } else {
-        let topics_val = input
-            .get("topics")
-            .filter(|v| !v.is_null() && *v != "")
-            .ok_or_else(|| bad("thieu topics"))?;
-        let topics = match topics_val {
-            Value::Array(arr) => {
-                if arr.is_empty() {
-                    return Err(bad("thieu topics"));
-                }
-                Value::Array(arr.clone())
-            }
-            Value::String(s) => {
-                let parsed = serde_json::from_str::<Value>(s.trim())
-                    .ok()
-                    .filter(Value::is_array)
-                    .ok_or_else(|| bad("topics phai la danh sach JSON"))?;
-                if parsed.as_array().is_none_or(Vec::is_empty) {
-                    return Err(bad("thieu topics"));
-                }
-                parsed
-            }
-            _ => return Err(bad("topics phai la danh sach JSON")),
-        };
+        let topics = parse_nonempty_topics_array(input)?;
         Ok(json!({
             "conversationId": conv_id,
             "topics": topics,
@@ -544,6 +561,34 @@ fn build_friend_pin_action(action: &str, input: &Value) -> Result<Value, Respons
             "lang": "vi",
         }))
     }
+}
+
+fn build_reorder_pin_topics_action(input: &Value) -> Result<Value, Response> {
+    let raw_group_id = super::id(input, "groupId")?;
+    let group_id = raw_group_id
+        .strip_prefix("group_")
+        .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        .or_else(|| {
+            raw_group_id
+                .strip_prefix('g')
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or(&raw_group_id);
+    let board_version = match input
+        .get("boardVersion")
+        .or_else(|| input.get("board_version"))
+        .or_else(|| input.get("version"))
+        .filter(|v| !v.is_null() && *v != "")
+    {
+        Some(v) => coerce(v, "number")?,
+        None => json!(0),
+    };
+    let topics = parse_nonempty_topics_array(input)?;
+    Ok(json!({
+        "groupId": group_id,
+        "topics": topics,
+        "boardVersion": board_version,
+    }))
 }
 
 fn params(chat: &Chat, action: &str, spec: &Spec, input: &Value) -> Result<Value, Response> {
@@ -556,8 +601,14 @@ fn params(chat: &Chat, action: &str, spec: &Spec, input: &Value) -> Result<Value
         if !raw.as_object().unwrap().is_empty(){return Ok(raw);}
     }
     if let Some(builder) = spec.builder { return build_custom(chat, builder, input); }
-    if matches!(action, "pinFriendMessage" | "unpinFriendMessages") {
+    if matches!(
+        action,
+        "pinFriendMessage" | "unpinFriendMessages" | "reorderFriendBoard" | "reorder_friend_board"
+    ) {
         return build_friend_pin_action(action, input);
+    }
+    if matches!(action, "reorderPinTopics" | "reorder_pin_topics") {
+        return build_reorder_pin_topics_action(input);
     }
     if spec.mode=="raw" {return Err(bad("can params JSON theo registry ZCA"));}
     for arg in &spec.args {

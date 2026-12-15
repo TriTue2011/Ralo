@@ -60,7 +60,151 @@ pub(super) fn explicit_ttl_given(body:&Value)->Result<(u64,bool),Response> {
     let given=["tu_xoa_sau","ttl"].iter().any(|k|body.get(*k).is_some_and(|v|!v.is_null() && v.as_str().is_none_or(|s|!s.trim().is_empty())));
     Ok((ms,given))
 }
-fn parse_ralo_auto_delete(body: &Value) -> Result<(u64, String), Response> {
+pub(super) const RALO_SCHEDULE_FAILED_CODE: &str = "da_gui_nhung_chua_dat_duoc_lich";
+pub(super) const STORAGE_FAILED_CODE: &str = "da_gui_nhung_khong_luu_duoc_tin";
+
+pub(super) fn mark_ralo_auto_delete_failed(resp: &mut Value, detail: &str) {
+    resp["ok"] = json!(false);
+    resp["sent"] = json!(true);
+    resp["status"] = json!(RALO_SCHEDULE_FAILED_CODE);
+    resp["error"] = json!(RALO_SCHEDULE_FAILED_CODE);
+    resp["ralo_auto_delete_status"] = json!("failed");
+    resp["ralo_auto_delete_error"] = json!(detail);
+    resp["warning"] = json!(format!("Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: {detail}"));
+}
+
+pub(super) fn send_json_response(value: Value) -> Response {
+    let err = value.get("error").and_then(Value::as_str);
+    if err == Some(RALO_SCHEDULE_FAILED_CODE)
+        || err == Some(STORAGE_FAILED_CODE)
+        || value.get("storage_status").and_then(Value::as_str) == Some("failed")
+    {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(value)).into_response()
+    } else {
+        Json(value).into_response()
+    }
+}
+
+pub(super) fn finalize_send_storage_and_schedule(
+    resp: &mut Value,
+    storage_err: Option<&str>,
+    ralo_seconds: u64,
+    schedule_err: Option<&str>,
+) {
+    if let Some(sched_err) = schedule_err {
+        mark_ralo_auto_delete_failed(resp, sched_err);
+    }
+    if let Some(st_err) = storage_err {
+        resp["ok"] = json!(false);
+        resp["sent"] = json!(true);
+        resp["storage_status"] = json!("failed");
+        resp["storage_error"] = json!(st_err);
+        if let Some(sched_err) = schedule_err {
+            resp["warning"] = json!(format!(
+                "Đã gửi tin, nhưng chưa lưu được vào kho ({st_err}) và chưa đặt được lịch tự xoá Ralo: {sched_err}"
+            ));
+        } else {
+            resp["status"] = json!(STORAGE_FAILED_CODE);
+            resp["error"] = json!(STORAGE_FAILED_CODE);
+            resp["warning"] = if ralo_seconds > 0 {
+                json!(format!(
+                    "Đã gửi tin và đã đặt lịch tự xoá Ralo, nhưng chưa lưu được vào kho: {st_err}"
+                ))
+            } else {
+                json!(format!("Đã gửi tin, nhưng chưa lưu được vào kho: {st_err}"))
+            };
+        }
+    }
+}
+
+enum SingleSendNotice {
+    None,
+    Inline(String),
+    Followup { now_secs: i64, ttl: u64 },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_single_send(
+    app: &App,
+    receive: &Arc<Receive>,
+    kind: &str,
+    thread_id: &str,
+    mut value: Value,
+    store_err: Option<String>,
+    ralo_at: Option<f64>,
+    ralo_mode: &str,
+    notice: SingleSendNotice,
+) -> Response {
+    let valid_at = ralo_at.filter(|at| at.is_finite() && *at > 0.0_f64);
+    let has_ralo = valid_at.is_some();
+    let schedule_err = if let Some(at) = valid_at {
+        match attach_ralo_auto_delete_at(&app.zalo.deletion, kind, thread_id, &mut value, at, ralo_mode).await {
+            Ok(()) => {
+                value["ralo_auto_delete_status"] = json!("scheduled");
+                None
+            }
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
+    finalize_send_storage_and_schedule(
+        &mut value,
+        store_err.as_deref(),
+        if has_ralo { 1_u64 } else { 0_u64 },
+        schedule_err.as_deref(),
+    );
+    match notice {
+        SingleSendNotice::None => {}
+        SingleSendNotice::Inline(line) => {
+            value["ralo_bao_gio_xoa"] = json!({
+                "text": line,
+                "note_msg_id": Value::Null,
+                "job": Value::Null,
+            });
+        }
+        SingleSendNotice::Followup { now_secs, ttl } => {
+            if schedule_err.is_none()
+                && let Some(at) = valid_at
+            {
+                let note_text = format_followup_delete_notice(&app.zalo.dir, now_secs, at as i64);
+                value["ralo_bao_gio_xoa"] = send_pc_delete_time_note(
+                    app,
+                    receive,
+                    kind,
+                    thread_id,
+                    ttl,
+                    at,
+                    ralo_mode,
+                    note_text,
+                )
+                .await;
+            }
+        }
+    }
+    send_json_response(value)
+}
+
+#[derive(Clone, Debug)]
+struct RaloAutoDeleteSpec {
+    seconds: u64,
+    mode: String,
+    notify_time: bool,
+}
+
+fn parse_ralo_bao_gio_xoa(body: &Value) -> bool {
+    match body.get("ralo_bao_gio_xoa") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1_i64) || n.as_u64() == Some(1_u64),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("true") || t == "1"
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn parse_ralo_auto_delete(body: &Value) -> Result<(u64, String), Response> {
     let seconds = match body.get("ralo_tu_xoa_sau") {
         Some(v) if !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()) => {
             crate::auto_delete::duration(v).map_err(bad)?
@@ -83,31 +227,494 @@ fn parse_ralo_auto_delete(body: &Value) -> Result<(u64, String), Response> {
     };
     Ok((seconds, mode))
 }
-async fn attach_ralo_auto_delete(
+
+fn parse_ralo_auto_delete_spec(body: &Value) -> Result<RaloAutoDeleteSpec, Response> {
+    let (seconds, mode) = parse_ralo_auto_delete(body)?;
+    let notify_time = seconds > 0_u64 && parse_ralo_bao_gio_xoa(body);
+    Ok(RaloAutoDeleteSpec {
+        seconds,
+        mode,
+        notify_time,
+    })
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn system_localtime(unix_secs: i64) -> Option<(i64, u32, u32, u32, u32, i64)> {
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(timep: *const std::ffi::c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    let t = unix_secs as std::ffi::c_long;
+    // SAFETY: `t` trỏ tới giá trị `time_t` hợp lệ và `tm` đủ bộ nhớ để `localtime_r` ghi kết quả.
+    let ptr = unsafe { localtime_r(&t, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `localtime_r` trả về con trỏ khác null nên toàn bộ trường của `Tm` đã được khởi tạo.
+    let tm = unsafe { tm.assume_init() };
+    Some((
+        i64::from(tm.tm_year) + 1900_i64,
+        u32::try_from(tm.tm_mon + 1_i32).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+        tm.tm_gmtoff as i64,
+    ))
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+fn system_localtime(_unix_secs: i64) -> Option<(i64, u32, u32, u32, u32, i64)> {
+    None
+}
+
+fn parse_tz_env_offset_min(tz_raw: &str) -> Option<i32> {
+    let trimmed = tz_raw.trim();
+    let s = trimmed.strip_prefix(':').unwrap_or(trimmed);
+    match s {
+        "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "Z" | "UTC0" | "GMT0" => return Some(0_i32),
+        "Asia/Ho_Chi_Minh"
+        | "Asia/Saigon"
+        | "Asia/Bangkok"
+        | "Asia/Jakarta"
+        | "Asia/Phnom_Penh"
+        | "Asia/Vientiane" => return Some(420_i32),
+        "Asia/Singapore"
+        | "Asia/Shanghai"
+        | "Asia/Hong_Kong"
+        | "Asia/Taipei"
+        | "Asia/Manila" => return Some(480_i32),
+        "Asia/Tokyo" | "Asia/Seoul" => return Some(540_i32),
+        _ => {}
+    }
+    let rest = if let Some(prefix) = s.as_bytes().get(..3)
+        && (prefix.eq_ignore_ascii_case(b"UTC") || prefix.eq_ignore_ascii_case(b"GMT"))
+    {
+        &s[3..]
+    } else {
+        s
+    };
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('+') {
+        (1_i32, r)
+    } else if let Some(r) = rest.strip_prefix('-') {
+        (-1_i32, r)
+    } else {
+        return None;
+    };
+    let (hh_str, mm_str) = match digits.split_once(':') {
+        Some((h, m)) => {
+            if m.len() != 2_usize || !m.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(m))
+        }
+        None => (digits, None),
+    };
+    if hh_str.is_empty() || hh_str.len() > 2_usize || !hh_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh = hh_str.parse::<i32>().ok()?;
+    let mm = match mm_str {
+        Some(m) => m.parse::<i32>().ok()?,
+        None => 0_i32,
+    };
+    if !(0_i32..=14_i32).contains(&hh) || !(0_i32..=59_i32).contains(&mm) {
+        return None;
+    }
+    let total = sign * (hh * 60_i32 + mm);
+    if !(-720_i32..=840_i32).contains(&total) {
+        return None;
+    }
+    Some(total)
+}
+
+fn local_ymd_hm_for_account(account_dir: &std::path::Path, unix_secs: i64) -> (i64, u32, u32, u32, u32) {
+    let tz_env = std::env::var("TZ")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some((y, m, d, hh, mm, gmtoff)) = system_localtime(unix_secs) {
+        if gmtoff != 0_i64 {
+            return (y, m, d, hh, mm);
+        }
+        if let Some(ref tz) = tz_env {
+            if let Some(off) = parse_tz_env_offset_min(tz) {
+                let (y2, m2, d2, hh2, mm2, _ss) = crate::backup::local_ymd_hms(unix_secs, off);
+                return (y2, m2, d2, hh2, mm2);
+            }
+            return (y, m, d, hh, mm);
+        }
+        let off = crate::backup::load_config(account_dir).tz_offset_min;
+        let (y2, m2, d2, hh2, mm2, _ss) = crate::backup::local_ymd_hms(unix_secs, off);
+        return (y2, m2, d2, hh2, mm2);
+    }
+    let off = tz_env
+        .as_deref()
+        .and_then(parse_tz_env_offset_min)
+        .unwrap_or_else(|| crate::backup::load_config(account_dir).tz_offset_min);
+    let (y, m, d, hh, mm, _ss) = crate::backup::local_ymd_hms(unix_secs, off);
+    (y, m, d, hh, mm)
+}
+
+fn format_delete_time_stamp_parts(
+    now_ymd: (i64, u32, u32),
+    at_ymd_hm: (i64, u32, u32, u32, u32),
+) -> String {
+    if (at_ymd_hm.0, at_ymd_hm.1, at_ymd_hm.2) == now_ymd {
+        format!("{:02}:{:02}", at_ymd_hm.3, at_ymd_hm.4)
+    } else {
+        format!(
+            "{:02}:{:02} {:02}/{:02}",
+            at_ymd_hm.3, at_ymd_hm.4, at_ymd_hm.2, at_ymd_hm.1
+        )
+    }
+}
+
+#[cfg(test)]
+fn format_delete_time_with_offset(now_secs: i64, at_secs: i64, tz_offset_min: i32) -> String {
+    let (ny, nm, nd, _, _, _) = crate::backup::local_ymd_hms(now_secs, tz_offset_min);
+    let (ay, am, ad, ahh, amm, _) = crate::backup::local_ymd_hms(at_secs, tz_offset_min);
+    format_delete_time_stamp_parts((ny, nm, nd), (ay, am, ad, ahh, amm))
+}
+
+fn format_inline_delete_notice(account_dir: &std::path::Path, now_secs: i64, at_secs: i64) -> String {
+    let (ny, nm, nd, _, _) = local_ymd_hm_for_account(account_dir, now_secs);
+    let at_parts = local_ymd_hm_for_account(account_dir, at_secs);
+    let stamp = format_delete_time_stamp_parts((ny, nm, nd), at_parts);
+    format!("🕒 Tự xoá lúc {stamp}")
+}
+
+fn format_followup_delete_notice(
+    account_dir: &std::path::Path,
+    now_secs: i64,
+    at_secs: i64,
+) -> String {
+    let (ny, nm, nd, _, _) = local_ymd_hm_for_account(account_dir, now_secs);
+    let at_parts = local_ymd_hm_for_account(account_dir, at_secs);
+    let stamp = format_delete_time_stamp_parts((ny, nm, nd), at_parts);
+    format!("🕒 Tin trên tự xoá lúc {stamp}")
+}
+
+fn append_inline_notice_capped(caption: &mut String, line: &str, max_chars: usize) {
+    let suffix_chars = 1_usize + line.chars().count();
+    let keep = max_chars.saturating_sub(suffix_chars);
+    if caption.chars().count() > keep {
+        *caption = caption.chars().take(keep).collect();
+    }
+    caption.push('\n');
+    caption.push_str(line);
+}
+
+fn is_album_non_last(photo: bool, bundle: &Value) -> bool {
+    if !photo {
+        return false;
+    }
+    let has_layout = bundle
+        .get("groupLayoutId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_layout {
+        return false;
+    }
+    let Some(idx) = bundle.get("idInGroup").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(total) = bundle.get("totalItemInGroup").and_then(Value::as_u64) else {
+        return false;
+    };
+    total > 0_u64 && idx + 1_u64 < total
+}
+
+async fn attach_ralo_auto_delete_msg_at(
+    deletion: &Arc<crate::auto_delete::Scheduler>,
+    kind: &str,
+    thread_id: &str,
+    local_msg: Value,
+    resp: &mut Value,
+    at: f64,
+    ralo_mode: &str,
+) -> Result<(), String> {
+    if !at.is_finite() || at <= 0.0_f64 {
+        return Ok(());
+    }
+    if !local_msg.is_object() {
+        let detail = "Thiếu bản ghi tin nhắn để đặt lịch tự xoá".to_owned();
+        mark_ralo_auto_delete_failed(resp, &detail);
+        return Err(detail);
+    }
+    let deletion = Arc::clone(deletion);
+    let k = kind.to_owned();
+    let t = thread_id.to_owned();
+    let mode = ralo_mode.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        deletion.add_for_own(&k, &t, local_msg, at, &mode, true)
+    })
+    .await
+    {
+        Ok(Ok(job)) => {
+            resp["ralo_auto_delete"] = job;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            mark_ralo_auto_delete_failed(resp, &e);
+            Err(e)
+        }
+        Err(e) => {
+            let detail = format!("Không thể chạy tác vụ ghi lịch tự xoá: {e}");
+            mark_ralo_auto_delete_failed(resp, &detail);
+            Err(detail)
+        }
+    }
+}
+
+async fn attach_ralo_auto_delete_at(
+    deletion: &Arc<crate::auto_delete::Scheduler>,
+    kind: &str,
+    thread_id: &str,
+    resp: &mut Value,
+    at: f64,
+    ralo_mode: &str,
+) -> Result<(), String> {
+    if !at.is_finite() || at <= 0.0_f64 {
+        return Ok(());
+    }
+    let local_msg = resp.get("message").cloned().unwrap_or(Value::Null);
+    attach_ralo_auto_delete_msg_at(deletion, kind, thread_id, local_msg, resp, at, ralo_mode).await
+}
+
+pub(super) async fn attach_ralo_auto_delete_msg(
+    deletion: &Arc<crate::auto_delete::Scheduler>,
+    kind: &str,
+    thread_id: &str,
+    local_msg: Value,
+    resp: &mut Value,
+    ralo_seconds: u64,
+    ralo_mode: &str,
+) -> Result<(), String> {
+    if ralo_seconds == 0 {
+        return Ok(());
+    }
+    let at = crate::auth::now() + ralo_seconds as f64;
+    attach_ralo_auto_delete_msg_at(deletion, kind, thread_id, local_msg, resp, at, ralo_mode).await
+}
+
+pub(super) async fn attach_ralo_auto_delete(
     deletion: &Arc<crate::auto_delete::Scheduler>,
     kind: &str,
     thread_id: &str,
     resp: &mut Value,
     ralo_seconds: u64,
     ralo_mode: &str,
-) {
+) -> Result<(), String> {
     if ralo_seconds == 0 {
-        return;
+        return Ok(());
     }
-    let Some(local_msg) = resp.get("message").filter(|v| v.is_object()).cloned() else {
-        return;
-    };
-    let deletion = Arc::clone(deletion);
-    let k = kind.to_owned();
-    let t = thread_id.to_owned();
-    let mode = ralo_mode.to_owned();
-    let at = crate::auth::now() + ralo_seconds as f64;
-    if let Ok(Ok(job)) = tokio::task::spawn_blocking(move || {
-        deletion.add_for_own(&k, &t, local_msg, at, &mode, true)
-    })
+    let local_msg = resp.get("message").cloned().unwrap_or(Value::Null);
+    attach_ralo_auto_delete_msg(
+        deletion,
+        kind,
+        thread_id,
+        local_msg,
+        resp,
+        ralo_seconds,
+        ralo_mode,
+    )
     .await
-    {
-        resp["ralo_auto_delete"] = job;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_pc_delete_time_note(
+    app: &App,
+    receive: &Arc<Receive>,
+    kind: &str,
+    thread_id: &str,
+    ttl: u64,
+    ralo_at: f64,
+    ralo_mode: &str,
+    note_text: String,
+) -> Value {
+    let outcome = receive
+        .chat
+        .send_text(kind, thread_id, &note_text, ttl, Vec::new(), None)
+        .await;
+    if let Some(err) = outcome.error {
+        eprintln!("[ralo_bao_gio_xoa] loi gui tin bao (PC) thread={thread_id}: {err}");
+        return json!({
+            "text": note_text,
+            "note_msg_id": Value::Null,
+            "job": Value::Null,
+            "error": err.to_string(),
+        });
+    }
+    let Some(part) = outcome.sent.into_iter().next() else {
+        eprintln!("[ralo_bao_gio_xoa] khong gui duoc tin bao (PC) thread={thread_id}");
+        return json!({
+            "text": note_text,
+            "note_msg_id": Value::Null,
+            "job": Value::Null,
+            "error": "khong_gui_duoc_tin_bao",
+        });
+    };
+    let (mut recorded, store_err) = record_full_outcome(
+        receive,
+        kind,
+        thread_id,
+        part.sent,
+        "text",
+        &part.text,
+        "",
+        0_u64,
+        ttl,
+        None,
+        &[],
+    )
+    .await;
+    let note_msg_id = recorded["message"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            recorded["message"]["client_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null);
+    let sched_res = attach_ralo_auto_delete_at(
+        &app.zalo.deletion,
+        kind,
+        thread_id,
+        &mut recorded,
+        ralo_at,
+        ralo_mode,
+    )
+    .await;
+    let mut out = json!({
+        "text": note_text,
+        "note_msg_id": note_msg_id,
+        "job": recorded.get("ralo_auto_delete").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(ref err) = store_err {
+        eprintln!("[ralo_bao_gio_xoa] loi luu tin bao (PC) thread={thread_id}: {err}");
+    }
+    if let Err(ref err) = sched_res {
+        eprintln!("[ralo_bao_gio_xoa] loi dat lich tin bao (PC) thread={thread_id}: {err}");
+        out["error"] = json!(RALO_SCHEDULE_FAILED_CODE);
+    } else if store_err.is_some() {
+        out["error"] = json!(STORAGE_FAILED_CODE);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_mobile_delete_time_note(
+    app: &App,
+    ingress: &crate::ingress::Ingress,
+    kind: &str,
+    canonical: &str,
+    to: i64,
+    ttl: u64,
+    ralo_at: f64,
+    ralo_mode: &str,
+    note_text: String,
+) -> Value {
+    let result = if kind == "group" {
+        app.zalo
+            .mobile
+            .send_text_group_ext(to, &note_text, &[], ttl, None, None)
+            .await
+    } else {
+        app.zalo
+            .mobile
+            .send_text_1to1_ext(to, &note_text, None, ttl, None)
+            .await
+    };
+    match result {
+        Ok((cid, ack)) => {
+            let mid = if ack.global_msg_id > 0_i64 && ack.global_msg_id != cid {
+                ack.global_msg_id.to_string()
+            } else {
+                String::new()
+            };
+            let mut raw = json!({
+                "msgId": &mid,
+                "globalMsgId": &mid,
+                "cliMsgId": cid.to_string(),
+                "uidFrom": ingress.own_uid(),
+                "idTo": canonical,
+                "ts": cid,
+                "msgType": "webchat",
+                "content": &note_text,
+            });
+            if ttl > 0_u64 {
+                raw["ttl"] = json!(ttl);
+            }
+            let fallback_id = if !mid.is_empty() {
+                json!(mid)
+            } else {
+                json!(cid.to_string())
+            };
+            let recorded = mobile_record_with_recall(
+                app,
+                ingress,
+                kind,
+                canonical,
+                raw,
+                cid,
+                &mid,
+                ack.global_msg_id,
+                0_u64,
+                Some(ralo_at),
+                ralo_mode,
+            )
+            .await;
+            let note_msg_id = recorded["message"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    recorded["message"]["client_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|s| json!(s))
+                .unwrap_or(fallback_id);
+            let mut out = json!({
+                "text": note_text,
+                "note_msg_id": note_msg_id,
+                "job": recorded.get("ralo_auto_delete").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(err) = recorded
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                eprintln!("[ralo_bao_gio_xoa] loi ghi/dat lich tin bao (DT) thread={canonical}: {err}");
+                out["error"] = json!(err);
+            }
+            out
+        }
+        Err(err) => {
+            eprintln!("[ralo_bao_gio_xoa] loi gui tin bao (DT) thread={canonical}: {err}");
+            json!({
+                "text": note_text,
+                "note_msg_id": Value::Null,
+                "job": Value::Null,
+                "error": err.to_string(),
+            })
+        }
     }
 }
 pub(super) fn text<'a>(body:&'a Value,key:&str)->Result<&'a str,Response> {
@@ -118,10 +725,11 @@ pub(super) async fn record(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,mes
     record_with_ttl(receive,kind,id,sent,message_kind,text,filename,0).await
 }
 pub(super) async fn record_with_ttl(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,ttl:u64)->Result<Value,Response> {
-    record_full(receive,kind,id,sent,message_kind,text,filename,0,ttl,None,&[]).await
-}
-async fn record_with_recall(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,recall_after:u64,ttl:u64)->Result<Value,Response> {
-    record_full(receive,kind,id,sent,message_kind,text,filename,recall_after,ttl,None,&[]).await
+    let (value, store_err) = record_full_outcome(receive,kind,id,sent,message_kind,text,filename,0,ttl,None,&[]).await;
+    if store_err.is_some() {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, STORAGE_FAILED_CODE));
+    }
+    Ok(value)
 }
 /// Như Zalo gửi cho bên NHẬN (raw.content.params): ảnh gửi theo album phải giữ vị trí album trong bản ghi tự gửi, không thì
 /// giao diện bên GỬI hiện từng ảnh rời (đo 27/11: 3 ảnh go2rtc HA gửi — bên nhận có group_layout_id, bên gửi raw chỉ 4 khoá).
@@ -131,7 +739,8 @@ fn album_params(bundle:&Value)->Option<Value>{
 }
 /// `mentions`: đúng danh sách đã gửi lên Zalo (mentionInfo) — bản ghi tự gửi phải mang như tin nhận (ingress `mentions`), không thì giao diện
 /// không tô màu/không bấm được @Tên trong tin của mình (chủ máy 29/11: «tôi đánh mới cũng bị»).
-async fn record_full(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,recall_after:u64,ttl:u64,content:Option<Value>,mentions:&[Value])->Result<Value,Response> {
+#[allow(clippy::too_many_arguments)]
+async fn record_full_outcome(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_kind:&str,text:&str,filename:&str,recall_after:u64,ttl:u64,content:Option<Value>,mentions:&[Value])->(Value,Option<String>) {
     let mid=crate::store::first(&sent.data,&["msgId","msgID","messageId","globalMsgId"]);
     let mut local=json!({"id":mid,"client_id":sent.client_id.to_string(),"sender_id":receive.chat.own(),"sender_name":"Tôi","text":text,
         "time":crate::auth::now() as u64,"kind":message_kind,"direction":"out","is_self":true,"file_name":filename,"file_url":sent.file_url.clone().map_or(Value::Null,|u|json!(u)),
@@ -141,12 +750,19 @@ async fn record_full(receive:&Arc<Receive>,kind:&str,id:&str,sent:Sent,message_k
     if let Some(content)=content { local["raw"]["content"]=content; }
     if !mentions.is_empty() { local["mentions"]=json!(mentions); local["raw"]["mentions"]=json!(mentions); }
     let store=receive.ingress.store.clone();let k=kind.to_owned();let t=id.to_owned();let m=local.clone();
-    if !matches!(tokio::task::spawn_blocking(move ||store.record(&k,&t,&m)).await,Ok(Ok(_))){return Err(error(StatusCode::SERVICE_UNAVAILABLE,"da_gui_nhung_khong_luu_duoc_tin"));}
-    receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":"message","thread_type":kind,"thread_id":id,"msg":local,"stranger":false,"received_at":crate::auth::now()}));
+    let store_err = match tokio::task::spawn_blocking(move ||store.record(&k,&t,&m)).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if store_err.is_none() {
+        receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":"message","thread_type":kind,"thread_id":id,"msg":local,"stranger":false,"received_at":crate::auth::now()}));
+    }
     let recall_at=if recall_after>0 {
         receive.recall.add(kind,id,&mid,&sent.client_id.to_string(),recall_after)
     } else { None };
-    Ok(json!({"ok":true,"data":sent.data,"message":local,"recall_at":recall_at}))
+    let out = json!({"ok":true,"data":sent.data,"message":local,"recall_at":recall_at});
+    (out, store_err)
 }
 fn render_rich_text(raw_msg_in:&str,body:&Value)->Result<(String,Option<Vec<Value>>,bool),Response> {
     let fmt_in=match text(body,"format"){Ok(v)=>v.trim().to_lowercase(),Err(e)=>return Err(e)};
@@ -192,13 +808,51 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     let kind=match kind(&body){Ok(v)=>v,Err(e)=>return e};
     let raw_msg_in=match text(&body,"message"){Ok(v)=>v,Err(e)=>return e};
     let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds,ralo_mode)=match parse_ralo_auto_delete(&body){Ok(v)=>v,Err(e)=>return e};
-    let (message,styles_vec,ai_used)=match render_rich_text(raw_msg_in,&body){Ok(v)=>v,Err(e)=>return e};
-    let styles=styles_vec.map(Value::Array);
-    let (explicit,had_explicit_ttl)=match explicit_ttl(&body){Ok(v)=>v,Err(e)=>return e};
-    let ttl=if explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
-    let mentions=if kind=="group"{match chat::mentions(&message,&body["mentions"]){Ok(v)=>v,Err(e)=>return bad(e)}}else{Vec::new()};
-    if message.encode_utf16().count()>chat::SEND_TEXT_MAX_CHARS{return bad("tin_vuot_150000_ky_tu");}
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
+    let (mut message, styles_vec, ai_used) = match render_rich_text(raw_msg_in, &body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let styles = styles_vec.map(Value::Array);
+    let (explicit, ttl_explicit) = match explicit_ttl_given(&body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let had_explicit_ttl = explicit > 0;
+    let ttl = if ttl_explicit || explicit > 0 {
+        explicit
+    } else {
+        receive.chat.conversation_ttl(&id).await
+    };   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let mentions = if kind == "group" {
+        match chat::mentions(&message, &body["mentions"]) {
+            Ok(v) => v,
+            Err(e) => return bad(e),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut inline_notice: Option<String> = None;
+    if ralo.notify_time
+        && let Some(at) = ralo_at
+    {
+        let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+        message.push('\n');
+        message.push_str(&line);
+        inline_notice = Some(line);
+    }
+    if message.encode_utf16().count() > chat::SEND_TEXT_MAX_CHARS {
+        return bad("tin_vuot_150000_ky_tu");
+    }
     let outcome=receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await;
     let total=outcome.total;
     let sent_count=outcome.sent.len();
@@ -206,26 +860,64 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     // đoạn đã tới Zalo được lưu ngay cả khi đoạn sau lỗi (RALO-TRIEN-KHAI-2-4).
     let mut saved:Vec<Value>=Vec::new();
     let mut last:Option<Value>=None;
+    let mut storage_err:Option<String>=None;
+    let mut schedule_err:Option<String>=None;
     for part in outcome.sent {
-        match record_full(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,ttl,None,&part.mentions).await {
-            Ok(mut value)=>{
-                attach_ralo_auto_delete(&app.zalo.deletion,kind,&id,&mut value,ralo_seconds,&ralo_mode).await;
-                saved.push(value["message"].clone());
-                last=Some(value);
-            },
-            Err(e)=>return e,
+        let (mut value, st_err) = record_full_outcome(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,ttl,None,&part.mentions).await;
+        if storage_err.is_none() {
+            storage_err = st_err;
         }
+        if let Some(at) = ralo_at {
+            match attach_ralo_auto_delete_at(&app.zalo.deletion, kind, &id, &mut value, at, &ralo.mode).await {
+                Ok(()) => {
+                    value["ralo_auto_delete_status"] = json!("scheduled");
+                }
+                Err(err) => {
+                    if schedule_err.is_none() {
+                        schedule_err = Some(err);
+                    }
+                }
+            }
+        }
+        saved.push(value["message"].clone());
+        last=Some(value);
     }
     match outcome.error {
         None=>match last {
-            Some(mut value)=>{value["ai_style"]=json!(ai_used);if total>1{value["parts"]=json!(total);}Json(value).into_response()},
+            Some(mut value)=>{
+                value["ai_style"]=json!(ai_used);
+                if total>1{value["parts"]=json!(total);}
+                if let Some(line) = inline_notice {
+                    value["ralo_bao_gio_xoa"] = json!({
+                        "text": line,
+                        "note_msg_id": Value::Null,
+                        "job": Value::Null,
+                    });
+                }
+                finalize_send_storage_and_schedule(
+                    &mut value,
+                    storage_err.as_deref(),
+                    ralo.seconds,
+                    schedule_err.as_deref(),
+                );
+                send_json_response(value)
+            },
             None=>bad("message rong"),
         },
         Some(e)=>if saved.is_empty() {upstream_for_ttl(e,had_explicit_ttl)} else {
             // Đã gửi được một phần: trả lỗi kèm bản ghi các đoạn đã lưu + phần chưa gửi,
             // để phía gọi retry chỉ gửi phần còn lại, không gửi trùng đoạn đã tới Zalo.
             let status=if matches!(e,chat::Error::LoggedOut){StatusCode::UNAUTHORIZED}else{StatusCode::BAD_GATEWAY};
-            (status,Json(json!({"error":e.to_string(),"partial":true,"sent":saved,"sent_parts":sent_count,"parts":total,"remaining":chat::unsent_text(&message,sent_count),"ai_style":ai_used}))).into_response()
+            let mut payload=json!({"error":e.to_string(),"partial":true,"sent":saved,"sent_parts":sent_count,"parts":total,"remaining":chat::unsent_text(&message,sent_count),"ai_style":ai_used});
+            if let Some(err)=storage_err {
+                payload["storage_status"]=json!("failed");
+                payload["storage_error"]=json!(err);
+            }
+            if let Some(err)=schedule_err {
+                payload["ralo_auto_delete_status"]=json!("failed");
+                payload["ralo_auto_delete_error"]=json!(err);
+            }
+            (status,Json(payload)).into_response()
         },
     }
 }
@@ -240,18 +932,73 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
     if link.is_empty(){return bad("link rong");}
     for key in ["message","title","desc","thumbnail","thumb"]{if let Err(e)=text(&body,key){return e;}}
     let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds,ralo_mode)=match parse_ralo_auto_delete(&body){Ok(v)=>v,Err(e)=>return e};
-    let (explicit,had_explicit_ttl)=match explicit_ttl(&body){Ok(v)=>v,Err(e)=>return e};
-    let ttl=if explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
-    match receive.chat.send_link(kind,&id,&body,ttl).await {
-        Ok(sent)=>{let message=text(&body,"message").unwrap();
-            match record_with_recall(&receive,kind,&id,sent,"text",if message.is_empty(){link}else{message},"",recall_after,ttl).await {
-                Ok(mut value)=>{
-                    attach_ralo_auto_delete(&app.zalo.deletion,kind,&id,&mut value,ralo_seconds,&ralo_mode).await;
-                    Json(value).into_response()
-                },
-                Err(e)=>e
-            }},
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
+    let (explicit,ttl_explicit)=match explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
+    let had_explicit_ttl=explicit>0;
+    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let raw_message = text(&body, "message").unwrap();
+    let raw_desc = text(&body, "desc").unwrap();
+    let has_message = !raw_message.trim().is_empty();
+    let has_desc = !raw_desc.trim().is_empty();
+    let mut link_body = body.clone();
+    let mut notice = SingleSendNotice::None;
+    if ralo.notify_time
+        && let Some(at) = ralo_at
+    {
+        if has_message {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            link_body["message"] = json!(format!("{}\n{}", raw_message.trim(), line));
+            notice = SingleSendNotice::Inline(line);
+        } else if has_desc {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            link_body["desc"] = json!(format!("{}\n{}", raw_desc.trim(), line));
+            notice = SingleSendNotice::Inline(line);
+        } else {
+            notice = SingleSendNotice::Followup {
+                now_secs: ralo_now as i64,
+                ttl,
+            };
+        }
+    }
+    match receive.chat.send_link(kind, &id, &link_body, ttl).await {
+        Ok(sent) => {
+            let effective_msg = link_body["message"].as_str().unwrap_or("");
+            let (value, store_err) = record_full_outcome(
+                &receive,
+                kind,
+                &id,
+                sent,
+                "text",
+                if effective_msg.is_empty() { link } else { effective_msg },
+                "",
+                recall_after,
+                ttl,
+                None,
+                &[],
+            )
+            .await;
+            finalize_single_send(
+                &app,
+                &receive,
+                kind,
+                &id,
+                value,
+                store_err,
+                ralo_at,
+                &ralo.mode,
+                notice,
+            )
+            .await
+        }
         Err(e)=>upstream_for_ttl(e,had_explicit_ttl),
     }
 }
@@ -266,9 +1013,19 @@ pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>
     if contact_id.is_empty(){return bad("contact_id rong");}
     for key in ["name","avatar","qr_code_url","oa_short_link","g_contact_id"]{if let Err(e)=text(&body,key){return e;}}
     let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds,ralo_mode)=match parse_ralo_auto_delete(&body){Ok(v)=>v,Err(e)=>return e};
-    let (explicit,had_explicit_ttl)=match explicit_ttl(&body){Ok(v)=>v,Err(e)=>return e};
-    let ttl=if explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
+    let (explicit,ttl_explicit)=match explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
+    let had_explicit_ttl=explicit>0;
+    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
     let name=text(&body,"name").unwrap().trim();
     let avatar=text(&body,"avatar").unwrap().trim();
     let qr=text(&body,"qr_code_url").unwrap().trim();
@@ -280,13 +1037,27 @@ pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>
             // (đúng lỗi chính tả PC), description: JSON {qrCodeUrl}, params: userId, thumb, title}.
             let title=if name.is_empty(){contact_id}else{name};
             let content=json!({"action":"recommened.user","description":json!({"qrCodeUrl":qr}).to_string(),"params":contact_id,"thumb":avatar,"title":title});
-            match record_full(&receive,kind,&id,sent,"contact",title,"",recall_after,ttl,Some(content),&[]).await {
-                Ok(mut value)=>{
-                    attach_ralo_auto_delete(&app.zalo.deletion,kind,&id,&mut value,ralo_seconds,&ralo_mode).await;
-                    Json(value).into_response()
-                },
-                Err(e)=>e
-            }
+            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,"contact",title,"",recall_after,ttl,Some(content),&[]).await;
+            let notice = if ralo.notify_time {
+                SingleSendNotice::Followup {
+                    now_secs: ralo_now as i64,
+                    ttl,
+                }
+            } else {
+                SingleSendNotice::None
+            };
+            finalize_single_send(
+                &app,
+                &receive,
+                kind,
+                &id,
+                value,
+                store_err,
+                ralo_at,
+                &ralo.mode,
+                notice,
+            )
+            .await
         },
         Err(e)=>upstream_for_ttl(e,had_explicit_ttl),
     }
@@ -310,7 +1081,16 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
     let attachment=match super::attachment::read(request).await{Ok(v)=>v,Err(e)=>return e};
     let input=json!(attachment.fields);let kind=match kind(&input){Ok(v)=>v,Err(e)=>return e};
     let recall_after=match recall::parse_after(input.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds,ralo_mode)=match parse_ralo_auto_delete(&input){Ok(v)=>v,Err(e)=>return e};
+    let ralo = match parse_ralo_auto_delete_spec(&input) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
     let Some(file)=attachment.files.get("file")else{return bad("thieu file (field 'file')")};
     if file.filename.trim().is_empty(){return bad("dinh kem: thieu ten file");}
     if file.data.is_empty(){return bad("file rong (0 byte)");}
@@ -336,7 +1116,8 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
     if photo&&(width==0||height==0){let size=crate::zalo::image_size::image_size(&file.data);width=size.0 as u64;height=size.1 as u64;}
     let thumb=attachment.files.get("thumb").filter(|p|crate::zalo::image_size::format(&p.data)==Some("jpg"));
     if thumb.is_some_and(|p|p.data.len()>super::attachment::MAX_PHOTO){return bad("anh qua lon (>25MB)");}
-    let (explicit,had_explicit_ttl)=match explicit_ttl(&input){Ok(v)=>v,Err(e)=>return e};
+    let (explicit,ttl_explicit)=match explicit_ttl_given(&input){Ok(v)=>v,Err(e)=>return e};
+    let had_explicit_ttl=explicit>0;
     let mut duration=number("duration");
     let mut probed_thumb=None;
     if video&&(width==0||height==0||duration==0||thumb.is_none()){
@@ -348,8 +1129,8 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
         if width==0{width=size("width");} if height==0{height=size("height");} if duration==0{duration=size("duration");}
         if thumb.is_none(){probed_thumb=thumb_bytes;}
     }
-    let ttl=if explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
-    let caption=text(&input,"desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
+    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
+    let mut caption=text(&input,"desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
     // zca-js/apis/sendMessage.js:282 gửi mentionInfo là chuỗi JSON cùng desc của ảnh nhóm.
     // Áp dụng cấu trúc này vào đường sendpt sẵn có của Ralo; cần chủ máy kiểm tra trên điện thoại.
     // pos/len tính theo UTF-16 của desc đã trim (cùng cách JS đếm).
@@ -358,6 +1139,23 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
         if let Some(raw)=attachment.fields.get("mentions").filter(|v|!v.trim().is_empty()){
             let list=match serde_json::from_str::<Value>(raw){Ok(v)=>v,Err(_)=>return bad("mentions phai la JSON danh sach")};
             sent_mentions=match chat::mentions(&caption,&list){Ok(v)=>v,Err(e)=>return bad(e)};
+        }
+    }
+    let album_non_last = is_album_non_last(photo, &params);
+    let mut notice = SingleSendNotice::None;
+    if ralo.notify_time
+        && !album_non_last
+        && let Some(at) = ralo_at
+    {
+        if (photo || video) && !caption.is_empty() {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            append_inline_notice_capped(&mut caption, &line, 4000_usize);
+            notice = SingleSendNotice::Inline(line);
+        } else {
+            notice = SingleSendNotice::Followup {
+                now_secs: ralo_now as i64,
+                ttl,
+            };
         }
     }
     let result=if photo {
@@ -374,13 +1172,19 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
             let canonical_id=if mid.is_empty(){sent.client_id.to_string()}else{mid.clone()};
             let url=sent.file_url.as_deref().unwrap_or("");
             let _ = receive.file_inbox.save(kind, &id, &canonical_id, url, &file.data);
-            match record_full(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,ttl,album,&sent_mentions).await{
-                Ok(mut v)=>{
-                    attach_ralo_auto_delete(&app.zalo.deletion,kind,&id,&mut v,ralo_seconds,&ralo_mode).await;
-                    Json(v).into_response()
-                },
-                Err(e)=>e
-            }
+            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,ttl,album,&sent_mentions).await;
+            finalize_single_send(
+                &app,
+                &receive,
+                kind,
+                &id,
+                value,
+                store_err,
+                ralo_at,
+                &ralo.mode,
+                notice,
+            )
+            .await
         },
         Err(e)=>upstream_for_ttl(e,had_explicit_ttl),
     }
@@ -393,21 +1197,49 @@ pub(super) async fn sendvoice(State(app):State<Arc<App>>,Path(id):Path<String>,r
     let mut attachment=match super::attachment::read(request).await{Ok(v)=>v,Err(e)=>return e};
     let input=json!(attachment.fields);let kind=match kind(&input){Ok(v)=>v,Err(e)=>return e};
     let recall_after=match recall::parse_after(input.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds,ralo_mode)=match parse_ralo_auto_delete(&input){Ok(v)=>v,Err(e)=>return e};
+    let ralo = match parse_ralo_auto_delete_spec(&input) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
     let Some(file)=attachment.files.remove("file")else{return bad("thieu file (field 'file')")};
     if file.filename.trim().is_empty(){return bad("dinh kem: thieu ten file");}
     if file.data.is_empty(){return bad("file rong (0 byte)");}
-    let (explicit,had_explicit_ttl)=match explicit_ttl(&input){Ok(v)=>v,Err(e)=>return e};
+    let (explicit,ttl_explicit)=match explicit_ttl_given(&input){Ok(v)=>v,Err(e)=>return e};
+    let had_explicit_ttl=explicit>0;
     let (aac,converted)=match crate::zalo::voice::ensure_aac(file.data,receive.valid.clone()).await {
         Ok(result)=>result,Err(e)=>return error(StatusCode::BAD_GATEWAY,&format!("khong_chuyen_duoc_sang_aac: {e}")),
     };
-    let ttl=if explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
+    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
     match receive.chat.send_voice(kind,&id,&aac,ttl).await {
-        Ok((sent,url))=>match record_with_recall(&receive,kind,&id,sent,"voice","voice.aac","voice.aac",recall_after,ttl).await {
-            Ok(mut value)=>{
-                attach_ralo_auto_delete(&app.zalo.deletion,kind,&id,&mut value,ralo_seconds,&ralo_mode).await;
-                value["voice_url"]=json!(url);value["converted_to_aac"]=json!(converted);value["note"]=json!("AAC-LC mono 16 kHz ADTS; asyncfile/upload, file_done, forward msgType=3.");Json(value).into_response()
-            },Err(e)=>e,
+        Ok((sent,url))=>{
+            let (mut value, store_err) = record_full_outcome(&receive,kind,&id,sent,"voice","voice.aac","voice.aac",recall_after,ttl,None,&[]).await;
+            value["voice_url"]=json!(url);value["converted_to_aac"]=json!(converted);value["note"]=json!("AAC-LC mono 16 kHz ADTS; asyncfile/upload, file_done, forward msgType=3.");
+            let notice = if ralo.notify_time {
+                SingleSendNotice::Followup {
+                    now_secs: ralo_now as i64,
+                    ttl,
+                }
+            } else {
+                SingleSendNotice::None
+            };
+            finalize_single_send(
+                &app,
+                &receive,
+                kind,
+                &id,
+                value,
+                store_err,
+                ralo_at,
+                &ralo.mode,
+                notice,
+            )
+            .await
         },Err(e)=>upstream_for_ttl(e,had_explicit_ttl),
     }
 }
@@ -442,11 +1274,19 @@ async fn mobile_record_with_recall(
     mid: &str,
     global_msg_id: i64,
     recall_after: u64,
-    ralo_seconds: u64,
+    ralo_at: Option<f64>,
     ralo_mode: &str,
-) -> Result<Value, Response> {
+) -> Value {
     let id_map = app.zalo.mobile.id_map();
     let session_uid = app.zalo.mobile.session_snapshot().map(|s| s.uid).unwrap_or(0);
+    if global_msg_id > 0
+        && raw
+            .get("globalMsgId")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        raw["globalMsgId"] = json!(global_msg_id.to_string());
+    }
     crate::mobile::id_map::canonicalize_mentions_and_quote(
         &mut raw,
         &id_map,
@@ -456,10 +1296,28 @@ async fn mobile_record_with_recall(
     let is_group = kind == "group";
     let key = if is_group { "groupMsgs" } else { "msgs" };
     let data = json!({ key: [raw] });
-    let normalized = crate::ingress::messages(&data, ingress.own_uid()).into_iter().next();
-    if ingress.handle_from(data, "mobile").await.is_err() {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "da_gui_nhung_khong_luu_duoc_tin"));
-    }
+    let normalized = crate::ingress::messages(&data, ingress.own_uid())
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            json!({
+                "id": mid,
+                "client_id": cid.to_string(),
+                "sender_id": ingress.own_uid(),
+                "sender_name": "Tôi",
+                "text": "",
+                "time": crate::auth::now() as u64,
+                "kind": "text",
+                "direction": "out",
+                "is_self": true,
+                "raw": data[key][0].clone(),
+            })
+        });
+    let store_err = ingress
+        .handle_from(data, "mobile")
+        .await
+        .err()
+        .map(|e| e.to_string());
     let recall_at = if recall_after > 0 {
         let recall_mid = if !mid.is_empty() {
             mid.to_owned()
@@ -490,19 +1348,36 @@ async fn mobile_record_with_recall(
         "client_id": cid.to_string(),
         "recall_at": recall_at
     });
-    if ralo_seconds > 0 {
-        attach_ralo_auto_delete(
+    let valid_at = ralo_at.filter(|at| at.is_finite() && *at > 0.0_f64);
+    let has_ralo = valid_at.is_some();
+    let schedule_err = if let Some(at) = valid_at {
+        match attach_ralo_auto_delete_at(
             &app.zalo.deletion,
             kind,
             canonical,
             &mut out,
-            ralo_seconds,
+            at,
             ralo_mode,
         )
-        .await;
-        app.zalo.start_mobile_local_workers();
-    }
-    Ok(out)
+        .await
+        {
+            Ok(()) => {
+                out["ralo_auto_delete_status"] = json!("scheduled");
+                app.zalo.start_mobile_local_workers();
+                None
+            }
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
+    finalize_send_storage_and_schedule(
+        &mut out,
+        store_err.as_deref(),
+        if has_ralo { 1_u64 } else { 0_u64 },
+        schedule_err.as_deref(),
+    );
+    out
 }
 
 struct ParsedMobileQuote {
@@ -688,6 +1563,22 @@ fn resolve_mobile_target(app: &App, is_group: bool, raw_id: &str) -> Result<(Str
     let id_map = app.zalo.mobile.id_map();
     let wire = id_map.wire_mobile_id(id_kind, raw_id);
     if crate::mobile::id_map::is_pc_id(&wire) {
+        if !is_group {
+            let trimmed = raw_id.trim();
+            let book = app.zalo.local_contact_book();
+            let any_s2m = app.zalo.send2me_id_any();
+            if !trimmed.is_empty() && (book.is_send2me(trimmed) || any_s2m == trimmed) {
+                let s2m_wire = app
+                    .zalo
+                    .mobile
+                    .session_snapshot()
+                    .map(|s| s.send_to_me_id)
+                    .filter(|&v| v > 0_i64 && v <= i64::from(u32::MAX))
+                    .unwrap_or(crate::mobile::constants::DEFAULT_SEND_TO_ME_ID);
+                let canonical = id_map.canonical_id(id_kind, trimmed);
+                return Ok((canonical, s2m_wire));
+            }
+        }
         return Err(error(StatusCode::CONFLICT, "chua_anh_xa_id_dien_thoai"));
     }
     let canonical = id_map.canonical_id(id_kind, raw_id);
@@ -740,10 +1631,8 @@ pub(in crate::rest) fn resolve_mobile_conv_ttl(
         return ttl;
     }
     let kind_str = if is_group { "group" } else { "user" };
-    if let Ok(Some(conv_ttl)) = ingress.store.get_conversation_ttl(kind_str, canonical)
-        && conv_ttl > 0_i64
-    {
-        return conv_ttl as u64;
+    if let Ok(Some(conv_ttl)) = ingress.store.get_conversation_ttl(kind_str, canonical) {
+        return conv_ttl.max(0_i64) as u64;
     }
     let id_kind = if is_group {
         crate::mobile::id_map::IdKind::Group
@@ -754,9 +1643,8 @@ pub(in crate::rest) fn resolve_mobile_conv_ttl(
     if !wire.is_empty()
         && wire != canonical
         && let Ok(Some(conv_ttl)) = ingress.store.get_conversation_ttl(kind_str, &wire)
-        && conv_ttl > 0_i64
     {
-        return conv_ttl as u64;
+        return conv_ttl.max(0_i64) as u64;
     }
     ttl
 }
@@ -774,8 +1662,14 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
     }
     let raw_msg_in=match text(&body,"message"){Ok(v)=>v,Err(e)=>return e};
     let recall_after=match recall::parse_after(body.get("recall_after")){Ok(v)=>v,Err(e)=>return bad(e)};
-    let (ralo_seconds, ralo_mode) = match parse_ralo_auto_delete(&body) { Ok(v) => v, Err(e) => return e };
-    let (message,styles,ai_used)=match render_rich_text(raw_msg_in,&body){Ok(v)=>v,Err(e)=>return e};
+    let ralo = match parse_ralo_auto_delete_spec(&body) { Ok(v) => v, Err(e) => return e };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
+    let (mut message, styles, ai_used) = match render_rich_text(raw_msg_in, &body) { Ok(v) => v, Err(e) => return e };
     if message.encode_utf16().count()>chat::SEND_TEXT_MAX_CHARS{return bad("tin_vuot_150000_ky_tu");}
     let ttl_arg = match explicit_ttl_given(&body) { Ok(v) => v, Err(e) => return e };
     let parsed_quote = if let Some(q_val) = body.get("quote").filter(|v| !v.is_null() && *v != false) {
@@ -799,12 +1693,26 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
     } else {
         Vec::new()
     };
+    let mut inline_notice: Option<String> = None;
+    if ralo.notify_time
+        && let Some(at) = ralo_at
+    {
+        let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+        message.push('\n');
+        message.push_str(&line);
+        if message.encode_utf16().count() > chat::SEND_TEXT_MAX_CHARS {
+            return bad("tin_vuot_150000_ky_tu");
+        }
+        inline_notice = Some(line);
+    }
     let ingress=match app.zalo.mobile.configure_chat(&app.zalo.dir,app.zalo.hooks.clone()){Ok(v)=>v,Err(_)=>return error(StatusCode::UNAUTHORIZED,"chua_dang_nhap")};
     let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let chunks = chat::split_text(&message);
     let total = chunks.len();
     let mut saved: Vec<Value> = Vec::new();
     let mut last: Option<Value> = None;
+    let mut storage_err: Option<String> = None;
+    let mut schedule_err: Option<String> = None;
     let mut send_error: Option<crate::mobile::login::MobileError> = None;
 
     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -855,6 +1763,7 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                 };
                 let mut raw = json!({
                     "msgId": &mid,
+                    "globalMsgId": &mid,
                     "cliMsgId": cid.to_string(),
                     "uidFrom": ingress.own_uid(),
                     "idTo": &canonical,
@@ -876,7 +1785,7 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                 if let Some(tp) = text_props_json.as_ref() {
                     raw["propertyExt"] = json!(tp);
                 }
-                match mobile_record_with_recall(
+                let value = mobile_record_with_recall(
                     app,
                     &ingress,
                     kind,
@@ -886,17 +1795,22 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                     &mid,
                     ack.global_msg_id,
                     recall_after,
-                    ralo_seconds,
-                    &ralo_mode,
+                    ralo_at,
+                    &ralo.mode,
                 )
-                .await
+                .await;
+                if storage_err.is_none()
+                    && let Some(err) = value.get("storage_error").and_then(Value::as_str)
                 {
-                    Ok(value) => {
-                        saved.push(value["message"].clone());
-                        last = Some(value);
-                    }
-                    Err(resp) => return resp,
+                    storage_err = Some(err.to_owned());
                 }
+                if schedule_err.is_none()
+                    && let Some(err) = value.get("ralo_auto_delete_error").and_then(Value::as_str)
+                {
+                    schedule_err = Some(err.to_owned());
+                }
+                saved.push(value["message"].clone());
+                last = Some(value);
             }
             Err(e) => {
                 send_error = Some(e);
@@ -912,7 +1826,20 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                 if total > 1 {
                     value["parts"] = json!(total);
                 }
-                Json(value).into_response()
+                if let Some(line) = inline_notice {
+                    value["ralo_bao_gio_xoa"] = json!({
+                        "text": line,
+                        "note_msg_id": Value::Null,
+                        "job": Value::Null,
+                    });
+                }
+                finalize_send_storage_and_schedule(
+                    &mut value,
+                    storage_err.as_deref(),
+                    if ralo.seconds > 0_u64 { ralo.seconds } else { 0_u64 },
+                    schedule_err.as_deref(),
+                );
+                send_json_response(value)
             }
             None => bad("message rong"),
         },
@@ -925,19 +1852,24 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                 } else {
                     StatusCode::BAD_GATEWAY
                 };
-                (
-                    status,
-                    Json(json!({
-                        "error": e.to_string(),
-                        "partial": true,
-                        "sent": saved,
-                        "sent_parts": saved.len(),
-                        "parts": total,
-                        "remaining": chat::unsent_text(&message, saved.len()),
-                        "ai_style": ai_used
-                    })),
-                )
-                    .into_response()
+                let mut payload = json!({
+                    "error": e.to_string(),
+                    "partial": true,
+                    "sent": saved,
+                    "sent_parts": saved.len(),
+                    "parts": total,
+                    "remaining": chat::unsent_text(&message, saved.len()),
+                    "ai_style": ai_used
+                });
+                if let Some(err) = storage_err {
+                    payload["storage_status"] = json!("failed");
+                    payload["storage_error"] = json!(err);
+                }
+                if let Some(err) = schedule_err {
+                    payload["ralo_auto_delete_status"] = json!("failed");
+                    payload["ralo_auto_delete_error"] = json!(err);
+                }
+                (status, Json(payload)).into_response()
             }
         }
     }
@@ -958,7 +1890,13 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
         Err(e) => return e,
     };
     let recall_after = match recall::parse_after(input.get("recall_after")) { Ok(v) => v, Err(e) => return bad(e) };
-    let (ralo_seconds, ralo_mode) = match parse_ralo_auto_delete(&input) { Ok(v) => v, Err(e) => return e };
+    let ralo = match parse_ralo_auto_delete_spec(&input) { Ok(v) => v, Err(e) => return e };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
     let Some(file) = attachment.files.get("file") else { return bad("thieu file (field 'file')"); };
     if file.filename.trim().is_empty() { return bad("dinh kem: thieu ten file"); }
     if file.data.is_empty() { return bad("file rong (0 byte)"); }
@@ -1010,7 +1948,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
     }
     let ttl_arg = match explicit_ttl_given(&input) { Ok(v) => v, Err(e) => return e };
     let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
-    let caption = text(&input, "desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
+    let mut caption = text(&input, "desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
     let mut sent_mentions: Vec<Value> = Vec::new();
     if photo && is_group {
         if let Some(raw) = attachment.fields.get("mentions").filter(|v| !v.trim().is_empty()) {
@@ -1020,6 +1958,21 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                 Err(e) => return e,
             };
             sent_mentions = match chat::mentions(&caption, &mapped_list) { Ok(v) => v, Err(e) => return bad(e) };
+        }
+    }
+    let album_non_last = is_album_non_last(photo, &bundle);
+    let mut inline_notice: Option<String> = None;
+    let mut need_followup = false;
+    if ralo.notify_time
+        && !album_non_last
+        && let Some(at) = ralo_at
+    {
+        if (photo || video) && !caption.is_empty() {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            append_inline_notice_capped(&mut caption, &line, 4000_usize);
+            inline_notice = Some(line);
+        } else {
+            need_followup = true;
         }
     }
     let gl_arg = if bundle.as_object().is_some_and(|m| !m.is_empty()) { Some(&bundle) } else { None };
@@ -1209,7 +2162,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
             });
             if ttl > 0 { raw["ttl"] = json!(ttl); }
             if !sent_mentions.is_empty() { raw["mentions"] = json!(sent_mentions); }
-            match mobile_record_with_recall(
+            let mut value = mobile_record_with_recall(
                 app,
                 &ingress,
                 kind,
@@ -1219,14 +2172,39 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                 &mid,
                 ack.global_msg_id,
                 recall_after,
-                ralo_seconds,
-                &ralo_mode,
+                ralo_at,
+                &ralo.mode,
             )
-            .await
+            .await;
+            if let Some(line) = inline_notice {
+                value["ralo_bao_gio_xoa"] = json!({
+                    "text": line,
+                    "note_msg_id": Value::Null,
+                    "job": Value::Null,
+                });
+            } else if need_followup
+                && let Some(at) = ralo_at
+                && value.get("ralo_auto_delete_status").and_then(Value::as_str) != Some("failed")
             {
-                Ok(value) => Json(value).into_response(),
-                Err(resp) => resp,
+                let note_text = format_followup_delete_notice(
+                    &app.zalo.dir,
+                    ralo_now as i64,
+                    at as i64,
+                );
+                value["ralo_bao_gio_xoa"] = send_mobile_delete_time_note(
+                    app,
+                    &ingress,
+                    kind,
+                    &canonical,
+                    tid,
+                    ttl,
+                    at,
+                    &ralo.mode,
+                    note_text,
+                )
+                .await;
             }
+            send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
     }
@@ -1247,7 +2225,13 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
         Err(e) => return e,
     };
     let recall_after = match recall::parse_after(input.get("recall_after")) { Ok(v) => v, Err(e) => return bad(e) };
-    let (ralo_seconds, ralo_mode) = match parse_ralo_auto_delete(&input) { Ok(v) => v, Err(e) => return e };
+    let ralo = match parse_ralo_auto_delete_spec(&input) { Ok(v) => v, Err(e) => return e };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
     let Some(file) = attachment.files.remove("file") else { return bad("thieu file (field 'file')"); };
     if file.filename.trim().is_empty() { return bad("dinh kem: thieu ten file"); }
     if file.data.is_empty() { return bad("file rong (0 byte)"); }
@@ -1289,7 +2273,7 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
                 "content": {"title": "voice.aac", "href": &uploaded.url, "params": {"m4a": m4a, "fileSize": aac.len()}},
             });
             if ttl > 0 { raw["ttl"] = json!(ttl); }
-            match mobile_record_with_recall(
+            let mut value = mobile_record_with_recall(
                 app,
                 &ingress,
                 kind,
@@ -1299,18 +2283,35 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
                 &mid,
                 ack.global_msg_id,
                 recall_after,
-                ralo_seconds,
-                &ralo_mode,
+                ralo_at,
+                &ralo.mode,
             )
-            .await
+            .await;
+            value["voice_url"] = json!(uploaded.url);
+            value["converted_to_aac"] = json!(converted);
+            if ralo.notify_time
+                && let Some(at) = ralo_at
+                && value.get("ralo_auto_delete_status").and_then(Value::as_str) != Some("failed")
             {
-                Ok(mut value) => {
-                    value["voice_url"] = json!(uploaded.url);
-                    value["converted_to_aac"] = json!(converted);
-                    Json(value).into_response()
-                }
-                Err(resp) => resp,
+                let note_text = format_followup_delete_notice(
+                    &app.zalo.dir,
+                    ralo_now as i64,
+                    at as i64,
+                );
+                value["ralo_bao_gio_xoa"] = send_mobile_delete_time_note(
+                    app,
+                    &ingress,
+                    kind,
+                    &canonical,
+                    tid,
+                    ttl,
+                    at,
+                    &ralo.mode,
+                    note_text,
+                )
+                .await;
             }
+            send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
     }
@@ -1349,9 +2350,15 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
         Ok(v) => v,
         Err(e) => return bad(e),
     };
-    let (ralo_seconds, ralo_mode) = match parse_ralo_auto_delete(&body) {
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
         Ok(v) => v,
         Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
     };
     let ttl_arg = match explicit_ttl_given(&body) {
         Ok(v) => v,
@@ -1375,10 +2382,40 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
     } else {
         text(&body, "thumb").unwrap_or("").trim()
     };
+    let mut message_owned = message.to_owned();
+    let mut desc_owned = desc.to_owned();
+    let has_message = !message.is_empty() && message != "sendBubbleMessage";
+    let has_desc = !desc.is_empty() && desc != "sendBubbleMessage";
+    let mut inline_notice: Option<String> = None;
+    let mut need_followup = false;
+    if ralo.notify_time
+        && let Some(at) = ralo_at
+    {
+        if has_message {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            message_owned = format!("{message}\n{line}");
+            inline_notice = Some(line);
+        } else if has_desc {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            desc_owned = format!("{desc}\n{line}");
+            inline_notice = Some(line);
+        } else {
+            need_followup = true;
+        }
+    }
     match app
         .zalo
         .mobile
-        .send_link(is_group, tid, &normalized_link, title, desc, thumb, message, ttl)
+        .send_link(
+            is_group,
+            tid,
+            &normalized_link,
+            title,
+            &desc_owned,
+            thumb,
+            &message_owned,
+            ttl,
+        )
         .await
     {
         Ok((cid, ack)) => {
@@ -1399,10 +2436,10 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
             } else {
                 domain.as_str()
             };
-            let eff_desc = if !desc.is_empty() && desc != "sendBubbleMessage" {
-                desc
-            } else if !message.is_empty() && message != "sendBubbleMessage" {
-                message
+            let eff_desc = if !desc_owned.is_empty() && desc_owned != "sendBubbleMessage" {
+                desc_owned.as_str()
+            } else if !message_owned.is_empty() && message_owned != "sendBubbleMessage" {
+                message_owned.as_str()
             } else {
                 domain.as_str()
             };
@@ -1424,7 +2461,7 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
             if ttl > 0 {
                 raw["ttl"] = json!(ttl);
             }
-            match mobile_record_with_recall(
+            let mut value = mobile_record_with_recall(
                 app,
                 &ingress,
                 kind,
@@ -1434,14 +2471,39 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
                 &mid,
                 ack.global_msg_id,
                 recall_after,
-                ralo_seconds,
-                &ralo_mode,
+                ralo_at,
+                &ralo.mode,
             )
-            .await
+            .await;
+            if let Some(line) = inline_notice {
+                value["ralo_bao_gio_xoa"] = json!({
+                    "text": line,
+                    "note_msg_id": Value::Null,
+                    "job": Value::Null,
+                });
+            } else if need_followup
+                && let Some(at) = ralo_at
+                && value.get("ralo_auto_delete_status").and_then(Value::as_str) != Some("failed")
             {
-                Ok(value) => Json(value).into_response(),
-                Err(resp) => resp,
+                let note_text = format_followup_delete_notice(
+                    &app.zalo.dir,
+                    ralo_now as i64,
+                    at as i64,
+                );
+                value["ralo_bao_gio_xoa"] = send_mobile_delete_time_note(
+                    app,
+                    &ingress,
+                    kind,
+                    &canonical,
+                    tid,
+                    ttl,
+                    at,
+                    &ralo.mode,
+                    note_text,
+                )
+                .await;
             }
+            send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
     }
@@ -1476,9 +2538,15 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
         Ok(v) => v,
         Err(e) => return bad(e),
     };
-    let (ralo_seconds, ralo_mode) = match parse_ralo_auto_delete(&body) {
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
         Ok(v) => v,
         Err(e) => return e,
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
     };
     let ttl_arg = match explicit_ttl_given(&body) {
         Ok(v) => v,
@@ -1546,7 +2614,7 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
             if ttl > 0 {
                 raw["ttl"] = json!(ttl);
             }
-            match mobile_record_with_recall(
+            let mut value = mobile_record_with_recall(
                 app,
                 &ingress,
                 kind,
@@ -1556,14 +2624,33 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
                 &mid,
                 ack.global_msg_id,
                 recall_after,
-                ralo_seconds,
-                &ralo_mode,
+                ralo_at,
+                &ralo.mode,
             )
-            .await
+            .await;
+            if ralo.notify_time
+                && let Some(at) = ralo_at
+                && value.get("ralo_auto_delete_status").and_then(Value::as_str) != Some("failed")
             {
-                Ok(value) => Json(value).into_response(),
-                Err(resp) => resp,
+                let note_text = format_followup_delete_notice(
+                    &app.zalo.dir,
+                    ralo_now as i64,
+                    at as i64,
+                );
+                value["ralo_bao_gio_xoa"] = send_mobile_delete_time_note(
+                    app,
+                    &ingress,
+                    kind,
+                    &canonical,
+                    tid,
+                    ttl,
+                    at,
+                    &ralo.mode,
+                    note_text,
+                )
+                .await;
             }
+            send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
     }
@@ -2261,5 +3348,578 @@ mod mobile_send_parity_tests {
         assert_eq!(att["thumb"], "https://cdn.example/t.jpg");
 
         fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_send_text_and_file_schedule_auto_delete_when_store_write_fails() {
+        let root = Fixture::new();
+        let (_fake_http, _up_state, cfg_url) = spawn_mock_upload(vec![json!({
+            "error_code": 0,
+            "data": {
+                "normalUrl": "https://cdn.zdn.vn/clip.mp4",
+                "thumbUrl": "https://cdn.zdn.vn/poster.jpg"
+            }
+        })])
+        .await;
+        let replies = vec![
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+        ];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let mut session = session_with_fake_socket_and_http(100, port, None, &[]);
+        session.service_hosts.insert("upload_config".into(), cfg_url);
+        seed_mobile_account(&root, session);
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let (c_ok, _, r_ok) = send(
+            &app,
+            "POST",
+            "/api/thread/42/send",
+            &cookie,
+            json!({"message": "mobile binhthuong"}).to_string(),
+        )
+        .await;
+        assert_eq!(c_ok, 200, "{r_ok}");
+        assert_eq!(r_ok["ok"], true, "{r_ok}");
+
+        {
+            let conn = rusqlite::Connection::open(root.0.join("messages.db")).unwrap();
+            conn.execute(
+                "CREATE TRIGGER fail_messages_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                [],
+            )
+            .unwrap();
+        }
+
+        let (c_txt, _, r_txt) = send(
+            &app,
+            "POST",
+            "/api/thread/42/send",
+            &cookie,
+            json!({
+                "message": "mobile text loi kho",
+                "ralo_tu_xoa_sau": "60s",
+                "ralo_che_do": "thu_hoi"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_txt, 503, "{r_txt}");
+        assert_eq!(r_txt["ok"], false, "{r_txt}");
+        assert_eq!(r_txt["sent"], true, "{r_txt}");
+        assert_eq!(r_txt["error"], super::STORAGE_FAILED_CODE, "{r_txt}");
+        assert_eq!(r_txt["status"], super::STORAGE_FAILED_CODE, "{r_txt}");
+        assert_eq!(r_txt["storage_status"], "failed", "{r_txt}");
+        assert!(
+            r_txt["storage_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{r_txt}"
+        );
+        assert_eq!(r_txt["ralo_auto_delete_status"], "scheduled", "{r_txt}");
+        assert_eq!(r_txt["ralo_auto_delete"]["status"], "pending", "{r_txt}");
+        assert_eq!(r_txt["ralo_auto_delete"]["mode"], "thu_hoi", "{r_txt}");
+        assert_eq!(r_txt["ralo_auto_delete"]["thread_id"], "42", "{r_txt}");
+        assert_eq!(
+            r_txt["ralo_auto_delete"]["message"]["client_id"],
+            r_txt["data"]["cliMsgId"],
+            "{r_txt}"
+        );
+
+        let thumb_jpg =
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+        let (c_vid, r_vid) = multipart_send(
+            &app,
+            &cookie,
+            "/api/thread/42/sendfile",
+            &[
+                ("kind", "video"),
+                ("width", "1280"),
+                ("height", "720"),
+                ("duration", "4500"),
+                ("desc", "Clip loi kho"),
+                ("ralo_tu_xoa_sau", "60s"),
+                ("ralo_che_do", "thu_hoi"),
+            ],
+            &[
+                ("file", "clip.mp4", "video/mp4", b"fake-mp4-data".as_slice()),
+                ("thumb", "poster.jpg", "image/jpeg", thumb_jpg.as_slice()),
+            ],
+        )
+        .await;
+        assert_eq!(c_vid, 503, "{r_vid}");
+        assert_eq!(r_vid["ok"], false, "{r_vid}");
+        assert_eq!(r_vid["sent"], true, "{r_vid}");
+        assert_eq!(r_vid["error"], super::STORAGE_FAILED_CODE, "{r_vid}");
+        assert_eq!(r_vid["status"], super::STORAGE_FAILED_CODE, "{r_vid}");
+        assert_eq!(r_vid["storage_status"], "failed", "{r_vid}");
+        assert!(
+            r_vid["storage_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{r_vid}"
+        );
+        assert_eq!(r_vid["ralo_auto_delete_status"], "scheduled", "{r_vid}");
+        assert_eq!(r_vid["ralo_auto_delete"]["status"], "pending", "{r_vid}");
+        assert_eq!(r_vid["ralo_auto_delete"]["mode"], "thu_hoi", "{r_vid}");
+        assert_eq!(r_vid["ralo_auto_delete"]["thread_id"], "42", "{r_vid}");
+        assert_eq!(r_vid["ralo_auto_delete"]["message"]["kind"], "video", "{r_vid}");
+        assert_eq!(
+            r_vid["ralo_auto_delete"]["message"]["client_id"],
+            r_vid["data"]["cliMsgId"],
+            "{r_vid}"
+        );
+
+        let (c_list, _, list) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+        assert_eq!(c_list, 200, "{list}");
+        assert_eq!(list["jobs"].as_array().unwrap().len(), 2, "{list}");
+
+        let ad_path = root.0.join("auto_delete.json");
+        if ad_path.exists() {
+            std::fs::remove_file(&ad_path).unwrap();
+        }
+        std::fs::create_dir_all(&ad_path).unwrap();
+
+        let (c_both, _, r_both) = send(
+            &app,
+            "POST",
+            "/api/thread/42/send",
+            &cookie,
+            json!({
+                "message": "mobile loi ca hai",
+                "ralo_tu_xoa_sau": "60s"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_both, 503, "{r_both}");
+        assert_eq!(r_both["ok"], false, "{r_both}");
+        assert_eq!(r_both["sent"], true, "{r_both}");
+        assert_eq!(r_both["error"], super::RALO_SCHEDULE_FAILED_CODE, "{r_both}");
+        assert_eq!(r_both["storage_status"], "failed", "{r_both}");
+        assert!(
+            r_both["storage_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{r_both}"
+        );
+        assert_eq!(r_both["ralo_auto_delete_status"], "failed", "{r_both}");
+        assert!(
+            r_both["ralo_auto_delete_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{r_both}"
+        );
+        assert!(
+            r_both["warning"]
+                .as_str()
+                .is_some_and(|s| s.contains("kho") && s.contains("lịch")),
+            "{r_both}"
+        );
+
+        assert_eq!(fake_sock.recorded.lock().unwrap().len(), 4);
+        fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_ralo_bao_gio_xoa_text_photo_album_noop_and_note_error() {
+        let root = Fixture::new();
+        let (_fake_http, _up_state, cfg_url) = spawn_mock_upload(vec![
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/p0.jpg",
+                    "thumbUrl": "https://cdn.example/p0_t.jpg"
+                }
+            }),
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/a0.jpg",
+                    "thumbUrl": "https://cdn.example/a0_t.jpg"
+                }
+            }),
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/a1.jpg",
+                    "thumbUrl": "https://cdn.example/a1_t.jpg"
+                }
+            }),
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/a2.jpg",
+                    "thumbUrl": "https://cdn.example/a2_t.jpg"
+                }
+            }),
+        ])
+        .await;
+        let replies = vec![
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::RawAck {
+                ret_code: 1_i32,
+                msg_type: 4_i8,
+                body: Vec::new(),
+            },
+        ];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100_i32, replies).await;
+        let mut session = session_with_fake_socket_and_http(100_i64, port, None, &[]);
+        let crypt_key = session.crypt_key.clone();
+        session.service_hosts.insert("upload_config".into(), cfg_url);
+        seed_mobile_account(&root, session);
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        // 1. Noop: bật ralo_bao_gio_xoa nhưng không hẹn ralo_tu_xoa_sau
+        let (c_noop, _, r_noop) = send(
+            &app,
+            "POST",
+            "/api/thread/42/send",
+            &cookie,
+            json!({"message": "Tin noop", "ralo_bao_gio_xoa": true}).to_string(),
+        )
+        .await;
+        assert_eq!(c_noop, 200_u16, "{r_noop}");
+        assert!(r_noop.get("ralo_auto_delete").is_none(), "{r_noop}");
+        assert!(r_noop.get("ralo_bao_gio_xoa").is_none(), "{r_noop}");
+
+        // 2. Tin chữ nhóm khác ngày (30h => có dd/MM)
+        let (c_txt, _, r_txt) = send(
+            &app,
+            "POST",
+            "/api/thread/900/send",
+            &cookie,
+            json!({
+                "type": "group",
+                "message": "Tin nhom 30h",
+                "ralo_tu_xoa_sau": "30h",
+                "ralo_bao_gio_xoa": true
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_txt, 200_u16, "{r_txt}");
+        assert_eq!(r_txt["ralo_auto_delete"]["mode"], "auto");
+        let txt_line = r_txt["ralo_bao_gio_xoa"]["text"]
+            .as_str()
+            .expect("ralo_bao_gio_xoa.text");
+        let txt_stamp = txt_line
+            .strip_prefix("🕒 Tự xoá lúc ")
+            .expect("tiền tố dòng giờ nội tuyến");
+        assert!(txt_stamp.contains('/'), "30h phải có dd/MM: {txt_line}");
+        assert!(r_txt["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+        assert!(r_txt["ralo_bao_gio_xoa"]["job"].is_null());
+
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(640_u32.to_be_bytes());
+        png.extend(360_u32.to_be_bytes());
+
+        // 3. Ảnh nhóm không chú thích => gửi kèm tin báo theo sau cùng `at` và `mode`
+        let (c_pic, r_pic) = multipart_send(
+            &app,
+            &cookie,
+            "/api/thread/900/sendfile",
+            &[
+                ("kind", "photo"),
+                ("type", "group"),
+                ("ralo_tu_xoa_sau", "45s"),
+                ("ralo_che_do", "hai_phia"),
+                ("ralo_bao_gio_xoa", "true"),
+            ],
+            &[("file", "anh.png", "image/png", &png)],
+        )
+        .await;
+        assert_eq!(c_pic, 200_u16, "{r_pic}");
+        assert_eq!(r_pic["ralo_auto_delete"]["mode"], "hai_phia");
+        let pic_note = &r_pic["ralo_bao_gio_xoa"];
+        let pic_note_text = pic_note["text"].as_str().unwrap();
+        assert!(pic_note_text.starts_with("🕒 Tin trên tự xoá lúc "), "{pic_note}");
+        assert!(pic_note["note_msg_id"].as_str().is_some_and(|s| !s.is_empty()), "{pic_note}");
+        assert_eq!(pic_note["job"]["mode"], "hai_phia");
+        assert_eq!(pic_note["job"]["strategy_preview"]["strategy"], "xoa_moi_nguoi");
+        assert_eq!(pic_note["job"]["at"], r_pic["ralo_auto_delete"]["at"]);
+
+        // 4. Album 3 ảnh nhóm => 4 khung socket (3 ảnh + 1 tin báo sau ảnh cuối)
+        let frames_before_album = fake_sock.recorded.lock().unwrap().len();
+        let mut album_last_resp = Value::Null;
+        for idx in 0_u64..3_u64 {
+            let idx_str = idx.to_string();
+            let (ca, ra) = multipart_send(
+                &app,
+                &cookie,
+                "/api/thread/900/sendfile",
+                &[
+                    ("kind", "photo"),
+                    ("type", "group"),
+                    ("groupLayoutId", "998877"),
+                    ("totalItemInGroup", "3"),
+                    ("isGroupLayout", "1"),
+                    ("idInGroup", &idx_str),
+                    ("ralo_tu_xoa_sau", "60s"),
+                    ("ralo_che_do", "thu_hoi"),
+                    ("ralo_bao_gio_xoa", "1"),
+                ],
+                &[("file", "alb.png", "image/png", &png)],
+            )
+            .await;
+            assert_eq!(ca, 200_u16, "idx={idx} resp={ra}");
+            assert_eq!(ra["ralo_auto_delete"]["mode"], "thu_hoi");
+            if idx < 2_u64 {
+                assert!(ra.get("ralo_bao_gio_xoa").is_none(), "idx={idx} resp={ra}");
+            } else {
+                album_last_resp = ra;
+            }
+        }
+        let frames_after_album = fake_sock.recorded.lock().unwrap().len();
+        assert_eq!(frames_after_album - frames_before_album, 4_usize);
+        assert!(
+            album_last_resp["ralo_bao_gio_xoa"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("🕒 Tin trên tự xoá lúc ")
+        );
+        assert!(
+            album_last_resp["ralo_bao_gio_xoa"]["note_msg_id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(album_last_resp["ralo_bao_gio_xoa"]["job"]["mode"], "thu_hoi");
+        assert_eq!(
+            album_last_resp["ralo_bao_gio_xoa"]["job"]["at"],
+            album_last_resp["ralo_auto_delete"]["at"]
+        );
+
+        // 5. Lỗi gửi tin báo trên mobile_sendcontact => phản hồi chính vẫn 200 và giữ ralo_auto_delete
+        let (c_cnt, _, r_cnt) = send(
+            &app,
+            "POST",
+            "/api/thread/900/sendcontact",
+            &cookie,
+            json!({
+                "type": "group",
+                "contact_id": "200002",
+                "name": "Ban B",
+                "ralo_tu_xoa_sau": "45s",
+                "ralo_bao_gio_xoa": true
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_cnt, 200_u16, "{r_cnt}");
+        assert_eq!(r_cnt["ralo_auto_delete"]["status"], "pending");
+        assert!(
+            r_cnt["ralo_bao_gio_xoa"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("🕒 Tin trên tự xoá lúc ")
+        );
+        assert!(r_cnt["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+        assert!(r_cnt["ralo_bao_gio_xoa"]["job"].is_null());
+        assert!(
+            r_cnt["ralo_bao_gio_xoa"]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 10_usize);
+
+        let f0 = &recorded[0];
+        let (_p0, after0) = parse_tlv_props(&f0.body, 3_usize, f0.body[2]);
+        let iv0: [u8; 16] = f0.body[after0 + 1_usize..after0 + 17_usize].try_into().unwrap();
+        let ct0_len = u16::from_le_bytes(
+            f0.body[after0 + 17_usize..after0 + 19_usize]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let pt0 = aes_cbc_decrypt(&crypt_key, &iv0, &f0.body[after0 + 19_usize..after0 + 19_usize + ct0_len]).unwrap();
+        assert_eq!(String::from_utf8(pt0).unwrap(), "Tin noop");
+
+        let f1 = &recorded[1];
+        assert_eq!((f1.cmd, f1.sub_cmd, f1.destination, f1.destination_type), (201_i16, 1_i8, 900_i32, 4_i8));
+        assert_eq!(
+            String::from_utf8(f1.body.clone()).unwrap(),
+            format!("Tin nhom 30h\n{txt_line}")
+        );
+
+        let f3 = &recorded[3];
+        assert_eq!((f3.cmd, f3.sub_cmd, f3.destination, f3.destination_type), (201_i16, 1_i8, 900_i32, 4_i8));
+        assert_eq!(String::from_utf8(f3.body.clone()).unwrap(), pic_note_text);
+
+        let f7 = &recorded[7];
+        assert_eq!((f7.cmd, f7.sub_cmd, f7.destination, f7.destination_type), (201_i16, 1_i8, 900_i32, 4_i8));
+        assert_eq!(
+            String::from_utf8(f7.body.clone()).unwrap(),
+            album_last_resp["ralo_bao_gio_xoa"]["text"].as_str().unwrap()
+        );
+
+        fake_sock.peer.abort();
+    }
+}
+
+#[cfg(test)]
+mod ralo_delete_time_tests {
+    use serde_json::{Value, json};
+
+    use super::{
+        format_delete_time_with_offset, is_album_non_last, parse_ralo_auto_delete_spec,
+        parse_ralo_bao_gio_xoa, parse_tz_env_offset_min,
+    };
+
+    #[test]
+    fn parse_ralo_bao_gio_xoa_accepts_bool_one_and_strings() {
+        assert!(!parse_ralo_bao_gio_xoa(&json!({})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": Value::Null})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": false})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": 0_i64})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": 2_i64})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": "false"})));
+        assert!(!parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": "0"})));
+
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": true})));
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": 1_i64})));
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": 1_u64})));
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": "true"})));
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": " TRUE "})));
+        assert!(parse_ralo_bao_gio_xoa(&json!({"ralo_bao_gio_xoa": " 1 "})));
+    }
+
+    #[test]
+    fn parse_ralo_auto_delete_requires_positive_duration_for_notify_time() {
+        let noop = parse_ralo_auto_delete_spec(&json!({"ralo_bao_gio_xoa": true})).unwrap();
+        assert_eq!(noop.seconds, 0_u64);
+        assert_eq!(noop.mode, "auto");
+        assert!(!noop.notify_time);
+
+        let zero = parse_ralo_auto_delete_spec(&json!({"ralo_tu_xoa_sau": 0_u64, "ralo_bao_gio_xoa": true})).unwrap();
+        assert_eq!(zero.seconds, 0_u64);
+        assert!(!zero.notify_time);
+
+        let active = parse_ralo_auto_delete_spec(&json!({
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_che_do": "phia_toi",
+            "ralo_bao_gio_xoa": "1"
+        }))
+        .unwrap();
+        assert_eq!(active.seconds, 45_u64);
+        assert_eq!(active.mode, "phia_toi");
+        assert!(active.notify_time);
+
+        assert!(parse_ralo_auto_delete_spec(&json!({"ralo_tu_xoa_sau": "bad", "ralo_bao_gio_xoa": true})).is_err());
+        assert!(parse_ralo_auto_delete_spec(&json!({"ralo_tu_xoa_sau": "45s", "ralo_che_do": "sai", "ralo_bao_gio_xoa": true})).is_err());
+    }
+
+    #[test]
+    fn parse_tz_env_offset_min_handles_names_and_offsets() {
+        for name in ["UTC", "GMT", "Etc/UTC", "Etc/GMT", "Z", "UTC0", "GMT0"] {
+            assert_eq!(parse_tz_env_offset_min(name), Some(0_i32), "{name}");
+        }
+        for name in [
+            "Asia/Ho_Chi_Minh",
+            "Asia/Saigon",
+            "Asia/Bangkok",
+            "Asia/Jakarta",
+            "Asia/Phnom_Penh",
+            "Asia/Vientiane",
+        ] {
+            assert_eq!(parse_tz_env_offset_min(name), Some(420_i32), "{name}");
+        }
+        for name in [
+            "Asia/Singapore",
+            "Asia/Shanghai",
+            "Asia/Hong_Kong",
+            "Asia/Taipei",
+            "Asia/Manila",
+        ] {
+            assert_eq!(parse_tz_env_offset_min(name), Some(480_i32), "{name}");
+        }
+        for name in ["Asia/Tokyo", "Asia/Seoul"] {
+            assert_eq!(parse_tz_env_offset_min(name), Some(540_i32), "{name}");
+        }
+
+        assert_eq!(parse_tz_env_offset_min("+07:00"), Some(420_i32));
+        assert_eq!(parse_tz_env_offset_min("+7"), Some(420_i32));
+        assert_eq!(parse_tz_env_offset_min("UTC+7"), Some(420_i32));
+        assert_eq!(parse_tz_env_offset_min("GMT+07:00"), Some(420_i32));
+        assert_eq!(parse_tz_env_offset_min("-05:30"), Some(-330_i32));
+        assert_eq!(parse_tz_env_offset_min("UTC-5"), Some(-300_i32));
+        assert_eq!(parse_tz_env_offset_min("-12:00"), Some(-720_i32));
+        assert_eq!(parse_tz_env_offset_min("+14:00"), Some(840_i32));
+
+        for bad in ["", "Invalid/Zone", "+15", "+14:01", "-12:01", "+07:60", "+07:5"] {
+            assert_eq!(parse_tz_env_offset_min(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn format_delete_time_with_offset_handles_same_day_midnight_new_year_and_timezones() {
+        // 2026-05-10 03:15:00 UTC => 10:15:00 +07:00
+        let ts_day = 1_778_382_900_i64;
+        assert_eq!(format_delete_time_with_offset(ts_day, ts_day + 45_i64, 420_i32), "10:15");
+        assert_eq!(format_delete_time_with_offset(ts_day, ts_day + 300_i64, 420_i32), "10:20");
+        assert_eq!(format_delete_time_with_offset(ts_day, ts_day + 108_000_i64, 420_i32), "16:15 11/05");
+
+        // 2026-05-10 16:50:00 UTC => 23:50:00 +07:00; +30m => 00:20 11/05
+        let ts_midnight = 1_778_431_800_i64;
+        assert_eq!(
+            format_delete_time_with_offset(ts_midnight, ts_midnight + 1_800_i64, 420_i32),
+            "00:20 11/05"
+        );
+        assert_eq!(
+            format_delete_time_with_offset(ts_midnight, ts_midnight + 1_800_i64, 0_i32),
+            "17:20"
+        );
+        assert_eq!(
+            format_delete_time_with_offset(ts_midnight, ts_midnight + 1_800_i64, 540_i32),
+            "02:20"
+        );
+        assert_eq!(
+            format_delete_time_with_offset(ts_midnight, ts_midnight + 1_800_i64, -300_i32),
+            "12:20"
+        );
+
+        // 2026-12-31 16:45:00 UTC => 23:45:00 +07:00; +30m => 00:15 01/01
+        let ts_nye = 1_798_735_500_i64;
+        assert_eq!(
+            format_delete_time_with_offset(ts_nye, ts_nye + 1_800_i64, 420_i32),
+            "00:15 01/01"
+        );
+        assert_eq!(
+            format_delete_time_with_offset(ts_nye, ts_nye + 1_800_i64, 0_i32),
+            "17:15"
+        );
+    }
+
+    #[test]
+    fn is_album_non_last_only_suppresses_non_last_photos() {
+        assert!(!is_album_non_last(
+            false,
+            &json!({"groupLayoutId": "g1", "idInGroup": 0_u64, "totalItemInGroup": 3_u64})
+        ));
+        assert!(!is_album_non_last(true, &json!({})));
+        assert!(is_album_non_last(
+            true,
+            &json!({"groupLayoutId": "g1", "idInGroup": 0_u64, "totalItemInGroup": 3_u64})
+        ));
+        assert!(is_album_non_last(
+            true,
+            &json!({"groupLayoutId": "g1", "idInGroup": 1_u64, "totalItemInGroup": 3_u64})
+        ));
+        assert!(!is_album_non_last(
+            true,
+            &json!({"groupLayoutId": "g1", "idInGroup": 2_u64, "totalItemInGroup": 3_u64})
+        ));
     }
 }

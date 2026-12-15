@@ -94,7 +94,7 @@ function createMockServer(opts = {}) {
     state.fetchCalls.push({ method, url: urlStr, body: parsedBody, keepalive: Boolean(init.keepalive) });
     state.inFlight++;
     try {
-      const urlObj = new URL(urlStr, "https://192.0.2.10:8095");
+      const urlObj = new URL(urlStr, "https://192.0.2.200:8095");
       const pathname = urlObj.pathname;
       if (pathname === "/api/app/status") return jsonRes(200, { logged_in: true, desktop: "" });
       if (pathname === "/api/privacy/status") return jsonRes(200, { enabled: false, unlocked: true });
@@ -395,10 +395,10 @@ function createPageVm({ storage = {}, server, location = {}, isSecureContext = t
   };
 
   const loc = Object.assign({
-    origin: "https://192.0.2.10:8095",
-    host: "192.0.2.10:8095",
+    origin: "https://192.0.2.200:8095",
+    host: "192.0.2.200:8095",
     pathname: "/",
-    href: "https://192.0.2.10:8095/",
+    href: "https://192.0.2.200:8095/",
     search: "",
     hash: "",
   }, location);
@@ -491,7 +491,7 @@ test("1. normalizePublicDomain chấp nhận miền hợp lệ, chuẩn hoá ch�
     "ralo.example.net?a=1",
     "ralo.example.net#frag",
     "user@ralo.example.net",
-    "192.0.2.10",
+    "192.0.2.200",
     "127.0.0.1",
     "localhost",
     "-bad.example.com",
@@ -529,7 +529,7 @@ test("2. openCallWindow & buildCallWindowUrl: có ten_mien_cong_khai dùng https
   assert.equal(win1.sent.length, 2);
   assert.deepEqual(
     win1.sent.map((m) => m.targetOrigin),
-    ["https://192.0.2.10:8095", "https://ralo.example.net"],
+    ["https://192.0.2.200:8095", "https://ralo.example.net"],
   );
   for (const m of win1.sent) assert.notEqual(m.targetOrigin, "*");
 
@@ -573,19 +573,19 @@ test("3. buildExportUrl & setNotifyPref ưu tiên https://<ten_mien_cong_khai> v
     server,
     isSecureContext: false,
     location: {
-      origin: "http://192.0.2.10:8095",
-      host: "192.0.2.10:8095",
+      origin: "http://192.0.2.200:8095",
+      host: "192.0.2.200:8095",
       pathname: "/",
       search: "?account=root-111",
       hash: "#/user/peer1",
-      href: "http://192.0.2.10:8095/?account=root-111#/user/peer1",
+      href: "http://192.0.2.200:8095/?account=root-111#/user/peer1",
     },
   });
   await page.ready();
 
   // buildExportUrl khi có tên miền công khai
   const exportWithPub = page.hooks.buildExportUrl({ type: "user", id: "peer1" }, { format: "html" });
-  const parsedPub = new URL(exportWithPub, "http://192.0.2.10:8095");
+  const parsedPub = new URL(exportWithPub, "http://192.0.2.200:8095");
   assert.equal(parsedPub.searchParams.get("origin"), "https://ralo.example.net");
 
   // setNotifyPref khi isSecureContext=false và có tên miền công khai
@@ -593,17 +593,17 @@ test("3. buildExportUrl & setNotifyPref ưu tiên https://<ten_mien_cong_khai> v
   assert.equal(okWithPub, false);
   const toastWithPub = page.byId.get("toast").textContent;
   assert.ok(toastWithPub.includes("https://ralo.example.net/?account=root-111#/user/peer1"), toastWithPub);
-  assert.ok(!toastWithPub.includes("192.0.2.10"), toastWithPub);
+  assert.ok(!toastWithPub.includes("192.0.2.200"), toastWithPub);
 
   // Xoá tên miền công khai => giữ origin/host đang mở như cũ
   page.hooks.S.publicDomain = "";
   const exportFallback = page.hooks.buildExportUrl({ type: "user", id: "peer1" }, { format: "html" });
-  const parsedFallback = new URL(exportFallback, "http://192.0.2.10:8095");
-  assert.equal(parsedFallback.searchParams.get("origin"), "http://192.0.2.10:8095");
+  const parsedFallback = new URL(exportFallback, "http://192.0.2.200:8095");
+  assert.equal(parsedFallback.searchParams.get("origin"), "http://192.0.2.200:8095");
 
   await page.hooks.setNotifyPref(true);
   const toastFallback = page.byId.get("toast").textContent;
-  assert.ok(toastFallback.includes("https://192.0.2.10:8095/?account=root-111#/user/peer1"), toastFallback);
+  assert.ok(toastFallback.includes("https://192.0.2.200:8095/?account=root-111#/user/peer1"), toastFallback);
 });
 
 test("4. Giao diện setUi(), validate, lưu bền qua tải lại trang, giữ qua Look.set(), xoá rỗng, chặn non-admin và đổi tài khoản", async () => {

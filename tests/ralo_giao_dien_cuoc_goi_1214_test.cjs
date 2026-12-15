@@ -840,7 +840,7 @@ describe("ralo-giao-dien-cuoc-goi-1214 comprehensive call flows", () => {
   it("2. Incoming voice call (HA auto-answered vs manual Nghe) & incoming video call", async () => {
     // 2a. HA auto-answered incoming voice call (status already answered)
     const haVoice = {
-      call_id: "301", thread_id: "u1", peer: "Lê Văn Thử", type: "user", direction: "in",
+      call_id: "301", thread_id: "u1", peer: "Nguyễn Thử", type: "user", direction: "in",
       status: "answered", answered_at: 999, media: { settling: false, counters: { rtp_rx: 4, rtp_tx: 4 } },
     };
     const envHa = createSharedHarness({ activeCall: haVoice });
@@ -852,7 +852,7 @@ describe("ralo-giao-dien-cuoc-goi-1214 comprehensive call flows", () => {
     assert.equal(envHa.mainHook.S.cm.initialAuto, true);
 
     // 2b. Manual Nghe on Ralo (incoming voice -> modal -> Nghe -> sets initialAuto = false)
-    const inVoice = { call_id: "302", thread_id: "u1", peer: "Lê Văn Thử", type: "user", direction: "in", status: "incoming", started_at: 995 };
+    const inVoice = { call_id: "302", thread_id: "u1", peer: "Nguyễn Thử", type: "user", direction: "in", status: "incoming", started_at: 995 };
     const envMan = createSharedHarness({ activeCall: inVoice });
     await flush();
     await envMan.mainHook.loadCalls();
@@ -885,7 +885,7 @@ describe("ralo-giao-dien-cuoc-goi-1214 comprehensive call flows", () => {
   it("3. Video upgrade shows Camera Picker (browser deviceId / HA / URL / off), remembers last pick, skips when initialAuto+HA cam, and starts browser cam only after accept", async () => {
     // 3a. Manual call (initialAuto=false) -> incoming video upgrade shows #vup-cam-dlg, saves to zalo-vup-cam, starts browser cam on accept
     const voiceIn = {
-      call_id: "401", thread_id: "u1", peer: "Lê Văn Thử", type: "user", direction: "in",
+      call_id: "401", thread_id: "u1", peer: "Nguyễn Thử", type: "user", direction: "in",
       status: "answered", answered_at: 990, media: { settling: false, counters: { rtp_rx: 3 } },
       diag: { video_upgrade: { direction: "in", status: "pending", at: 1000 } },
     };

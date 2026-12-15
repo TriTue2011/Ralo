@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS reads (thread_type TEXT NOT NULL, thread_id TEXT NOT 
  PRIMARY KEY (thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS left_groups (thread_id TEXT PRIMARY KEY, left_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS conversation_ttl(thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, ttl_ms INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(thread_type, thread_id));
+CREATE TABLE IF NOT EXISTS ralo_auto_delete_keep (thread_type TEXT NOT NULL, thread_id TEXT NOT NULL, keep INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(thread_type, thread_id));
 CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', thread_type TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', msg_id TEXT NOT NULL DEFAULT '', ts REAL NOT NULL DEFAULT 0, read_at REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_notifications_ts ON notifications (ts DESC);";
 
@@ -35,7 +36,8 @@ const MAX_MESSAGE: usize = 256 * 1024;
 const SEARCH_SCAN_BATCH: usize = 1000;
 const SEARCH_FETCH_BATCH: usize = 100;
 const TTL_CANDIDATE_SQL: &str = "(instr(raw_json, '\"ttl\"') > 0 OR instr(raw_json, '\"msgTtl\"') > 0)";
-const TTL_CANDIDATE_M_SQL: &str = "(instr(m.raw_json, '\"ttl\"') > 0 OR instr(m.raw_json, '\"msgTtl\"') > 0)";
+const HIDDEN_CANDIDATE_SQL: &str = "(instr(raw_json, '\"ttl\"') > 0 OR instr(raw_json, '\"msgTtl\"') > 0 OR instr(raw_json, '\"ralo_deleted_at\"') > 0 OR instr(raw_json, '\"ralo_deleted\"') > 0)";
+const HIDDEN_CANDIDATE_M_SQL: &str = "(instr(m.raw_json, '\"ttl\"') > 0 OR instr(m.raw_json, '\"msgTtl\"') > 0 OR instr(m.raw_json, '\"ralo_deleted_at\"') > 0 OR instr(m.raw_json, '\"ralo_deleted\"') > 0)";
 
 fn parse_positive_f64(v: Option<&Value>) -> Option<f64> {
     let n = match v? {
@@ -77,6 +79,128 @@ pub fn is_zalo_ttl_expired(msg: &Value, now: f64) -> bool {
         return false;
     };
     sent_sec + (ttl_ms / 1000.0) <= now
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredVisibility {
+    pub include_server_ttl: bool,
+    pub include_ralo_deleted: bool,
+}
+
+impl ExpiredVisibility {
+    pub fn from_bool(include_expired: bool) -> Self {
+        Self {
+            include_server_ttl: include_expired,
+            include_ralo_deleted: include_expired,
+        }
+    }
+
+    pub fn includes_all(self) -> bool {
+        self.include_server_ttl && self.include_ralo_deleted
+    }
+}
+
+pub fn is_ralo_auto_deleted(msg: &Value) -> bool {
+    msg["ralo_deleted"].as_bool() == Some(true)
+        || parse_positive_f64(msg.get("ralo_deleted_at")).is_some()
+}
+
+const ZALO_TTL_EXPIRED_POLICY_FILE: &str = "zalo_ttl_expired.json";
+pub const ZALO_TTL_PURGE_BATCH_SIZE: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZaloTtlExpiredPolicy {
+    Keep,
+    Delete,
+}
+
+impl ZaloTtlExpiredPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Delete => "delete",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep" => Some(Self::Keep),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZaloTtlPurgeReport {
+    pub messages_deleted: usize,
+    pub files_deleted: usize,
+    pub freed_bytes: u64,
+    pub batches: usize,
+}
+
+fn expired_attachment_cache_keys(
+    kind: &str,
+    thread: &str,
+    msg_id_col: &str,
+    global_msg_id_col: &str,
+    healed: &Value,
+) -> Vec<String> {
+    if !matches!(healed["kind"].as_str(), Some("file" | "photo" | "video" | "voice")) {
+        return Vec::new();
+    }
+    let ids: Vec<String> = [
+        msg_id_col.to_owned(),
+        global_msg_id_col.to_owned(),
+        text(&healed["id"]),
+        text(&healed["client_id"]),
+        text(&healed["raw"]["msgId"]),
+        text(&healed["raw"]["cliMsgId"]),
+        text(&healed["raw"]["cliMsgID"]),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    let urls: Vec<String> = [
+        healed["file_url"].as_str(),
+        healed["raw"]["content"]["href"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .map(str::to_owned)
+    .collect();
+    crate::zalo::file_inbox::attachment_cache_keys(kind, thread, &ids, &urls)
+}
+
+fn inspect_expired_ttl_row(
+    row: &rusqlite::Row<'_>,
+    uid: &str,
+    now: f64,
+) -> rusqlite::Result<(i64, Option<Vec<String>>)> {
+    let rowid: i64 = row.get(0)?;
+    let thread_type: String = row.get(1)?;
+    let thread_id: String = row.get(2)?;
+    let msg_id_col: String = row.get(3)?;
+    let global_msg_id_col: String = row.get(4)?;
+    let raw_json: String = row.get(5)?;
+    let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+        return Ok((rowid, None));
+    };
+    let healed = crate::ingress::heal(&val, uid);
+    if !is_zalo_ttl_expired(&healed, now) {
+        return Ok((rowid, None));
+    }
+    Ok((
+        rowid,
+        Some(expired_attachment_cache_keys(
+            &thread_type,
+            &thread_id,
+            &msg_id_col,
+            &global_msg_id_col,
+            &healed,
+        )),
+    ))
 }
 
 pub fn first(value: &Value, keys: &[&str]) -> String {
@@ -214,6 +338,73 @@ fn is_empty_collection_replaceable(old_val: &Value, new_val: &Value) -> bool {
             && new_val.as_object().is_some_and(|o| !o.is_empty()))
 }
 
+/// Parses a JSON object directly or from a JSON-encoded object string.
+fn parse_json_object(v: &Value) -> Option<(serde_json::Map<String, Value>, bool)> {
+    match v {
+        Value::Object(m) => Some((m.clone(), false)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.starts_with('{') {
+                return None;
+            }
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|parsed| match parsed {
+                    Value::Object(m) => Some((m, true)),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// Recursively merges missing or empty-collection keys from `new_val` into `old_val`.
+fn merge_nested_json_objects(old_val: &mut Value, new_val: &Value, depth: u8) -> bool {
+    if depth == 0_u8 {
+        return false;
+    }
+    let Some((mut old_map, was_string)) = parse_json_object(old_val) else {
+        return false;
+    };
+    let Some((new_map, _)) = parse_json_object(new_val) else {
+        return false;
+    };
+    let mut changed = false;
+    for (k, nv) in &new_map {
+        if is_missing_or_empty(Some(nv)) {
+            continue;
+        }
+        match old_map.get_mut(k) {
+            None => {
+                old_map.insert(k.clone(), nv.clone());
+                changed = true;
+            }
+            Some(ov)
+                if is_missing_or_empty(Some(ov))
+                    || is_empty_collection_replaceable(ov, nv) =>
+            {
+                *ov = nv.clone();
+                changed = true;
+            }
+            Some(ov) => {
+                if merge_nested_json_objects(ov, nv, depth - 1_u8) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        if was_string {
+            if let Ok(serialized) = serde_json::to_string(&Value::Object(old_map)) {
+                *old_val = Value::String(serialized);
+            }
+        } else {
+            *old_val = Value::Object(old_map);
+        }
+    }
+    changed
+}
+
 fn message_richness(v: &Value, sender_id: &str, own_uid: &str, own_uin: Option<&str>, raw_len: usize) -> (u32, usize) {
     let mut score: u32 = 0;
     if v["recalled"] == true {
@@ -320,7 +511,101 @@ fn has_enrichable_fields(message: &Value) -> bool {
                 .is_some_and(|s| !is_placeholder_sender_name(s)))
 }
 
+fn rebuild_merged_system_event(old_json: &mut Value, own: &str, book: Option<&ContactBook>) {
+    if old_json["kind"].as_str() != Some("system")
+        || !old_json["call_record"].is_null()
+        || !old_json["raw"].is_object()
+    {
+        return;
+    }
+    if let Some(b) = book {
+        crate::system_events::remember_event_member_profiles_from_raw(&old_json["raw"], b);
+    }
+    let mut raw_for_rebuild = old_json["raw"].clone();
+    let msg_type = first(&raw_for_rebuild, &["msgType", "type"]);
+    if msg_type.is_empty() {
+        return;
+    }
+    let preserved_actor = text(&old_json["system_event"]["actor_id"]);
+    let preserved_targets: Vec<String> = old_json["system_event"]["target_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "0")
+        .collect();
+
+    const ACTOR_KEYS: [&str; 5] = ["senderId", "sourceId", "actorId", "uidFrom", "fromU"];
+    let has_non_empty_actor = |obj: &Value| -> bool {
+        ACTOR_KEYS.iter().any(|k| {
+            let s = text(&obj[k]);
+            let t = s.trim();
+            !t.is_empty() && t != "0"
+        })
+    };
+    let parsed_content = raw_for_rebuild
+        .get("content")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let raw_has_actor = has_non_empty_actor(&raw_for_rebuild)
+        || raw_for_rebuild
+            .get("content")
+            .is_some_and(|c| c.is_object() && has_non_empty_actor(c))
+        || parsed_content
+            .as_ref()
+            .is_some_and(|c| c.is_object() && has_non_empty_actor(c));
+    let trimmed_actor = preserved_actor.trim();
+    if !raw_has_actor && !trimmed_actor.is_empty() && trimmed_actor != "0" {
+        raw_for_rebuild["senderId"] = json!(trimmed_actor);
+    }
+
+    if !preserved_targets.is_empty() && !crate::system_events::raw_has_group_targets(&raw_for_rebuild) {
+        if !raw_for_rebuild["content"].is_object() {
+            let parsed = raw_for_rebuild
+                .get("content")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            raw_for_rebuild["content"] = parsed;
+        }
+        raw_for_rebuild["content"]["updateMems"] = Value::Array(
+            preserved_targets
+                .iter()
+                .map(|id| json!({ "id": id }))
+                .collect(),
+        );
+    }
+
+    let content_val = raw_for_rebuild["content"].clone();
+    let group_thread_id_owned: Option<String> = (old_json["thread_type"].as_str() == Some("group"))
+        .then(|| old_json["thread_id"].as_str())
+        .flatten()
+        .map(str::to_owned);
+    if let Some(ev) = crate::system_events::normalize_system_event_with_thread(
+        &msg_type,
+        &raw_for_rebuild,
+        &content_val,
+        own,
+        book,
+        group_thread_id_owned.as_deref(),
+    ) {
+        old_json["text"] = json!(ev.text);
+        old_json["system_event"] = ev.meta;
+    }
+}
+
 fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
+    merge_duplicate_message_inner(old_json, message, "", None)
+}
+
+fn merge_duplicate_message_inner(
+    old_json: &mut Value,
+    message: &Value,
+    own: &str,
+    book: Option<&ContactBook>,
+) -> bool {
     if old_json["recalled"] == true {
         return false;
     }
@@ -329,6 +614,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     let has_sticker = message.get("sticker").is_some_and(Value::is_object);
     let new_content = message.get("raw").and_then(|r| r.get("content")).filter(|v| !v.is_null());
     let mut changed = false;
+    let mut sys_needs_rebuild = false;
     let old_has_media_url = !text(&old_json["file_url"]).is_empty() || !text(&old_json["thumb_url"]).is_empty();
     let mut got_media_url = false;
     if has_file_url && old_json.get("file_url").and_then(Value::as_str).unwrap_or("").is_empty() {
@@ -432,6 +718,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     }
 
     if let Some(raw_obj) = old_json.get_mut("raw").and_then(Value::as_object_mut) {
+        let mut raw_changed = false;
         if let Some(new_raw_mentions) = message
             .get("raw")
             .and_then(|r| r.get("mentions"))
@@ -439,18 +726,18 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
             && raw_obj.get("mentions").and_then(Value::as_array).is_none_or(Vec::is_empty)
         {
             raw_obj.insert("mentions".to_string(), new_raw_mentions.clone());
-            changed = true;
+            raw_changed = true;
         }
 
         if let Some(new_quote) = message.get("raw").and_then(|r| r.get("quote")).filter(|v| v.is_object()) {
             if raw_obj.get("quote").is_none_or(Value::is_null) {
                 raw_obj.insert("quote".to_string(), new_quote.clone());
-                changed = true;
+                raw_changed = true;
             } else if let Some(new_q_obj) = new_quote.as_object()
                 && let Some(old_q_obj) = raw_obj.get_mut("quote").and_then(Value::as_object_mut)
                 && merge_missing_keys(old_q_obj, new_q_obj, None)
             {
-                changed = true;
+                raw_changed = true;
             }
         }
 
@@ -532,7 +819,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                         "simpleInfos",
                     ];
                     if merge_missing_keys(old_c_obj, new_c_obj, Some(CONTENT_KEYS)) {
-                        changed = true;
+                        raw_changed = true;
                     }
                     for &k in CONTENT_KEYS {
                         if let Some(nv) = new_c_obj.get(k)
@@ -541,7 +828,16 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                                 .is_some_and(|ov| is_empty_collection_replaceable(ov, nv))
                         {
                             old_c_obj.insert(k.to_string(), nv.clone());
-                            changed = true;
+                            raw_changed = true;
+                        }
+                    }
+                    for k in ["params", "data", "extraInfo"] {
+                        if let Some(nv) = new_c_obj.get(k)
+                            && !is_missing_or_empty(Some(nv))
+                            && let Some(ov) = old_c_obj.get_mut(k)
+                            && merge_nested_json_objects(ov, nv, 3_u8)
+                        {
+                            raw_changed = true;
                         }
                     }
                     for k in ["title", "description", "msg"] {
@@ -556,10 +852,10 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                                 .filter(|s| !s.trim().is_empty() && !is_phone_local_media_ref(s));
                             if let Some(v) = repl {
                                 old_c_obj.insert(k.to_string(), json!(v));
-                                changed = true;
+                                raw_changed = true;
                             } else if got_media_url {
                                 old_c_obj.insert(k.to_string(), json!(""));
-                                changed = true;
+                                raw_changed = true;
                             }
                         }
                     }
@@ -576,7 +872,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 };
                 if old_is_replaceable && (content.is_object() || incoming_has_sticker) {
                     raw_obj.insert("content".to_string(), content.clone());
-                    changed = true;
+                    raw_changed = true;
                 }
             }
         }
@@ -585,19 +881,25 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 .get("raw")
                 .and_then(|r| r.get(k))
                 .filter(|v| !is_missing_or_empty(Some(v)))
-                && (is_missing_or_empty(raw_obj.get(k))
+            {
+                if is_missing_or_empty(raw_obj.get(k))
                     || raw_obj
                         .get(k)
-                        .is_some_and(|ov| is_empty_collection_replaceable(ov, val)))
-            {
-                raw_obj.insert(k.to_string(), val.clone());
-                changed = true;
+                        .is_some_and(|ov| is_empty_collection_replaceable(ov, val))
+                {
+                    raw_obj.insert(k.to_string(), val.clone());
+                    raw_changed = true;
+                } else if let Some(ov) = raw_obj.get_mut(k)
+                    && merge_nested_json_objects(ov, val, 3_u8)
+                {
+                    raw_changed = true;
+                }
             }
         }
         let new_dname = text(&message["raw"]["dName"]);
         if !new_dname.is_empty() && is_missing_or_empty(raw_obj.get("dName")) {
             raw_obj.insert("dName".to_string(), json!(new_dname));
-            changed = true;
+            raw_changed = true;
         }
         let new_msg_type = text(&message["raw"]["msgType"]);
         let old_msg_type = raw_obj.get("msgType").map(text).unwrap_or_default();
@@ -606,13 +908,13 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
             && (old_msg_type.is_empty() || old_msg_type == "webchat")
         {
             raw_obj.insert("msgType".to_string(), json!(new_msg_type));
-            changed = true;
+            raw_changed = true;
         }
         let new_raw_gmid = first(&message["raw"], &["globalMsgId"]);
         let old_raw_gmid = raw_obj.get("globalMsgId").map(text).unwrap_or_default();
         if !new_raw_gmid.is_empty() && (old_raw_gmid.is_empty() || old_raw_gmid == "0") {
             raw_obj.insert("globalMsgId".to_string(), message["raw"]["globalMsgId"].clone());
-            changed = true;
+            raw_changed = true;
         }
         let new_raw_cid = first(&message["raw"], &["cliMsgId", "cliMsgID"]);
         let old_raw_cid = raw_obj.get("cliMsgId").map(text).unwrap_or_default();
@@ -623,7 +925,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 .cloned()
                 .unwrap_or_else(|| json!(new_raw_cid));
             raw_obj.insert("cliMsgId".to_string(), val);
-            changed = true;
+            raw_changed = true;
         }
         if is_missing_or_empty(raw_obj.get("layoutType"))
             && let Some(val) = message
@@ -632,7 +934,45 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 .filter(|v| !is_missing_or_empty(Some(v)))
         {
             raw_obj.insert("layoutType".to_string(), val.clone());
+            raw_changed = true;
+        }
+        for k in ["uidFrom", "senderId", "sourceId", "actorId"] {
+            let old_missing = raw_obj
+                .get(k)
+                .map(text)
+                .is_none_or(|s| s.trim().is_empty() || s.trim() == "0");
+            if old_missing
+                && let Some(val) = message.get("raw").and_then(|r| r.get(k)).filter(|v| {
+                    let s = text(v);
+                    let t = s.trim();
+                    !t.is_empty() && t != "0"
+                })
+            {
+                raw_obj.insert(k.to_string(), val.clone());
+                raw_changed = true;
+            }
+        }
+        if let Some(val) = message
+            .get("raw")
+            .and_then(|r| r.get("text"))
+            .filter(|v| !is_missing_or_empty(Some(v)))
+        {
+            if is_missing_or_empty(raw_obj.get("text"))
+                || raw_obj
+                    .get("text")
+                    .is_some_and(|ov| is_empty_collection_replaceable(ov, val))
+            {
+                raw_obj.insert("text".to_string(), val.clone());
+                raw_changed = true;
+            } else if let Some(ov) = raw_obj.get_mut("text")
+                && merge_nested_json_objects(ov, val, 3_u8)
+            {
+                raw_changed = true;
+            }
+        }
+        if raw_changed {
             changed = true;
+            sys_needs_rebuild = true;
         }
     }
 
@@ -669,6 +1009,9 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     {
         old_json["kind"] = json!(new_kind);
         changed = true;
+        if new_kind == "system" && old_kind != "system" {
+            sys_needs_rebuild = true;
+        }
     }
     let old_targets_empty = old_json["system_event"]["target_ids"]
         .as_array()
@@ -679,11 +1022,28 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
     let old_actor_missing = text(&old_json["system_event"]["actor_id"]).is_empty();
     let new_actor_present = !text(&message["system_event"]["actor_id"]).is_empty();
     let incoming_drops_actor = !old_actor_missing && !new_actor_present;
+    let new_t_check = text(&message["text"]);
+    let incoming_text_resolved = !new_t_check.is_empty()
+        && new_t_check != "sendBubbleMessage"
+        && new_t_check != "Thông báo hệ thống"
+        && !new_t_check.starts_with("[Loại tin chưa hỗ trợ");
+    let incoming_has_full_sys = message["kind"].as_str() == Some("system")
+        && message["system_event"].is_object()
+        && new_actor_present
+        && new_targets_non_empty
+        && incoming_text_resolved;
+    let old_highlights_empty = old_json["system_event"]["highlights"]
+        .as_array()
+        .is_none_or(Vec::is_empty);
+    let new_highlights_non_empty = message["system_event"]["highlights"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
     if message["system_event"].is_object()
         && (old_json["system_event"].is_null()
             || old_kind != "system"
             || (old_targets_empty && new_targets_non_empty)
-            || (old_actor_missing && new_actor_present))
+            || (old_actor_missing && new_actor_present)
+            || (incoming_has_full_sys && old_highlights_empty && new_highlights_non_empty))
     {
         if incoming_drops_actor && old_kind == "system" && old_json["system_event"].is_object() {
             if old_targets_empty
@@ -695,6 +1055,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                     message["system_event"]["target_ids"].clone(),
                 );
                 changed = true;
+                sys_needs_rebuild = true;
             }
         } else {
             let mut merged_sys = message["system_event"].clone();
@@ -724,6 +1085,7 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
             }
             old_json["system_event"] = merged_sys;
             changed = true;
+            sys_needs_rebuild = true;
         }
     }
     if message
@@ -763,7 +1125,11 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
                 || old_t.starts_with("[Loại tin chưa hỗ trợ")
                 || (!incoming_drops_actor
                     && ((old_targets_empty && new_targets_non_empty)
-                        || (old_actor_missing && new_actor_present))))
+                        || (old_actor_missing && new_actor_present)))
+                || (incoming_has_full_sys
+                    && old_highlights_empty
+                    && new_highlights_non_empty
+                    && new_t != old_t))
         {
             old_json["text"] = json!(new_t);
             changed = true;
@@ -797,6 +1163,18 @@ fn merge_duplicate_message(old_json: &mut Value, message: &Value) -> bool {
             changed = true;
         } else if got_media_url {
             old_json["text"] = json!("");
+            changed = true;
+        }
+    }
+
+    if sys_needs_rebuild
+        && !incoming_has_full_sys
+        && old_json["kind"].as_str() == Some("system")
+    {
+        let prev_text = old_json["text"].clone();
+        let prev_sys = old_json["system_event"].clone();
+        rebuild_merged_system_event(old_json, own, book);
+        if old_json["text"] != prev_text || old_json["system_event"] != prev_sys {
             changed = true;
         }
     }
@@ -947,7 +1325,14 @@ fn collect_dedup_candidates(message: &Value) -> DedupCandidates {
     }
 }
 
-pub struct Store { conn: Mutex<Connection>, path: PathBuf, uid: String, dir: PathBuf, contacts: Mutex<Option<Arc<ContactBook>>> }
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+    uid: String,
+    dir: PathBuf,
+    contacts: Mutex<Option<Arc<ContactBook>>>,
+    ttl_policy_lock: Mutex<()>,
+}
 
 const RETENTION_NUMBERS: [(&str,u64);8] = [("messages_days",3650),("max_per_thread",500000),("files_days",3650),("sync_days",365),("stream_ttl_s",86400),("max_cache_mb",1_048_576),("keep_user_days",3650),("keep_group_days",3650)];
 
@@ -1081,6 +1466,24 @@ fn dedup_threads(threads: &[String], cap: Option<usize>) -> Vec<String> {
         }
     }
     out
+}
+
+fn thread_in_args(kind: &str, uniq: &[String]) -> (Vec<rusqlite::types::Value>, String) {
+    let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 2);
+    args.push(rusqlite::types::Value::Text(kind.to_owned()));
+    let placeholders: Vec<String> = uniq
+        .iter()
+        .map(|t| {
+            args.push(rusqlite::types::Value::Text(t.clone()));
+            format!("?{}", args.len())
+        })
+        .collect();
+    (args, placeholders.join(","))
+}
+
+fn parse_i64_min(opt: Option<String>, min: i64) -> Option<i64> {
+    opt.and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&n| n >= min)
 }
 
 fn message_dedup_ids(msg: &Value) -> (String, String) {
@@ -1491,7 +1894,14 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         if !had_reads { conn.execute("INSERT OR REPLACE INTO reads SELECT thread_type,thread_id,MAX(ts) FROM messages GROUP BY thread_type,thread_id",[])?; }
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('account_uid',?)",[uid])?;
         Self::migrate_dedup_and_own_uin(&mut conn, &path, uid, own_uin)?;
-        Ok(Self { conn: Mutex::new(conn), path, uid: uid.into(), dir: dir.into(), contacts: Mutex::new(None) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path,
+            uid: uid.into(),
+            dir: dir.into(),
+            contacts: Mutex::new(None),
+            ttl_policy_lock: Mutex::new(()),
+        })
     }
 
     fn migrate_dedup_and_own_uin(conn: &mut Connection, path: &Path, uid: &str, own_uin: Option<&str>) -> Result<(), Error> {
@@ -1674,6 +2084,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let key = dedup_key(message);
         let cands = collect_dedup_candidates(message);
         let sender_col = text(&message["sender_id"]);
+        let book = self.contacts.lock().unwrap().clone();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut existing_key: Option<String> = None;
@@ -1724,7 +2135,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             ).optional()?;
             if let Some(old_s) = old_raw
                 && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
-                && merge_duplicate_message(&mut old_json, message)
+                && merge_duplicate_message_inner(&mut old_json, message, &self.uid, book.as_deref())
                 && let Ok(updated_raw) = serde_json::to_string(&old_json)
                 && updated_raw.len() <= MAX_MESSAGE
             {
@@ -1741,7 +2152,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                     ],
                 )?;
                 if updated_rows > 0 {
-                    enriched_value = Some(crate::ingress::heal(&old_json, &self.uid));
+                    enriched_value = Some(crate::ingress::heal_with_book(&old_json, &self.uid, book.as_deref()));
                 }
             }
         }
@@ -1780,6 +2191,8 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     const POOR_MESSAGE_WHERE: &'static str = "COALESCE(json_extract(raw_json, '$.recalled'), 0) != 1 \
+       AND COALESCE(json_extract(raw_json, '$.ralo_deleted'), 0) != 1 \
+       AND COALESCE(json_extract(raw_json, '$.ralo_deleted_at'), 0) <= 0 \
        AND ( \
          ( \
            (msg_type IN ('sticker','chat.sticker') OR json_extract(raw_json,'$.kind')='sticker' OR json_extract(raw_json,'$.raw.msgType')='chat.sticker') \
@@ -1878,10 +2291,14 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     pub fn history_with_options(&self, kind: &str, thread: &str, count: usize, offset: usize, after: Option<f64>, include_expired: bool) -> Result<(Vec<Value>,bool), Error> {
+        self.history_with_visibility(kind, thread, count, offset, after, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub fn history_with_visibility(&self, kind: &str, thread: &str, count: usize, offset: usize, after: Option<f64>, vis: ExpiredVisibility) -> Result<(Vec<Value>,bool), Error> {
         let book = self.contacts.lock().unwrap().clone();
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
-        if include_expired {
+        if vis.includes_all() {
             let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
             let fetch_limit = i64::try_from(count.saturating_add(1)).unwrap_or(i64::MAX);
             let fetch_offset = i64::try_from(offset).unwrap_or(i64::MAX);
@@ -1893,12 +2310,15 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(Value::is_object)
                 .map(|m| {
-                    let mut healed = crate::ingress::heal(&m, &self.uid);
+                    let mut healed = crate::ingress::heal_with_book(&m, &self.uid, book.as_deref());
                     if healed["kind"].as_str() == Some("system") && book.is_some() {
                         crate::system_events::resolve_system_event_names(&mut healed, &self.uid, book.as_deref());
                     }
                     if is_zalo_ttl_expired(&healed, now) {
                         healed["expired"] = json!(true);
+                    }
+                    if is_ralo_auto_deleted(&healed) {
+                        healed["ralo_deleted"] = json!(true);
                     }
                     healed
                 })
@@ -1916,11 +2336,13 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
                 continue;
             };
-            let mut m = crate::ingress::heal(&v, &self.uid);
+            let mut m = crate::ingress::heal_with_book(&v, &self.uid, book.as_deref());
             if m["kind"].as_str() == Some("system") && book.is_some() {
                 crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
             }
-            if is_zalo_ttl_expired(&m, now) {
+            let ttl_expired = is_zalo_ttl_expired(&m, now);
+            let ralo_deleted = is_ralo_auto_deleted(&m);
+            if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                 continue;
             }
             if skipped < offset {
@@ -1928,6 +2350,12 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 continue;
             }
             if out.len() < count {
+                if ttl_expired {
+                    m["expired"] = json!(true);
+                }
+                if ralo_deleted {
+                    m["ralo_deleted"] = json!(true);
+                }
                 out.push(m);
             } else {
                 more = true;
@@ -1943,12 +2371,16 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     pub fn history_many_with_options(&self, kind: &str, threads: &[String], count: usize, offset: usize, after: Option<f64>, include_expired: bool) -> Result<(Vec<Value>, bool), Error> {
+        self.history_many_with_visibility(kind, threads, count, offset, after, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub fn history_many_with_visibility(&self, kind: &str, threads: &[String], count: usize, offset: usize, after: Option<f64>, vis: ExpiredVisibility) -> Result<(Vec<Value>, bool), Error> {
         let uniq = dedup_threads(threads, Some(16));
         if uniq.is_empty() {
             return Ok((Vec::new(), false));
         }
         if uniq.len() == 1 {
-            return self.history_with_options(kind, &uniq[0], count, offset, after, include_expired);
+            return self.history_with_visibility(kind, &uniq[0], count, offset, after, vis);
         }
         let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 2);
         args.push(rusqlite::types::Value::Text(kind.to_owned()));
@@ -1982,12 +2414,13 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
                 continue;
             };
-            let mut m = crate::ingress::heal(&v, &self.uid);
+            let mut m = crate::ingress::heal_with_book(&v, &self.uid, book.as_deref());
             if m["kind"].as_str() == Some("system") && book.is_some() {
                 crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
             }
-            let expired = is_zalo_ttl_expired(&m, now);
-            if !include_expired && expired {
+            let ttl_expired = is_zalo_ttl_expired(&m, now);
+            let ralo_deleted = is_ralo_auto_deleted(&m);
+            if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                 continue;
             }
             let (mid, gmid) = message_dedup_ids(&m);
@@ -2007,8 +2440,11 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 continue;
             }
             if out.len() < count {
-                if include_expired && expired {
+                if ttl_expired {
                     m["expired"] = json!(true);
+                }
+                if ralo_deleted {
+                    m["ralo_deleted"] = json!(true);
                 }
                 out.push(m);
             } else {
@@ -2030,8 +2466,12 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     pub fn search_history_with_options(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
+        self.search_history_with_visibility(query, kind, thread, count, offset, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub fn search_history_with_visibility(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, vis: ExpiredVisibility) -> Result<(Vec<Value>, usize, usize), Error> {
         let single = thread.map(str::to_owned);
-        self.search_history_threads_with_options(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, include_expired)
+        self.search_history_threads_with_visibility(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, vis)
     }
 
     pub fn search_history_threads(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize) -> Result<(Vec<Value>, usize, usize), Error> {
@@ -2039,19 +2479,23 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     pub fn search_history_threads_with_options(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
-        self.search_history_threads_batched(query, kind, threads, count, offset, SEARCH_SCAN_BATCH, include_expired)
+        self.search_history_threads_with_visibility(query, kind, threads, count, offset, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub fn search_history_threads_with_visibility(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, vis: ExpiredVisibility) -> Result<(Vec<Value>, usize, usize), Error> {
+        self.search_history_threads_batched(query, kind, threads, count, offset, SEARCH_SCAN_BATCH, vis)
     }
 
     fn search_history_batched(&self, query: &str, kind: Option<&str>, thread: Option<&str>, count: usize, offset: usize, batch: usize) -> Result<(Vec<Value>, usize, usize), Error> {
         let single = thread.map(str::to_owned);
-        self.search_history_threads_batched(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, batch, false)
+        self.search_history_threads_batched(query, kind, single.as_ref().map(std::slice::from_ref), count, offset, batch, ExpiredVisibility::from_bool(false))
     }
 
     /// Cách quét: KHÔNG nạp cả bảng vào RAM và KHÔNG giữ khoá `conn` suốt lúc quét.
     /// Pha 1 quét theo lô `rowid` (mỗi lô một lần khoá), chỉ đọc `content`, giữ lại `(ts, rowid)` của tin khớp.
     /// Pha 2 sắp các tin khớp theo `ts` giảm dần rồi `rowid` giảm dần (đúng thứ tự `ORDER BY ts DESC, rowid DESC` cũ), đọc `raw_json`
     /// theo lô nhỏ (lại nhả khoá giữa các lô), lọc tin thu hồi/hệ thống, đếm `total` và chỉ dựng đủ `[offset, offset+count)`.
-    fn search_history_threads_batched(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, batch: usize, include_expired: bool) -> Result<(Vec<Value>, usize, usize), Error> {
+    fn search_history_threads_batched(&self, query: &str, kind: Option<&str>, threads: Option<&[String]>, count: usize, offset: usize, batch: usize, vis: ExpiredVisibility) -> Result<(Vec<Value>, usize, usize), Error> {
         let needle = fold_search_text(query.trim());
         if needle.is_empty() || count == 0 {
             return Ok((Vec::new(), 0, 0));
@@ -2140,12 +2584,16 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 if m["recalled"] == true || m["kind"].as_str() == Some("system") {
                     continue;
                 }
-                let expired = is_zalo_ttl_expired(&m, now);
-                if !include_expired && expired {
+                let ttl_expired = is_zalo_ttl_expired(&m, now);
+                let ralo_deleted = is_ralo_auto_deleted(&m);
+                if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                     continue;
                 }
-                if include_expired && expired {
+                if ttl_expired {
                     m["expired"] = json!(true);
+                }
+                if ralo_deleted {
+                    m["ralo_deleted"] = json!(true);
                 }
                 if dedup_multi {
                     let (mid, gmid) = message_dedup_ids(&m);
@@ -2184,7 +2632,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
              WHERE thread_type=?1 AND thread_id=?2 \
                AND ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0) \
                AND ((?3='group' AND sender_id NOT IN (?4,'me','')) OR (?3='user' AND sender_id=?2)) \
-               AND {TTL_CANDIDATE_SQL}"
+               AND {HIDDEN_CANDIDATE_SQL}"
         );
         let rows: Vec<String> = {
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -2200,7 +2648,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 continue;
             }
             let m = crate::ingress::heal(&v, own_uid);
-            if is_zalo_ttl_expired(&m, now) {
+            if is_zalo_ttl_expired(&m, now) || is_ralo_auto_deleted(&m) {
                 expired += 1;
             }
         }
@@ -2210,16 +2658,16 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     fn count_unread_for_thread(conn: &Connection, own_uid: &str, kind: &str, thread: &str) -> Result<u64, rusqlite::Error> {
         let sql = format!(
             "SELECT COALESCE(SUM(ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0)),0), \
-                    COALESCE(SUM(CASE WHEN ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0) AND {TTL_CANDIDATE_SQL} THEN 1 ELSE 0 END), 0) \
+                    COALESCE(SUM(CASE WHEN ts>COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2),0) AND {HIDDEN_CANDIDATE_SQL} THEN 1 ELSE 0 END), 0) \
              FROM messages \
              WHERE thread_type=?1 AND thread_id=?2 \
                AND ((?3='group' AND sender_id NOT IN (?4,'me','')) OR (?3='user' AND sender_id=?2))"
         );
-        let (count, ttl_candidates): (u64, i64) = {
+        let (count, hidden_candidates): (u64, i64) = {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.query_row(params![kind, thread, kind, own_uid], |r| Ok((r.get(0)?, r.get(1)?)))?
         };
-        if ttl_candidates > 0 {
+        if hidden_candidates > 0 {
             let expired = Self::count_expired_unread_in_thread(conn, own_uid, kind, thread, auth::now())?;
             Ok(count.saturating_sub(expired))
         } else {
@@ -2300,6 +2748,214 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             })?
             .collect::<Result<HashMap<(String, String), i64>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn ralo_auto_delete_keep(&self, kind: &str, thread: &str) -> Result<bool, Error> {
+        let k = kind.trim();
+        let t = thread.trim();
+        if k.is_empty() || t.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let keep: Option<i64> = conn
+            .query_row(
+                "SELECT keep FROM ralo_auto_delete_keep WHERE thread_type=?1 AND thread_id=?2",
+                params![k, t],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(keep.unwrap_or(0) != 0)
+    }
+
+    pub fn ralo_auto_delete_keep_many(
+        &self,
+        kind: &str,
+        canonical: &str,
+        aliases: &[String],
+    ) -> Result<bool, Error> {
+        let k = kind.trim();
+        let canon = canonical.trim();
+        if k.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        if !canon.is_empty()
+            && let Some(keep) = conn
+                .query_row(
+                    "SELECT keep FROM ralo_auto_delete_keep WHERE thread_type=?1 AND thread_id=?2",
+                    params![k, canon],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+        {
+            return Ok(keep != 0);
+        }
+        let other_aliases: Vec<String> = dedup_threads(aliases, None)
+            .into_iter()
+            .filter(|a| a != canon)
+            .collect();
+        if other_aliases.is_empty() {
+            return Ok(false);
+        }
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(other_aliases.len() + 1);
+        args.push(rusqlite::types::Value::Text(k.to_owned()));
+        let placeholders: Vec<String> = other_aliases
+            .iter()
+            .map(|a| {
+                args.push(rusqlite::types::Value::Text(a.clone()));
+                format!("?{}", args.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT keep FROM ralo_auto_delete_keep WHERE thread_type=?1 AND thread_id IN ({}) ORDER BY updated_at DESC LIMIT 1",
+            placeholders.join(",")
+        );
+        let keep: Option<i64> = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))
+            .optional()?;
+        Ok(keep.unwrap_or(0) != 0)
+    }
+
+    pub fn set_ralo_auto_delete_keep(
+        &self,
+        kind: &str,
+        thread: &str,
+        keep: bool,
+        now: f64,
+    ) -> Result<bool, Error> {
+        self.set_ralo_auto_delete_keep_many(kind, thread, &[], keep, now)
+    }
+
+    pub fn set_ralo_auto_delete_keep_many(
+        &self,
+        kind: &str,
+        canonical: &str,
+        aliases: &[String],
+        keep: bool,
+        now: f64,
+    ) -> Result<bool, Error> {
+        let k = kind.trim();
+        let canon = canonical.trim();
+        if k.is_empty() || canon.is_empty() {
+            return Ok(false);
+        }
+        let norm_now = if !now.is_finite() || now < 0.0 {
+            0.0
+        } else if now > 1e12 {
+            now / 1000.0
+        } else {
+            now
+        };
+        let keep_int: i64 = if keep { 1 } else { 0 };
+        let stale_aliases: Vec<String> = dedup_threads(aliases, None)
+            .into_iter()
+            .filter(|a| a != canon)
+            .collect();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !stale_aliases.is_empty() {
+            let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(stale_aliases.len() + 2);
+            args.push(rusqlite::types::Value::Text(k.to_owned()));
+            args.push(rusqlite::types::Value::Text(canon.to_owned()));
+            let placeholders: Vec<String> = stale_aliases
+                .iter()
+                .map(|a| {
+                    args.push(rusqlite::types::Value::Text(a.clone()));
+                    format!("?{}", args.len())
+                })
+                .collect();
+            let del_sql = format!(
+                "DELETE FROM ralo_auto_delete_keep WHERE thread_type=?1 AND thread_id <> ?2 AND thread_id IN ({})",
+                placeholders.join(",")
+            );
+            tx.execute(&del_sql, rusqlite::params_from_iter(args))?;
+        }
+        tx.execute(
+            "INSERT INTO ralo_auto_delete_keep(thread_type, thread_id, keep, updated_at) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(thread_type, thread_id) DO UPDATE SET keep=excluded.keep, updated_at=excluded.updated_at",
+            params![k, canon, keep_int, norm_now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn sync_conversation_ttl_snapshot(
+        &self,
+        active: &[(&str, String, i64, Option<f64>)],
+    ) -> Result<Vec<(String, String, i64)>, Error> {
+        let mut active_positive: HashSet<(String, String)> = HashSet::new();
+        for (kind, thread, ttl_ms, _) in active {
+            if !kind.is_empty() && !thread.is_empty() && *ttl_ms > 0_i64 {
+                active_positive.insert(((*kind).to_owned(), thread.clone()));
+            }
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut existing: HashMap<(String, String), (i64, f64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT thread_type, thread_id, ttl_ms, updated_at FROM conversation_ttl",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                        (r.get::<_, i64>(2)?, r.get::<_, f64>(3)?),
+                    ))
+                })?
+                .collect::<Result<HashMap<(String, String), (i64, f64)>, _>>()?;
+            rows
+        };
+        let mut changed: Vec<(String, String, i64)> = Vec::new();
+        for (kind, thread, ttl_ms, opt_ts) in active {
+            if kind.is_empty() || thread.is_empty() {
+                continue;
+            }
+            let norm_ttl = if *ttl_ms <= 0_i64 { 0_i64 } else { *ttl_ms };
+            let norm_ts = opt_ts
+                .map(|t| {
+                    if !t.is_finite() || t < 0.0 {
+                        0.0
+                    } else if t > 1e12 {
+                        t / 1000.0
+                    } else {
+                        t
+                    }
+                })
+                .unwrap_or(0.0);
+            let key = ((*kind).to_owned(), thread.clone());
+            let prev = existing.get(&key).copied();
+            let old_ttl = prev.map(|(ttl, _)| ttl);
+            let old_ts = prev.map(|(_, ts)| ts).unwrap_or(0.0);
+            if old_ts > 0.0 && norm_ts > 0.0 && norm_ts < old_ts {
+                continue;
+            }
+            if prev.is_none()
+                || old_ttl != Some(norm_ttl)
+                || (norm_ts > old_ts && norm_ts > 0.0)
+            {
+                tx.execute(
+                    "INSERT INTO conversation_ttl(thread_type, thread_id, ttl_ms, updated_at) VALUES(?1, ?2, ?3, ?4) \
+                     ON CONFLICT(thread_type, thread_id) DO UPDATE SET ttl_ms=excluded.ttl_ms, updated_at=excluded.updated_at",
+                    params![*kind, thread, norm_ttl, norm_ts],
+                )?;
+                existing.insert(key, (norm_ttl, norm_ts));
+                if old_ttl != Some(norm_ttl) {
+                    changed.push(((*kind).to_owned(), thread.clone(), norm_ttl));
+                }
+            }
+        }
+        for ((old_kind, old_thread), (old_ttl, _)) in existing {
+            if old_ttl > 0_i64 && !active_positive.contains(&(old_kind.clone(), old_thread.clone()))
+            {
+                tx.execute(
+                    "UPDATE conversation_ttl SET ttl_ms=0, updated_at=0.0 WHERE thread_type=?1 AND thread_id=?2",
+                    params![&old_kind, &old_thread],
+                )?;
+                changed.push((old_kind, old_thread, 0_i64));
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Cập nhật bảng `reads` theo mốc thời gian/msg_id đọc từ thiết bị khác; không bao giờ lùi mốc `reads.ts`. Trả `(đã_giảm_số_chưa_đọc, số_chưa_đọc_còn_lại)`.
@@ -2458,7 +3114,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
 
     pub fn deletion_candidates(&self, kind:&str, thread:&str, before:f64) -> Result<Vec<Value>,Error> {
         let conn=self.conn.lock().unwrap();
-        let mut stmt=conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 ORDER BY ts LIMIT 100")?;
+        let mut stmt=conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted_at'), 0) <= 0 ORDER BY ts LIMIT 100")?;
         let rows=stmt.query_map(params![kind,thread,before],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         rows.into_iter().map(|s|serde_json::from_str(&s).map_err(|_|Error::Database)).collect()
     }
@@ -2472,7 +3128,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     ) -> Result<Vec<(f64, String, Value)>, Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT ts, dedup_key, raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND (ts>? OR (ts=? AND dedup_key>?)) AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 ORDER BY ts ASC, dedup_key ASC LIMIT 100",
+            "SELECT ts, dedup_key, raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>0 AND ts<? AND (ts>? OR (ts=? AND dedup_key>?)) AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted_at'), 0) <= 0 ORDER BY ts ASC, dedup_key ASC LIMIT 100",
         )?;
         let rows = stmt
             .query_map(
@@ -2509,7 +3165,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 COALESCE(SUM(CASE WHEN (COALESCE(json_extract(raw_json, '$.is_self'), 0) = 1 OR (?4 <> '' AND sender_id = ?4)) AND ts < ?5 THEN 1 ELSE 0 END), 0), \
                 COALESCE(SUM(CASE WHEN NOT (COALESCE(json_extract(raw_json, '$.is_self'), 0) = 1 OR (?4 <> '' AND sender_id = ?4)) THEN 1 ELSE 0 END), 0) \
              FROM messages \
-             WHERE thread_type=?1 AND thread_id=?2 AND ts>0 AND ts<?3 AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0",
+             WHERE thread_type=?1 AND thread_id=?2 AND ts>0 AND ts<?3 AND msg_type <> 'system' AND COALESCE(json_extract(raw_json, '$.recalled'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted'), 0) = 0 AND COALESCE(json_extract(raw_json, '$.ralo_deleted_at'), 0) <= 0",
             params![kind, thread, before, own_uid, within_24h_since],
             |r| {
                 Ok(DeletionCandidateCounts {
@@ -2533,17 +3189,38 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         match rows.next()? { Some(r)=>{let s:String=r.get(0)?; Ok(Some(serde_json::from_str(&s).map_err(|_|Error::Database)?))},None=>Ok(None) }
     }
 
+    fn find_message_rows_by_content_item(
+        conn: &Connection,
+        kind: &str,
+        thread: &str,
+        item: &Value,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let gid = first(item, &["globalDelMsgId", "globalMsgId", "msgId"]);
+        let cid = first(item, &["clientDelMsgId", "cliMsgId"]);
+        if gid.is_empty() && cid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT dedup_key,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ((?<>'' AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?)) OR (?<>'' AND (CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?)))",
+        )?;
+        let rows = stmt
+            .query_map(params![kind, thread, gid, gid, gid, gid, cid, cid, cid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn change_message(&self, kind: &str, thread: &str, content: &Value, delete: bool) -> Result<Vec<String>, Error> {
         let items = content.as_array().cloned().unwrap_or_else(||vec![content.clone()]);
         let mut conn=self.conn.lock().unwrap();let tx=conn.transaction()?;let mut changed=Vec::new();
         for item in items {
-            let gid=first(&item,&["globalDelMsgId","globalMsgId","msgId"]); let cid=first(&item,&["clientDelMsgId","cliMsgId"]);
-            if gid.is_empty() && cid.is_empty(){continue;}
-            let mut stmt=tx.prepare("SELECT dedup_key,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ((?<>'' AND (msg_id=? OR global_msg_id=? OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?)) OR (?<>'' AND (CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=? OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?)))")?;
-            let rows=stmt.query_map(params![kind,thread,gid,gid,gid,gid,cid,cid,cid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-            drop(stmt);
+            let rows = Self::find_message_rows_by_content_item(&tx, kind, thread, &item)?;
             for (key,raw) in rows {
                 let old:Value=serde_json::from_str(&raw).map_err(|_|Error::Database)?;
+                if is_ralo_auto_deleted(&old) {
+                    continue;
+                }
                 if delete { tx.execute("DELETE FROM messages WHERE thread_type=? AND thread_id=? AND dedup_key=?",params![kind,thread,key])?; }
                 else {
                     if old["recalled"]==true {continue;}
@@ -2567,6 +3244,97 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             }
         }
         Ok(changed)
+    }
+
+    pub fn mark_ralo_deleted(
+        &self,
+        kind: &str,
+        thread: &str,
+        content: &Value,
+        deleted_at: f64,
+        mode: &str,
+        result: &str,
+    ) -> Result<Vec<String>, Error> {
+        let items = content.as_array().cloned().unwrap_or_else(|| vec![content.clone()]);
+        let clean_deleted_at = if deleted_at.is_finite() { deleted_at } else { 0.0 };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = Vec::new();
+        for item in &items {
+            let rows = Self::find_message_rows_by_content_item(&tx, kind, thread, item)?;
+            for (key, raw) in rows {
+                let mut old: Value = serde_json::from_str(&raw).map_err(|_| Error::Database)?;
+                if !old.is_object() || is_ralo_auto_deleted(&old) {
+                    continue;
+                }
+                old["ralo_deleted"] = json!(true);
+                old["ralo_deleted_at"] = json!(clean_deleted_at);
+                old["ralo_deleted_mode"] = json!(mode);
+                old["ralo_deleted_result"] = json!(result);
+                let updated_raw = serde_json::to_string(&old).map_err(|_| Error::Database)?;
+                tx.execute(
+                    "UPDATE messages SET raw_json=? WHERE thread_type=? AND thread_id=? AND dedup_key=?",
+                    params![updated_raw, kind, thread, key],
+                )?;
+                let mid = text(&old["id"]);
+                changed.push(if mid.is_empty() {
+                    text(&old["client_id"])
+                } else {
+                    mid
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn mark_ralo_deleted_many(
+        &self,
+        kind: &str,
+        threads: &[String],
+        content: &Value,
+        deleted_at: f64,
+        mode: &str,
+        result: &str,
+    ) -> Result<Vec<String>, Error> {
+        let mut changed: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for t in dedup_threads(threads, None) {
+            for id in self.mark_ralo_deleted(kind, &t, content, deleted_at, mode, result)? {
+                if seen.insert(id.clone()) {
+                    changed.push(id);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn has_ralo_auto_deleted_match(
+        &self,
+        kind: &str,
+        threads: &[String],
+        content: &Value,
+    ) -> Result<bool, Error> {
+        let uniq = dedup_threads(threads, None);
+        if uniq.is_empty() {
+            return Ok(false);
+        }
+        let items = content.as_array().cloned().unwrap_or_else(|| vec![content.clone()]);
+        let conn = self.conn.lock().unwrap();
+        for t in uniq {
+            for item in &items {
+                let rows = Self::find_message_rows_by_content_item(&conn, kind, &t, item)?;
+                for (_, raw) in rows {
+                    let Ok(old) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    if is_ralo_auto_deleted(&old) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn resolve_msg_id(&self, kind: &str, thread: &str, cli_msg_id: &str) -> Result<Option<String>, Error> {
@@ -2597,6 +3365,87 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             }
         }
         Ok(None)
+    }
+
+    pub fn backfill_global_msg_id(
+        &self,
+        kind: &str,
+        thread: &str,
+        cli_msg_id: &str,
+        global_msg_id: &str,
+    ) -> Result<bool, Error> {
+        let cid = cli_msg_id.trim();
+        let gid = global_msg_id.trim();
+        if kind.is_empty()
+            || thread.is_empty()
+            || cid.is_empty()
+            || cid == "0"
+            || gid.is_empty()
+            || gid == "0"
+            || gid == cid
+        {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let has_gid: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_type=?1 AND thread_id=?2 AND (msg_id=?3 OR global_msg_id=?3))",
+            params![kind, thread, gid],
+            |r| r.get(0),
+        )?;
+        if has_gid {
+            return Ok(false);
+        }
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT dedup_key, raw_json FROM ( \
+                     SELECT dedup_key, raw_json, global_msg_id, ts, rowid AS rid \
+                     FROM messages \
+                     WHERE thread_type=?1 AND thread_id=?2 \
+                     ORDER BY ts DESC, rowid DESC \
+                     LIMIT 200 \
+                 ) \
+                 WHERE (global_msg_id='' OR global_msg_id='0' OR global_msg_id=?3) \
+                   AND (CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?3 \
+                     OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?3 \
+                     OR CAST(json_extract(raw_json,'$.raw.cliMsgID') AS TEXT)=?3) \
+                 ORDER BY ts DESC, rid DESC \
+                 LIMIT 1",
+                params![kind, thread, cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((dedup_key, raw_json)) = row else {
+            return Ok(false);
+        };
+        let mut val: Value = serde_json::from_str(&raw_json).map_err(|_| Error::Database)?;
+        val["id"] = json!(gid);
+        val["global_msg_id"] = json!(gid);
+        if let Some(raw_obj) = val.get_mut("raw").and_then(Value::as_object_mut) {
+            raw_obj.insert("msgId".to_owned(), json!(gid));
+            raw_obj.insert("globalMsgId".to_owned(), json!(gid));
+        }
+        let updated_raw = serde_json::to_string(&val).map_err(|_| Error::Database)?;
+        let n = conn.execute(
+            "UPDATE messages SET msg_id=?1, global_msg_id=?1, raw_json=?2 WHERE thread_type=?3 AND thread_id=?4 AND dedup_key=?5",
+            params![gid, updated_raw, kind, thread, dedup_key],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn backfill_global_msg_id_many(
+        &self,
+        kind: &str,
+        threads: &[String],
+        cli_msg_id: &str,
+        global_msg_id: &str,
+    ) -> Result<bool, Error> {
+        let mut any = false;
+        for t in dedup_threads(threads, None) {
+            if self.backfill_global_msg_id(kind, &t, cli_msg_id, global_msg_id)? {
+                any = true;
+            }
+        }
+        Ok(any)
     }
 
     pub fn pc_thread_evidence(&self, is_pc_id: fn(&str) -> bool) -> Result<Vec<RawPcThreadEvidence>, Error> {
@@ -2837,6 +3686,21 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         Ok(count)
     }
 
+    pub fn thread_message_count_many(&self, kind: &str, threads: &[String]) -> Result<u64, Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(0);
+        }
+        if uniq.len() == 1 {
+            return self.thread_message_count(kind, &uniq[0]);
+        }
+        let (args, ph) = thread_in_args(kind, &uniq);
+        let sql = format!("SELECT COUNT(*) FROM messages WHERE thread_type=?1 AND thread_id IN ({ph})");
+        let conn = self.conn.lock().unwrap();
+        let count: u64 = conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+        Ok(count)
+    }
+
     pub fn recent_group_senders(
         &self,
         thread_id: &str,
@@ -2939,6 +3803,112 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         Ok(fallback)
     }
 
+    pub fn oldest_cloud_cursor_many(&self, kind: &str, threads: &[String]) -> Result<Option<(i64, i64)>, Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(None);
+        }
+        let (args, ph) = thread_in_args(kind, &uniq);
+        let sql = format!(
+            "SELECT global_msg_id, CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT), CAST(json_extract(raw_json,'$.client_id') AS TEXT), CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT) FROM messages WHERE thread_type=?1 AND thread_id IN ({ph}) ORDER BY ts ASC, rowid ASC LIMIT 30"
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        while let Some(row) = rows.next()? {
+            let g_col: Option<String> = row.get(0)?;
+            let raw_g: Option<String> = row.get(1)?;
+            let Some(gmi) = parse_i64_min(g_col, 1).or_else(|| parse_i64_min(raw_g, 1)) else {
+                continue;
+            };
+            let cid_col: Option<String> = row.get(2)?;
+            let raw_cid: Option<String> = row.get(3)?;
+            let cmi = parse_i64_min(cid_col, 0)
+                .or_else(|| parse_i64_min(raw_cid, 0))
+                .unwrap_or(0_i64);
+            return Ok(Some((cmi, gmi)));
+        }
+        Ok(None)
+    }
+
+    pub fn client_msg_id_for_global_many(&self, kind: &str, threads: &[String], global_msg_id: &str) -> Result<Option<i64>, Error> {
+        let target = global_msg_id.trim();
+        let uniq = dedup_threads(threads, Some(16));
+        if target.is_empty() || uniq.is_empty() {
+            return Ok(None);
+        }
+        let (mut args, ph) = thread_in_args(kind, &uniq);
+        args.push(rusqlite::types::Value::Text(target.to_owned()));
+        let g_idx = args.len();
+        let sql = format!(
+            "SELECT CAST(json_extract(raw_json,'$.client_id') AS TEXT), CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT) FROM messages WHERE thread_type=?1 AND thread_id IN ({ph}) AND (global_msg_id=?{g_idx} OR msg_id=?{g_idx} OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?{g_idx}) LIMIT 1"
+        );
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((cid_col, raw_cid)) = row else {
+            return Ok(None);
+        };
+        Ok(parse_i64_min(cid_col, 1).or_else(|| parse_i64_min(raw_cid, 1)))
+    }
+
+    pub fn history_offset_after_global_many(&self, kind: &str, threads: &[String], global_msg_id: &str, include_expired: bool) -> Result<Option<usize>, Error> {
+        let target = global_msg_id.trim();
+        let uniq = dedup_threads(threads, Some(16));
+        if target.is_empty() || uniq.is_empty() {
+            return Ok(None);
+        }
+        let (args, ph) = thread_in_args(kind, &uniq);
+        let sql = format!(
+            "SELECT global_msg_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({ph}) ORDER BY ts DESC, rowid DESC"
+        );
+        let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_count = 0_usize;
+        while let Some(row) = rows.next()? {
+            let global_msg_id_col: Option<String> = row.get(0)?;
+            let s: String = row.get(1)?;
+            let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
+                continue;
+            };
+            let mut m = crate::ingress::heal(&v, &self.uid);
+            if m["kind"].as_str() == Some("system") && book.is_some() {
+                crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
+            }
+            let expired = is_zalo_ttl_expired(&m, now);
+            if !include_expired && expired {
+                continue;
+            }
+            let (mid, gmid) = message_dedup_ids(&m);
+            let already_seen = (!mid.is_empty() && seen_ids.contains(&mid))
+                || (!gmid.is_empty() && seen_ids.contains(&gmid));
+            if already_seen {
+                continue;
+            }
+            if !mid.is_empty() {
+                seen_ids.insert(mid);
+            }
+            if !gmid.is_empty() {
+                seen_ids.insert(gmid);
+            }
+            seen_count += 1;
+            if global_msg_id_col.as_deref().unwrap_or("").trim() == target
+                || text(&m["id"]).trim() == target
+                || text(&m["global_msg_id"]).trim() == target
+                || text(&m["raw"]["msgId"]).trim() == target
+                || text(&m["raw"]["globalMsgId"]).trim() == target
+            {
+                return Ok(Some(seen_count));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn thread_is_oa_or_bot(&self, kind: &str, thread: &str) -> Result<bool, Error> {
         if kind != "user" || thread.is_empty() {
             return Ok(false);
@@ -2970,11 +3940,15 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
     }
 
     pub fn threads_with_options(&self, include_expired: bool) -> Result<Vec<Value>, Error> {
+        self.threads_with_visibility(ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub fn threads_with_visibility(&self, vis: ExpiredVisibility) -> Result<Vec<Value>, Error> {
         let book = self.contacts.lock().unwrap().clone();
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let outer_sql = format!(
-            "SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts),SUM(CASE WHEN {TTL_CANDIDATE_SQL} THEN 1 ELSE 0 END) \
+            "SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts),SUM(CASE WHEN {HIDDEN_CANDIDATE_SQL} THEN 1 ELSE 0 END) \
              FROM messages \
              WHERE thread_id NOT IN ('','0') \
                AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) \
@@ -3007,7 +3981,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             .collect::<Result<HashMap<(String, String), i64>, _>>()?
         };
         let mut out = Vec::new();
-        for (kind, thread, mut total_count, mut first_ts, mut last_ts, ttl_candidates) in outer_rows {
+        for (kind, thread, mut total_count, mut first_ts, mut last_ts, hidden_candidates) in outer_rows {
             let is_cloud = kind == "user" && book.as_ref().is_some_and(|b| b.is_send2me(&thread));
             let read_ts: f64 = conn.query_row(
                 "SELECT COALESCE((SELECT ts FROM reads WHERE thread_type=?1 AND thread_id=?2), 0.0)",
@@ -3019,9 +3993,9 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 params![kind, thread, self.uid, thread, read_ts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let (latest, latest_incoming) = if !include_expired && ttl_candidates > 0 {
+            let (latest, latest_incoming) = if !vis.includes_all() && hidden_candidates > 0 {
                 let cand_sql = format!(
-                    "SELECT rowid, sender_id, ts, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 AND {TTL_CANDIDATE_SQL}"
+                    "SELECT rowid, sender_id, ts, raw_json FROM messages WHERE thread_type=?1 AND thread_id=?2 AND {HIDDEN_CANDIDATE_SQL}"
                 );
                 let candidates: Vec<(i64, String, f64, String)> = {
                     let mut stmt = conn.prepare(&cand_sql)?;
@@ -3047,7 +4021,9 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                         continue;
                     }
                     let healed = crate::ingress::heal(&v, &self.uid);
-                    if is_zalo_ttl_expired(&healed, now) {
+                    let ttl_expired = is_zalo_ttl_expired(&healed, now);
+                    let ralo_deleted = is_ralo_auto_deleted(&healed);
+                    if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                         expired_rowids.insert(rowid);
                         expired_total += 1;
                         let is_incoming = (kind == "group" && sender_id != self.uid && sender_id != "me" && !sender_id.is_empty())
@@ -3154,7 +4130,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 };
                 (latest, latest_incoming)
             };
-            let mut last: Value = crate::ingress::heal(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid);
+            let mut last: Value = crate::ingress::heal_with_book(&serde_json::from_str(&latest).unwrap_or(json!({})), &self.uid, book.as_deref());
             if last["kind"].as_str() == Some("system") && book.is_some() {
                 crate::system_events::resolve_system_event_names(&mut last, &self.uid, book.as_deref());
             }
@@ -3239,8 +4215,11 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             let mut entry = json!({"thread_type":kind,"thread_id":thread,"count":total_count,"incoming_count":incoming,"unread":unread,
                 "first_ts":first_ts,"last_ts":last_ts,"last_text":first_text(&last,&["text","file_name"]),
                 "last_out":last_out,"last_sender_name":resolved_sender,"name":display_name});
-            if include_expired && is_zalo_ttl_expired(&last, now) {
+            if vis.include_server_ttl && is_zalo_ttl_expired(&last, now) {
                 entry["last_expired"] = json!(true);
+            }
+            if vis.include_ralo_deleted && is_ralo_auto_deleted(&last) {
+                entry["last_ralo_deleted"] = json!(true);
             }
             if let Some(&ttl_ms) = ttls.get(&(kind.clone(), thread.clone()))
                 && ttl_ms > 0_i64
@@ -3266,7 +4245,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let sql = format!(
-            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {TTL_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
+            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {HIDDEN_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
              FROM messages m
              LEFT JOIN reads r
                ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
@@ -3318,7 +4297,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let sql = format!(
-            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {TTL_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
+            "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {HIDDEN_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
              FROM messages m
              LEFT JOIN reads r
                ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
@@ -3477,7 +4456,33 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         limit: usize,
         include_expired: bool,
     ) -> Result<(Vec<Value>, bool), Error> {
-        self.export_messages_many_with_options(kind, &[thread.to_owned()], from_ts, to_ts, limit, include_expired)
+        self.export_messages_with_visibility(
+            kind,
+            thread,
+            from_ts,
+            to_ts,
+            limit,
+            ExpiredVisibility::from_bool(include_expired),
+        )
+    }
+
+    pub fn export_messages_with_visibility(
+        &self,
+        kind: &str,
+        thread: &str,
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+        vis: ExpiredVisibility,
+    ) -> Result<(Vec<Value>, bool), Error> {
+        self.export_messages_many_with_visibility(
+            kind,
+            &[thread.to_owned()],
+            from_ts,
+            to_ts,
+            limit,
+            vis,
+        )
     }
 
     pub fn export_messages_many(
@@ -3499,6 +4504,25 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         to_ts: Option<f64>,
         limit: usize,
         include_expired: bool,
+    ) -> Result<(Vec<Value>, bool), Error> {
+        self.export_messages_many_with_visibility(
+            kind,
+            threads,
+            from_ts,
+            to_ts,
+            limit,
+            ExpiredVisibility::from_bool(include_expired),
+        )
+    }
+
+    pub fn export_messages_many_with_visibility(
+        &self,
+        kind: &str,
+        threads: &[String],
+        from_ts: Option<f64>,
+        to_ts: Option<f64>,
+        limit: usize,
+        vis: ExpiredVisibility,
     ) -> Result<(Vec<Value>, bool), Error> {
         if limit == 0 {
             return Ok((Vec::new(), false));
@@ -3547,8 +4571,9 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 continue;
             };
             let mut m = crate::ingress::heal(&v, &self.uid);
-            let expired = is_zalo_ttl_expired(&m, now);
-            if !include_expired && expired {
+            let ttl_expired = is_zalo_ttl_expired(&m, now);
+            let ralo_deleted = is_ralo_auto_deleted(&m);
+            if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                 continue;
             }
             if dedup_multi {
@@ -3566,8 +4591,11 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 }
             }
             if rows.len() < limit {
-                if include_expired && expired {
+                if ttl_expired {
                     m["expired"] = json!(true);
+                }
+                if ralo_deleted {
+                    m["ralo_deleted"] = json!(true);
                 }
                 rows.push(m);
             } else {
@@ -3687,6 +4715,9 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             }
             let healed = crate::ingress::heal(&v, &self.uid);
             if healed["recalled"] == true {
+                continue;
+            }
+            if is_ralo_auto_deleted(&healed) {
                 continue;
             }
             if is_zalo_ttl_expired(&healed, now) {
@@ -4036,6 +5067,238 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         Ok(deleted)
     }
 
+    pub fn lock_ttl_policy(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.ttl_policy_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn zalo_ttl_expired_policy_in(dir: &Path) -> ZaloTtlExpiredPolicy {
+        fs::read(dir.join(ZALO_TTL_EXPIRED_POLICY_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|value| value["policy"].as_str().and_then(ZaloTtlExpiredPolicy::parse))
+            .unwrap_or(ZaloTtlExpiredPolicy::Keep)
+    }
+
+    pub fn zalo_ttl_expired_policy(&self) -> ZaloTtlExpiredPolicy {
+        Self::zalo_ttl_expired_policy_in(&self.dir)
+    }
+
+    pub fn set_zalo_ttl_expired_policy(
+        &self,
+        policy: ZaloTtlExpiredPolicy,
+    ) -> Result<ZaloTtlExpiredPolicy, &'static str> {
+        let bytes = serde_json::to_vec(&json!({"policy": policy.as_str()}))
+            .map_err(|_| "khong_luu_duoc_chinh_sach_tin_het_han")?;
+        crate::storage::write_private_atomic(&self.dir.join(ZALO_TTL_EXPIRED_POLICY_FILE), &bytes)
+            .map_err(|_| "khong_luu_duoc_chinh_sach_tin_het_han")?;
+        Ok(policy)
+    }
+
+    pub fn preview_expired_zalo_ttl(&self, now: f64) -> Result<ZaloTtlPurgeReport, Error> {
+        if !now.is_finite() || now <= 0.0 {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        let mut report = ZaloTtlPurgeReport::default();
+        let mut cache_keys: Vec<String> = Vec::new();
+        let scan_limit_usize: usize = 500;
+        let scan_limit: i64 = scan_limit_usize as i64;
+        let sql = format!(
+            "SELECT rowid, thread_type, thread_id, msg_id, global_msg_id, raw_json FROM messages WHERE rowid > ?1 AND {TTL_CANDIDATE_SQL} ORDER BY rowid ASC LIMIT ?2"
+        );
+        let mut last_rowid: i64 = 0;
+        loop {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params![last_rowid, scan_limit])?;
+            let mut scanned: usize = 0;
+            while let Some(row) = rows.next()? {
+                scanned += 1;
+                let (rowid, expired_keys) = inspect_expired_ttl_row(row, &self.uid, now)?;
+                last_rowid = rowid;
+                if let Some(keys) = expired_keys {
+                    report.messages_deleted += 1;
+                    cache_keys.extend(keys);
+                }
+            }
+            if scanned < scan_limit_usize {
+                break;
+            }
+        }
+        let (files_deleted, freed_bytes) =
+            crate::zalo::file_inbox::remove_cached_keys_in_dir(&self.dir, &self.uid, &cache_keys, false);
+        report.files_deleted = files_deleted;
+        report.freed_bytes = freed_bytes;
+        Ok(report)
+    }
+
+    pub fn purge_expired_zalo_ttl(&self, now: f64) -> Result<ZaloTtlPurgeReport, Error> {
+        self.purge_expired_zalo_ttl_with_batch(now, ZALO_TTL_PURGE_BATCH_SIZE)
+    }
+
+    pub fn purge_expired_zalo_ttl_with_batch(
+        &self,
+        now: f64,
+        batch_size: usize,
+    ) -> Result<ZaloTtlPurgeReport, Error> {
+        self.purge_expired_zalo_ttl_scope(None, now, batch_size, "account", false)
+    }
+
+    pub fn purge_expired_zalo_ttl_if_enabled(&self, now: f64) -> Result<ZaloTtlPurgeReport, Error> {
+        let Ok(_policy_guard) = self.ttl_policy_lock.try_lock() else {
+            return Ok(ZaloTtlPurgeReport::default());
+        };
+        if self.zalo_ttl_expired_policy() != ZaloTtlExpiredPolicy::Delete {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        self.purge_expired_zalo_ttl_scope(None, now, ZALO_TTL_PURGE_BATCH_SIZE, "account", true)
+    }
+
+    pub fn purge_expired_zalo_ttl_in_threads(
+        &self,
+        kind: &str,
+        threads: &[String],
+        now: f64,
+    ) -> Result<ZaloTtlPurgeReport, Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        self.purge_expired_zalo_ttl_scope(Some((kind, &uniq)), now, ZALO_TTL_PURGE_BATCH_SIZE, "thread", false)
+    }
+
+    pub fn purge_expired_zalo_ttl_in_threads_if_enabled(
+        &self,
+        kind: &str,
+        threads: &[String],
+        now: f64,
+    ) -> Result<ZaloTtlPurgeReport, Error> {
+        let Ok(_policy_guard) = self.ttl_policy_lock.try_lock() else {
+            return Ok(ZaloTtlPurgeReport::default());
+        };
+        if self.zalo_ttl_expired_policy() != ZaloTtlExpiredPolicy::Delete {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        self.purge_expired_zalo_ttl_scope(Some((kind, &uniq)), now, ZALO_TTL_PURGE_BATCH_SIZE, "thread", true)
+    }
+
+    fn purge_expired_zalo_ttl_scope(
+        &self,
+        scope_threads: Option<(&str, &[String])>,
+        now: f64,
+        batch_size: usize,
+        scope_label: &'static str,
+        only_if_delete: bool,
+    ) -> Result<ZaloTtlPurgeReport, Error> {
+        if !now.is_finite() || now <= 0.0 {
+            return Ok(ZaloTtlPurgeReport::default());
+        }
+        let batch_limit: usize = batch_size.max(1);
+        let scan_limit_usize: usize = 500;
+        let scan_limit: i64 = scan_limit_usize as i64;
+        let (thread_filter, thread_args): (String, Vec<rusqlite::types::Value>) = match scope_threads {
+            Some((kind, threads)) => {
+                if threads.is_empty() {
+                    return Ok(ZaloTtlPurgeReport::default());
+                }
+                let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(threads.len() + 1);
+                args.push(rusqlite::types::Value::Text(kind.to_owned()));
+                let placeholders: Vec<String> = threads
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        args.push(rusqlite::types::Value::Text(t.clone()));
+                        format!("?{}", i + 4)
+                    })
+                    .collect();
+                (
+                    format!(" AND thread_type = ?3 AND thread_id IN ({})", placeholders.join(",")),
+                    args,
+                )
+            }
+            None => (String::new(), Vec::new()),
+        };
+        let select_sql = format!(
+            "SELECT rowid, thread_type, thread_id, msg_id, global_msg_id, raw_json FROM messages WHERE rowid > ?1 AND {TTL_CANDIDATE_SQL}{thread_filter} ORDER BY rowid ASC LIMIT ?2"
+        );
+        let mut report = ZaloTtlPurgeReport::default();
+        let mut last_rowid: i64 = 0;
+        let mut eof = false;
+        while !eof {
+            if only_if_delete && self.zalo_ttl_expired_policy() != ZaloTtlExpiredPolicy::Delete {
+                break;
+            }
+            let mut expired_rowids: Vec<i64> = Vec::new();
+            let mut batch_keys: Vec<String> = Vec::new();
+            while expired_rowids.len() < batch_limit && !eof {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = conn.prepare(&select_sql)?;
+                let mut args: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(2 + thread_args.len());
+                args.push(rusqlite::types::Value::Integer(last_rowid));
+                args.push(rusqlite::types::Value::Integer(scan_limit));
+                args.extend(thread_args.iter().cloned());
+                let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+                let mut scanned_count: usize = 0;
+                let mut hit_batch_limit = false;
+                while let Some(row) = rows.next()? {
+                    scanned_count += 1;
+                    let (rowid, expired_keys) = inspect_expired_ttl_row(row, &self.uid, now)?;
+                    last_rowid = rowid;
+                    if let Some(keys) = expired_keys {
+                        expired_rowids.push(rowid);
+                        batch_keys.extend(keys);
+                        if expired_rowids.len() >= batch_limit {
+                            hit_batch_limit = true;
+                            break;
+                        }
+                    }
+                }
+                if !hit_batch_limit && scanned_count < scan_limit_usize {
+                    eof = true;
+                }
+            }
+            if !expired_rowids.is_empty() {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn.transaction()?;
+                let mut deleted_in_batch: usize = 0;
+                {
+                    let mut del_stmt = tx.prepare("DELETE FROM messages WHERE rowid = ?1")?;
+                    for rowid in &expired_rowids {
+                        deleted_in_batch += del_stmt.execute(params![rowid])?;
+                    }
+                }
+                tx.commit()?;
+                report.messages_deleted += deleted_in_batch;
+                report.batches += 1;
+            }
+            if !batch_keys.is_empty() {
+                let (files, bytes) = crate::zalo::file_inbox::remove_cached_keys_in_dir(
+                    &self.dir,
+                    &self.uid,
+                    &batch_keys,
+                    true,
+                );
+                report.files_deleted += files;
+                report.freed_bytes += bytes;
+            }
+        }
+        if report.messages_deleted > 0 || report.files_deleted > 0 {
+            eprintln!(
+                "[zalo_ttl_purge] scope={} deleted_messages={} deleted_files={} freed_bytes={} batches={}",
+                scope_label,
+                report.messages_deleted,
+                report.files_deleted,
+                report.freed_bytes,
+                report.batches
+            );
+        }
+        Ok(report)
+    }
+
     pub fn usage(&self) -> Result<Value, Error> {
         let conn = self.conn.lock().unwrap();
         let (rows, threads, oldest): (u64,u64,f64) = conn.query_row("SELECT COUNT(*),COUNT(DISTINCT thread_type || '|' || thread_id),COALESCE(MIN(CASE WHEN ts>0 THEN ts END),0) FROM messages",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -4122,6 +5385,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
 
         let mut res = HistoryBatchResult::default();
         let mut inserted_threads: HashSet<(String, String)> = HashSet::new();
+        let book = self.contacts.lock().unwrap().clone();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         {
@@ -4235,7 +5499,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                             .optional()?;
                         if let Some(old_s) = old_raw
                             && let Ok(mut old_json) = serde_json::from_str::<Value>(&old_s)
-                            && merge_duplicate_message(&mut old_json, message)
+                            && merge_duplicate_message_inner(&mut old_json, message, &self.uid, book.as_deref())
                             && let Ok(updated_raw) = serde_json::to_string(&old_json)
                             && updated_raw.len() <= MAX_MESSAGE
                         {
@@ -4609,7 +5873,7 @@ mod tests {
             json!("ralo.example.net?a=1"),
             json!("ralo.example.net#frag"),
             json!("user@ralo.example.net"),
-            json!("192.0.2.10"),
+            json!("192.0.2.200"),
             json!("127.0.0.1"),
             json!("localhost"),
             json!("-bad.example.com"),
@@ -4894,7 +6158,7 @@ mod tests {
             "id": "8534329628475",
             "client_id": "1795753504091",
             "sender_id": "fake-own",
-            "sender_name": "Lê Văn Thử",
+            "sender_name": "Nguyễn Thử",
             "text": "",
             "time": 1795753504,
             "kind": "photo",
@@ -8109,6 +9373,248 @@ mod tests {
     }
 
     #[test]
+    fn record_with_outcome_preserves_incoming_full_system_event_text_and_highlights_without_contacts() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "7000000000000000999").unwrap();
+
+        let initial = json!({
+            "id": "9015",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": [],
+                "highlights": [
+                    { "text": "Trần Minh", "uid": "7000000000000000699", "bold": true }
+                ]
+            },
+            "raw": {
+                "msgId": "9015",
+                "uidFrom": "7000000000000000699",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {},
+                "dName": ""
+            }
+        });
+        assert!(store.record("group", "3133000000000001234", &initial).unwrap());
+
+        let expected_highlights = json!([
+            { "text": "Trần Minh", "uid": "7000000000000000699", "bold": true },
+            { "text": "bạn", "uid": "7000000000000000999", "bold": false }
+        ]);
+        let synced = json!({
+            "id": "9015",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm bạn làm phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": ["7000000000000000999"],
+                "highlights": expected_highlights
+            },
+            "raw": {
+                "msgId": "9015",
+                "uidFrom": "7000000000000000699",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {
+                    "updateMems": [{ "id": "7000000000000000999" }]
+                },
+                "dName": ""
+            }
+        });
+        let outcome = store
+            .record_with_outcome("group", "3133000000000001234", &synced)
+            .unwrap();
+        let RecordOutcome::Enriched(ev) = outcome else {
+            panic!("expected Enriched outcome, got {outcome:?}");
+        };
+        assert_eq!(ev["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+        assert_eq!(ev["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            ev["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+        assert_eq!(ev["system_event"]["highlights"], expected_highlights);
+
+        let (hist, _) = store
+            .history("group", "3133000000000001234", 10_usize, 0_usize, None)
+            .unwrap();
+        assert_eq!(hist.len(), 1_usize);
+        assert_eq!(hist[0]["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+        assert_eq!(hist[0]["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            hist[0]["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+        assert_eq!(hist[0]["system_event"]["highlights"], expected_highlights);
+    }
+
+    #[test]
+    fn merge_recursively_combines_nested_raw_text_data_and_survives_reopen() {
+        let root = Fixture::new();
+        let make_book = || {
+            let id_map = Arc::new(crate::mobile::id_map::IdMapStore::open(&root.0));
+            id_map
+                .upsert_manual(
+                    crate::mobile::id_map::IdKind::Group,
+                    "3133000000000001234",
+                    "900008001",
+                    None,
+                    1.0,
+                )
+                .unwrap();
+            id_map
+                .upsert_manual(
+                    crate::mobile::id_map::IdKind::User,
+                    "7000000000000000699",
+                    "699000111",
+                    None,
+                    1.0,
+                )
+                .unwrap();
+            let book = Arc::new(ContactBook::default());
+            book.set_id_map(id_map);
+            book.update_contacts(&json!({
+                "friends": { "rows": [{ "id": "7000000000000000699", "name": "Trần Minh" }] },
+                "groups": { "rows": [] }
+            }));
+            book
+        };
+
+        {
+            let store = Store::open(&root.0, "7000000000000000999").unwrap();
+            store.set_contacts(make_book());
+
+            let initial = json!({
+                "id": "9020",
+                "sender_id": "900008001",
+                "sender_name": "",
+                "kind": "system",
+                "text": "Đã bổ nhiệm phó nhóm",
+                "time": 1_734_194_000.0,
+                "is_self": false,
+                "system_event": {
+                    "icon": "key",
+                    "actor_id": null,
+                    "target_ids": [],
+                    "highlights": []
+                },
+                "raw": {
+                    "msgId": "9020",
+                    "uidFrom": "900008001",
+                    "idTo": "3133000000000001234",
+                    "ts": 1_734_194_000_000_i64,
+                    "msgType": "group.add.admin",
+                    "content": {},
+                    "text": {
+                        "type": "group.add.admin",
+                        "data": { "senderId": "699000111" }
+                    },
+                    "dName": ""
+                }
+            });
+            assert!(store.record("group", "3133000000000001234", &initial).unwrap());
+
+            let synced = json!({
+                "id": "9020",
+                "sender_id": "",
+                "sender_name": "",
+                "kind": "system",
+                "text": "Bạn đã trở thành phó nhóm",
+                "time": 1_734_194_000.0,
+                "is_self": false,
+                "system_event": {
+                    "icon": "key",
+                    "actor_id": null,
+                    "target_ids": ["7000000000000000999"],
+                    "highlights": []
+                },
+                "raw": {
+                    "msgId": "9020",
+                    "uidFrom": "",
+                    "idTo": "3133000000000001234",
+                    "ts": 1_734_194_000_000_i64,
+                    "msgType": "group.add.admin",
+                    "content": {},
+                    "text": {
+                        "type": "group.add.admin",
+                        "data": { "updateMems": [{ "id": "699000999" }] }
+                    },
+                    "dName": ""
+                }
+            });
+            let outcome = store
+                .record_with_outcome("group", "3133000000000001234", &synced)
+                .unwrap();
+            let RecordOutcome::Enriched(merged) = outcome else {
+                panic!("expected Enriched outcome, got {outcome:?}");
+            };
+            assert_eq!(merged["raw"]["text"]["data"]["senderId"], "699000111");
+            assert_eq!(
+                merged["raw"]["text"]["data"]["updateMems"],
+                json!([{ "id": "699000999" }])
+            );
+        }
+
+        let reopened = Store::open(&root.0, "7000000000000000999").unwrap();
+        reopened.set_contacts(make_book());
+        let (hist, _) = reopened
+            .history("group", "3133000000000001234", 10_usize, 0_usize, None)
+            .unwrap();
+        assert_eq!(hist.len(), 1_usize);
+        assert_eq!(hist[0]["raw"]["text"]["data"]["senderId"], "699000111");
+        assert_eq!(
+            hist[0]["raw"]["text"]["data"]["updateMems"],
+            json!([{ "id": "699000999" }])
+        );
+
+        let mut old_str = json!({
+            "id": "9021",
+            "kind": "system",
+            "text": "Đã bổ nhiệm phó nhóm",
+            "system_event": { "icon": "key", "actor_id": null, "target_ids": [] },
+            "raw": {
+                "msgId": "9021",
+                "msgType": "group.add.admin",
+                "content": {},
+                "text": "{\"type\":\"group.add.admin\",\"data\":{\"senderId\":\"699000111\"}}"
+            }
+        });
+        let new_str = json!({
+            "id": "9021",
+            "kind": "system",
+            "text": "Bạn đã trở thành phó nhóm",
+            "system_event": { "icon": "key", "actor_id": null, "target_ids": ["7000000000000000999"] },
+            "raw": {
+                "msgId": "9021",
+                "msgType": "group.add.admin",
+                "content": {},
+                "text": "{\"type\":\"group.add.admin\",\"data\":{\"updateMems\":[{\"id\":\"699000999\"}]}}"
+            }
+        });
+        assert!(merge_duplicate_message(&mut old_str, &new_str));
+        let parsed: Value = serde_json::from_str(old_str["raw"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["data"]["senderId"], "699000111");
+        assert_eq!(
+            parsed["data"]["updateMems"],
+            json!([{ "id": "699000999" }])
+        );
+    }
+
+    #[test]
     fn threads_resolves_mobile_uid_actor_in_group_system_last_text_via_id_map() {
         let root = Fixture::new();
         let store = Store::open(&root.0, "7000000000000000999").unwrap();
@@ -8171,6 +9677,1084 @@ mod tests {
         assert_eq!(grp["last_text"], "Trần Minh đã bổ nhiệm phó nhóm");
         assert_eq!(grp["last_sender_name"], "");
     }
+
+    #[test]
+    fn zalo_ttl_expired_policy_persists_per_account_and_purges_only_expired_zalo_ttl_in_batches() {
+        let root1 = Fixture::new();
+        let root2 = Fixture::new();
+        let store1 = Store::open(&root1.0, "fake-own").unwrap();
+        let store2 = Store::open(&root2.0, "other-own").unwrap();
+        let now: f64 = 1_700_000_500.0;
+
+        assert_eq!(store1.zalo_ttl_expired_policy(), ZaloTtlExpiredPolicy::Keep);
+        assert_eq!(Store::zalo_ttl_expired_policy_in(&root1.0), ZaloTtlExpiredPolicy::Keep);
+        assert_eq!(ZaloTtlExpiredPolicy::parse("keep"), Some(ZaloTtlExpiredPolicy::Keep));
+        assert_eq!(ZaloTtlExpiredPolicy::parse("DELETE"), Some(ZaloTtlExpiredPolicy::Delete));
+        assert_eq!(ZaloTtlExpiredPolicy::parse("other"), None);
+
+        let inbox1 = crate::zalo::file_inbox::FileInbox::new(
+            &root1.0,
+            "fake-own",
+            crate::zalo::http::ZaloEndpoints::loopback("127.0.0.1:9".parse().unwrap()),
+            "zpw_sek=fake-cookie",
+            "fake-agent",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let dl_dir1 = root1.0.join(format!("m7-downloads-{}", auth::digest("fake-own")));
+        let dl_dir2 = root2.0.join(format!("m7-downloads-{}", auth::digest("other-own")));
+        fs::create_dir_all(&dl_dir1).unwrap();
+        fs::create_dir_all(&dl_dir2).unwrap();
+
+        // 1) 3 expired Zalo TTL messages (2 attachments + 1 text) => 2 batches when batch_size = 2.
+        store1.record("user", "peer-1", &json!({
+            "id": "exp-att-save",
+            "sender_id": "peer-1",
+            "text": "tệp hết hạn 1",
+            "kind": "file",
+            "file_name": "a.txt",
+            "time": now - 120.0,
+            "ttl": 30_000,
+            "raw": {"msgId": "exp-att-save", "ttl": 30_000, "msgType": "share.file"}
+        })).unwrap();
+        let exp_save_payload = b"expired-saved-file";
+        inbox1.save("user", "peer-1", "exp-att-save", "", exp_save_payload).unwrap();
+        let exp_save_key = auth::digest(&json!(["user", "peer-1", "exp-att-save", ""]).to_string());
+
+        store1.record("user", "peer-1", &json!({
+            "id": "exp-att-url",
+            "sender_id": "peer-1",
+            "text": "tệp hết hạn 2",
+            "kind": "photo",
+            "file_url": "https://cdn.example/exp.jpg",
+            "time": now - 90.0,
+            "ttl": 30_000,
+            "raw": {"msgId": "exp-att-url", "ttl": 30_000, "msgType": "chat.photo"}
+        })).unwrap();
+        let exp_url_payload = b"expired-url-photo-bytes";
+        let exp_url_key = auth::digest(
+            &json!(["user", "peer-1", "exp-att-url", "https://cdn.example/exp.jpg"]).to_string(),
+        );
+        fs::write(dl_dir1.join(&exp_url_key), exp_url_payload).unwrap();
+        fs::write(dl_dir1.join(format!("{exp_url_key}.ready")), b"1").unwrap();
+
+        store1.record("user", "peer-1", &json!({
+            "id": "exp-text",
+            "sender_id": "peer-1",
+            "text": "tin hết hạn 3",
+            "time": now - 60.0,
+            "raw": {"msgId": "exp-text", "msgTtl": 5_000, "ts": ((now - 60.0) * 1000.0) as i64}
+        })).unwrap();
+
+        // 2) Preserved messages + cached files + pending Ralo auto-delete job.
+        store1.record("user", "peer-1", &json!({
+            "id": "unexpired-ttl",
+            "sender_id": "peer-1",
+            "text": "còn hạn",
+            "kind": "file",
+            "file_url": "https://cdn.example/active.pdf",
+            "time": now - 10.0,
+            "ttl": 600_000,
+            "raw": {"msgId": "unexpired-ttl", "ttl": 600_000, "msgType": "share.file"}
+        })).unwrap();
+        let active_key = auth::digest(
+            &json!(["user", "peer-1", "unexpired-ttl", "https://cdn.example/active.pdf"]).to_string(),
+        );
+        fs::write(dl_dir1.join(&active_key), b"active-file").unwrap();
+        fs::write(dl_dir1.join(format!("{active_key}.ready")), b"1").unwrap();
+
+        store1.record("user", "peer-1", &json!({
+            "id": "normal-msg",
+            "sender_id": "peer-1",
+            "text": "tin thường",
+            "kind": "file",
+            "time": now - 500.0,
+            "raw": {"msgId": "normal-msg", "msgType": "share.file"}
+        })).unwrap();
+        inbox1.save("user", "peer-1", "normal-msg", "", b"normal-file").unwrap();
+        let normal_key = auth::digest(&json!(["user", "peer-1", "normal-msg", ""]).to_string());
+
+        store1.record("user", "peer-1", &json!({
+            "id": "recalled-ttl",
+            "sender_id": "peer-1",
+            "text": "",
+            "recalled": true,
+            "time": now - 200.0,
+            "ttl": 1_000,
+            "raw": {"msgId": "recalled-ttl", "ttl": 1_000}
+        })).unwrap();
+
+        store1.record("user", "peer-1", &json!({
+            "id": "ttl-notice",
+            "sender_id": "peer-1",
+            "kind": "system",
+            "text": "Đã bật tin nhắn tự xóa",
+            "auto_delete_notice": {"ttl_ms": 86_400_000},
+            "time": now - 200.0,
+            "raw": {"msgId": "ttl-notice", "ttl": 1_000}
+        })).unwrap();
+
+        let pending_ralo = json!({
+            "id": "pending-ralo",
+            "sender_id": "fake-own",
+            "text": "hẹn giờ xóa ralo",
+            "time": now - 30.0,
+            "is_self": true,
+            "raw": {"msgId": "pending-ralo"}
+        });
+        store1.record("user", "peer-1", &pending_ralo).unwrap();
+        let scheduler = crate::auto_delete::Scheduler::open_resilient(root1.0.join("auto_delete.json"));
+        scheduler.add("user", "peer-1", pending_ralo, now + 3600.0, "auto").unwrap();
+
+        // 3) Second account store + expired msg + cached file must stay isolated.
+        store2.record("user", "peer-1", &json!({
+            "id": "other-exp",
+            "sender_id": "peer-1",
+            "text": "tài khoản khác",
+            "kind": "file",
+            "time": now - 120.0,
+            "ttl": 10_000,
+            "raw": {"msgId": "other-exp", "ttl": 10_000, "msgType": "share.file"}
+        })).unwrap();
+        let other_key = auth::digest(&json!(["user", "peer-1", "other-exp", ""]).to_string());
+        fs::write(dl_dir2.join(&other_key), b"other-account-file").unwrap();
+
+        // Keep policy: if_enabled is a no-op; preview reports exact counts without deleting.
+        assert_eq!(
+            store1.purge_expired_zalo_ttl_if_enabled(now).unwrap(),
+            ZaloTtlPurgeReport::default()
+        );
+        let expected_freed: u64 = (exp_save_payload.len() + exp_url_payload.len()) as u64;
+        assert_eq!(
+            store1.preview_expired_zalo_ttl(now).unwrap(),
+            ZaloTtlPurgeReport {
+                messages_deleted: 3,
+                files_deleted: 2,
+                freed_bytes: expected_freed,
+                batches: 0,
+            }
+        );
+        assert!(dl_dir1.join(&exp_save_key).exists());
+        assert!(dl_dir1.join(&exp_url_key).exists());
+
+        // Persist Delete policy across reopen; account 2 stays Keep.
+        assert_eq!(
+            store1.set_zalo_ttl_expired_policy(ZaloTtlExpiredPolicy::Delete).unwrap(),
+            ZaloTtlExpiredPolicy::Delete
+        );
+        drop(store1);
+        let reopened1 = Store::open(&root1.0, "fake-own").unwrap();
+        assert_eq!(reopened1.zalo_ttl_expired_policy(), ZaloTtlExpiredPolicy::Delete);
+        assert_eq!(store2.zalo_ttl_expired_policy(), ZaloTtlExpiredPolicy::Keep);
+
+        let purged = reopened1.purge_expired_zalo_ttl_with_batch(now, 2).unwrap();
+        assert_eq!(
+            purged,
+            ZaloTtlPurgeReport {
+                messages_deleted: 3,
+                files_deleted: 2,
+                freed_bytes: expected_freed,
+                batches: 2,
+            }
+        );
+
+        let (remaining, _) = reopened1.history_with_options("user", "peer-1", 50, 0, None, true).unwrap();
+        let remaining_ids: Vec<&str> = remaining.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            remaining_ids,
+            vec!["normal-msg", "recalled-ttl", "ttl-notice", "pending-ralo", "unexpired-ttl"]
+        );
+
+        assert!(!dl_dir1.join(&exp_save_key).exists());
+        assert!(!dl_dir1.join(format!("{exp_save_key}.ready")).exists());
+        assert!(!dl_dir1.join(&exp_url_key).exists());
+        assert!(!dl_dir1.join(format!("{exp_url_key}.ready")).exists());
+
+        assert!(dl_dir1.join(&active_key).exists());
+        assert!(dl_dir1.join(format!("{active_key}.ready")).exists());
+        assert!(dl_dir1.join(&normal_key).exists());
+
+        let reloaded_scheduler =
+            crate::auto_delete::Scheduler::open_resilient(root1.0.join("auto_delete.json"));
+        let jobs = reloaded_scheduler.list()["jobs"].as_array().unwrap().clone();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["status"], "pending");
+
+        let (other_msgs, _) = store2.history_with_options("user", "peer-1", 10, 0, None, true).unwrap();
+        assert_eq!(other_msgs.len(), 1);
+        assert!(dl_dir2.join(&other_key).exists());
+    }
+
+    #[test]
+    fn zalo_ttl_expired_thread_purge_only_touches_requested_thread() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let now: f64 = 1_700_000_500.0;
+
+        let dl_dir = root.0.join(format!("m7-downloads-{}", auth::digest("fake-own")));
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        for (kind, thread, id, payload) in [
+            ("user", "peer-a", "exp-a", b"bytes-a".as_slice()),
+            ("user", "peer-b", "exp-b", b"bytes-b".as_slice()),
+            ("group", "peer-a", "exp-g", b"bytes-g".as_slice()),
+        ] {
+            store.record(kind, thread, &json!({
+                "id": id,
+                "sender_id": thread,
+                "text": "hết hạn",
+                "kind": "file",
+                "time": now - 120.0,
+                "ttl": 10_000,
+                "raw": {"msgId": id, "ttl": 10_000, "msgType": "share.file"}
+            })).unwrap();
+            let key = auth::digest(&json!([kind, thread, id, ""]).to_string());
+            fs::write(dl_dir.join(&key), payload).unwrap();
+            fs::write(dl_dir.join(format!("{key}.ready")), b"1").unwrap();
+        }
+
+        assert_eq!(
+            store.purge_expired_zalo_ttl_in_threads_if_enabled("user", &["peer-a".to_owned()], now).unwrap(),
+            ZaloTtlPurgeReport::default()
+        );
+
+        store.set_zalo_ttl_expired_policy(ZaloTtlExpiredPolicy::Delete).unwrap();
+        let report = store
+            .purge_expired_zalo_ttl_in_threads_if_enabled(
+                "user",
+                &["peer-a".to_owned(), "peer-a".to_owned()],
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            report,
+            ZaloTtlPurgeReport {
+                messages_deleted: 1,
+                files_deleted: 1,
+                freed_bytes: b"bytes-a".len() as u64,
+                batches: 1,
+            }
+        );
+
+        let key_a = auth::digest(&json!(["user", "peer-a", "exp-a", ""]).to_string());
+        let key_b = auth::digest(&json!(["user", "peer-b", "exp-b", ""]).to_string());
+        let key_g = auth::digest(&json!(["group", "peer-a", "exp-g", ""]).to_string());
+
+        assert!(store.history_with_options("user", "peer-a", 10, 0, None, true).unwrap().0.is_empty());
+        assert!(!dl_dir.join(&key_a).exists());
+        assert!(!dl_dir.join(format!("{key_a}.ready")).exists());
+
+        assert_eq!(store.history_with_options("user", "peer-b", 10, 0, None, true).unwrap().0.len(), 1);
+        assert!(dl_dir.join(&key_b).exists());
+        assert_eq!(store.history_with_options("group", "peer-a", 10, 0, None, true).unwrap().0.len(), 1);
+        assert!(dl_dir.join(&key_g).exists());
+    }
+
+    #[test]
+    fn record_with_outcome_rebuilds_text_and_highlights_when_sync_adds_targets_without_actor() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "7000000000000000999").unwrap();
+        let book = Arc::new(ContactBook::default());
+        book.update_contacts(&json!({
+            "friends": { "rows": [{ "id": "7000000000000000699", "name": "Trần Minh" }] },
+            "groups": { "rows": [] }
+        }));
+        store.set_contacts(book);
+
+        let initial = json!({
+            "id": "9010",
+            "sender_id": "7000000000000000699",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Trần Minh đã bổ nhiệm phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": "7000000000000000699",
+                "target_ids": [],
+                "highlights": [
+                    { "text": "Trần Minh", "uid": "7000000000000000699", "bold": true }
+                ]
+            },
+            "raw": {
+                "msgId": "9010",
+                "uidFrom": "7000000000000000699",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {},
+                "dName": ""
+            }
+        });
+        assert!(store.record("group", "3133000000000001234", &initial).unwrap());
+
+        let synced = json!({
+            "id": "9010",
+            "sender_id": "",
+            "sender_name": "",
+            "kind": "system",
+            "text": "Bạn đã trở thành phó nhóm",
+            "time": 1_734_194_000.0,
+            "is_self": false,
+            "system_event": {
+                "icon": "key",
+                "actor_id": null,
+                "target_ids": ["7000000000000000999"],
+                "highlights": []
+            },
+            "raw": {
+                "msgId": "9010",
+                "uidFrom": "",
+                "idTo": "3133000000000001234",
+                "ts": 1_734_194_000_000_i64,
+                "msgType": "group.add.admin",
+                "content": {
+                    "updateMems": [{ "id": "7000000000000000999" }]
+                },
+                "dName": ""
+            }
+        });
+        let outcome = store
+            .record_with_outcome("group", "3133000000000001234", &synced)
+            .unwrap();
+        let RecordOutcome::Enriched(merged) = outcome else {
+            panic!("expected Enriched outcome, got {outcome:?}");
+        };
+        assert_eq!(merged["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+        assert_eq!(merged["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            merged["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+        let highlights = merged["system_event"]["highlights"].as_array().unwrap();
+        assert_eq!(highlights.len(), 2_usize);
+        assert_eq!(highlights[0]["text"], "Trần Minh");
+        assert_eq!(highlights[0]["bold"], true);
+        assert_eq!(highlights[1]["text"], "bạn");
+        assert_eq!(highlights[1]["bold"], false);
+
+        let (hist, _) = store
+            .history("group", "3133000000000001234", 10_usize, 0_usize, None)
+            .unwrap();
+        assert_eq!(hist.len(), 1_usize);
+        assert_eq!(hist[0]["text"], "Trần Minh đã bổ nhiệm bạn làm phó nhóm");
+        assert_eq!(hist[0]["system_event"]["actor_id"], "7000000000000000699");
+        assert_eq!(
+            hist[0]["system_event"]["target_ids"],
+            json!(["7000000000000000999"])
+        );
+        let hist_hl = hist[0]["system_event"]["highlights"].as_array().unwrap();
+        assert_eq!(hist_hl.len(), 2_usize);
+        assert_eq!(hist_hl[0]["text"], "Trần Minh");
+        assert_eq!(hist_hl[0]["bold"], true);
+        assert_eq!(hist_hl[1]["text"], "bạn");
+        assert_eq!(hist_hl[1]["bold"], false);
+    }
+
+    #[test]
+    fn history_and_threads_heal_group_alias_actor_to_null() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "7000000000000000999").unwrap();
+        let id_map = Arc::new(crate::mobile::id_map::IdMapStore::open(&root.0));
+        id_map
+            .upsert_manual(
+                crate::mobile::id_map::IdKind::Group,
+                "3133000000000001234",
+                "900008001",
+                None,
+                1.0,
+            )
+            .unwrap();
+        let book = Arc::new(ContactBook::default());
+        book.set_id_map(id_map);
+        store.set_contacts(book);
+
+        assert!(
+            store
+                .record(
+                    "group",
+                    "3133000000000001234",
+                    &json!({
+                        "id": "9011",
+                        "sender_id": "900008001",
+                        "sender_name": "",
+                        "kind": "system",
+                        "text": "900008001 đã bổ nhiệm phó nhóm",
+                        "time": 1_734_194_000.0,
+                        "is_self": false,
+                        "system_event": {
+                            "icon": "key",
+                            "actor_id": "900008001",
+                            "target_ids": [],
+                            "highlights": [
+                                { "text": "900008001", "uid": "900008001", "bold": true }
+                            ]
+                        },
+                        "raw": {
+                            "msgId": "9011",
+                            "uidFrom": "900008001",
+                            "idTo": "3133000000000001234",
+                            "ts": 1_734_194_000_000_i64,
+                            "msgType": "group.add.admin",
+                            "content": {},
+                            "dName": ""
+                        }
+                    }),
+                )
+                .unwrap()
+        );
+
+        let (hist, _) = store
+            .history("group", "3133000000000001234", 10_usize, 0_usize, None)
+            .unwrap();
+        assert_eq!(hist.len(), 1_usize);
+        assert_eq!(hist[0]["text"], "Đã bổ nhiệm phó nhóm");
+        assert_eq!(hist[0]["system_event"]["actor_id"], Value::Null);
+        assert_eq!(hist[0]["system_event"]["highlights"], json!([]));
+
+        let threads = store.threads().unwrap();
+        let grp = threads
+            .iter()
+            .find(|t| t["thread_type"] == "group" && t["thread_id"] == "3133000000000001234")
+            .unwrap();
+        assert_eq!(grp["last_text"], "Đã bổ nhiệm phó nhóm");
+        assert_eq!(grp["last_sender_name"], "");
+    }
+
+    #[test]
+    fn ralo_auto_delete_keep_setting_persists_and_resolves_aliases() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        assert!(!store.ralo_auto_delete_keep("user", "peer-a").unwrap());
+        assert!(!store
+            .ralo_auto_delete_keep_many("user", "peer-a", &["alias-1".to_owned()])
+            .unwrap());
+
+        assert!(store.set_ralo_auto_delete_keep("user", "peer-a", true, 100.0_f64).unwrap());
+        assert!(store.ralo_auto_delete_keep("user", "peer-a").unwrap());
+        assert!(!store.ralo_auto_delete_keep("user", "peer-b").unwrap());
+        assert!(!store.ralo_auto_delete_keep("group", "peer-a").unwrap());
+
+        assert!(store.set_ralo_auto_delete_keep("user", "alias-1", false, 150.0_f64).unwrap());
+        assert!(store.set_ralo_auto_delete_keep("user", "alias-2", true, 200.0_f64).unwrap());
+        // Canonical row takes precedence over aliases.
+        assert!(store
+            .ralo_auto_delete_keep_many(
+                "user",
+                "peer-a",
+                &["alias-1".to_owned(), "alias-2".to_owned()],
+            )
+            .unwrap());
+        // When canonical has no row, newest alias by updated_at wins.
+        assert!(store
+            .ralo_auto_delete_keep_many(
+                "user",
+                "canon-missing",
+                &["alias-1".to_owned(), "alias-2".to_owned()],
+            )
+            .unwrap());
+
+        // set_ralo_auto_delete_keep_many removes stale alias rows and upserts canonical.
+        assert!(store
+            .set_ralo_auto_delete_keep_many(
+                "user",
+                "peer-a",
+                &["alias-1".to_owned(), "alias-2".to_owned()],
+                false,
+                300.0_f64,
+            )
+            .unwrap());
+        assert!(!store.ralo_auto_delete_keep("user", "peer-a").unwrap());
+        assert!(!store.ralo_auto_delete_keep("user", "alias-1").unwrap());
+        assert!(!store.ralo_auto_delete_keep("user", "alias-2").unwrap());
+
+        assert!(store.set_ralo_auto_delete_keep("group", "grp-1", true, 400.0_f64).unwrap());
+        drop(store);
+
+        let reopened = Store::open(&root.0, "fake-own").unwrap();
+        assert!(reopened.ralo_auto_delete_keep("group", "grp-1").unwrap());
+        assert!(!reopened.ralo_auto_delete_keep("user", "peer-a").unwrap());
+    }
+
+    #[test]
+    fn ralo_auto_deleted_visibility_unread_search_export_attachments_and_echo_guard() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        let now = auth::now();
+
+        assert!(!is_ralo_auto_deleted(&json!({})));
+        assert!(!is_ralo_auto_deleted(&json!({"ralo_deleted": false, "ralo_deleted_at": 0})));
+        assert!(is_ralo_auto_deleted(&json!({"ralo_deleted": true})));
+        assert!(is_ralo_auto_deleted(&json!({"ralo_deleted_at": now})));
+
+        store
+            .record(
+                "user",
+                "peer-mix",
+                &json!({
+                    "id": "m-normal",
+                    "client_id": "c-normal",
+                    "sender_id": "peer-mix",
+                    "sender_name": "Peer Mix",
+                    "text": "tin thuong",
+                    "time": now - 100.0_f64,
+                    "is_self": false,
+                    "raw": {"msgId": "m-normal", "cliMsgId": "c-normal"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "peer-mix",
+                &json!({
+                    "id": "m-srv-ttl",
+                    "client_id": "c-srv-ttl",
+                    "sender_id": "peer-mix",
+                    "sender_name": "Peer Mix",
+                    "text": "luu tru may chu het han",
+                    "kind": "file",
+                    "file_name": "server.pdf",
+                    "file_url": "https://cdn.example.invalid/server.pdf",
+                    "time": now - 80.0_f64,
+                    "is_self": false,
+                    "ttl": 10_000,
+                    "raw": {"msgId": "m-srv-ttl", "cliMsgId": "c-srv-ttl", "ttl": 10_000, "msgType": "share.file"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "peer-mix",
+                &json!({
+                    "id": "m-ralo-file",
+                    "client_id": "c-ralo-file",
+                    "sender_id": "peer-mix",
+                    "sender_name": "Peer Mix",
+                    "text": "luu tru ban xoa tu dong",
+                    "kind": "file",
+                    "file_name": "archive.pdf",
+                    "file_url": "https://cdn.example.invalid/archive.pdf",
+                    "time": now - 60.0_f64,
+                    "is_self": false,
+                    "raw": {"msgId": "m-ralo-file", "cliMsgId": "c-ralo-file", "msgType": "share.file"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "peer-mix",
+                &json!({
+                    "id": "",
+                    "client_id": "c-ralo-cid",
+                    "sender_id": "fake-own",
+                    "text": "luu tru chi co client id",
+                    "time": now - 40.0_f64,
+                    "is_self": true,
+                    "raw": {"cliMsgId": "c-ralo-cid"}
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                "peer-only-ralo",
+                &json!({
+                    "id": "m-only-ralo",
+                    "client_id": "c-only-ralo",
+                    "sender_id": "peer-only-ralo",
+                    "sender_name": "Only Ralo",
+                    "text": "tin duy nhat bi an",
+                    "time": now - 20.0_f64,
+                    "is_self": false,
+                    "raw": {"msgId": "m-only-ralo", "cliMsgId": "c-only-ralo"}
+                }),
+            )
+            .unwrap();
+        // Poor message that will be marked ralo_deleted must be skipped by find_poor_messages.
+        store
+            .record(
+                "user",
+                "peer-mix",
+                &json!({
+                    "id": "m-poor-ralo",
+                    "client_id": "c-poor-ralo",
+                    "sender_id": "peer-mix",
+                    "kind": "photo",
+                    "text": "",
+                    "time": now - 50.0_f64,
+                    "is_self": false,
+                    "raw": {"msgId": "m-poor-ralo", "cliMsgId": "c-poor-ralo", "msgType": "chat.photo"}
+                }),
+            )
+            .unwrap();
+
+        let marked = store
+            .mark_ralo_deleted(
+                "user",
+                "peer-mix",
+                &json!([
+                    {"msgId": "m-ralo-file", "cliMsgId": "c-ralo-file"},
+                    {"cliMsgId": "c-ralo-cid"},
+                    {"msgId": "m-poor-ralo", "cliMsgId": "c-poor-ralo"}
+                ]),
+                now - 5.0_f64,
+                "auto",
+                "phia_toi",
+            )
+            .unwrap();
+        assert_eq!(marked, vec!["m-ralo-file", "c-ralo-cid", "m-poor-ralo"]);
+        // Idempotent re-mark returns empty.
+        assert!(store
+            .mark_ralo_deleted(
+                "user",
+                "peer-mix",
+                &json!({"msgId": "m-ralo-file"}),
+                now,
+                "phia_toi",
+                "phia_toi",
+            )
+            .unwrap()
+            .is_empty());
+
+        let marked_only = store
+            .mark_ralo_deleted_many(
+                "user",
+                &["peer-only-ralo".to_owned(), "peer-only-ralo".to_owned()],
+                &json!({"msgId": "m-only-ralo"}),
+                now - 2.0_f64,
+                "thu_hoi",
+                "thu_hoi",
+            )
+            .unwrap();
+        assert_eq!(marked_only, vec!["m-only-ralo"]);
+
+        assert!(store
+            .has_ralo_auto_deleted_match(
+                "user",
+                &["peer-mix".to_owned()],
+                &json!({"globalDelMsgId": "m-ralo-file"}),
+            )
+            .unwrap());
+        assert!(!store
+            .has_ralo_auto_deleted_match(
+                "user",
+                &["peer-mix".to_owned()],
+                &json!({"msgId": "m-normal"}),
+            )
+            .unwrap());
+
+        // Echo guard: change_message (both delete=true and delete=false) must NOT alter or remove kept ralo_deleted rows.
+        assert!(store
+            .change_message(
+                "user",
+                "peer-mix",
+                &json!({"globalDelMsgId": "m-ralo-file", "clientDelMsgId": "c-ralo-file"}),
+                true,
+            )
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .change_message(
+                "user",
+                "peer-mix",
+                &json!({"globalDelMsgId": "m-ralo-file", "clientDelMsgId": "c-ralo-file"}),
+                false,
+            )
+            .unwrap()
+            .is_empty());
+
+        // Default visibility hides both server-TTL expired and ralo_deleted messages.
+        let (h_none, _) = store
+            .history_with_visibility(
+                "user",
+                "peer-mix",
+                20,
+                0,
+                None,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            h_none.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["m-normal"]
+        );
+
+        // include_ralo_deleted only shows normal + ralo_deleted, preserving original content/file metadata.
+        let (h_ralo, _) = store
+            .history_with_visibility(
+                "user",
+                "peer-mix",
+                20,
+                0,
+                None,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(h_ralo.len(), 4);
+        let ralo_file = h_ralo.iter().find(|m| m["id"] == "m-ralo-file").unwrap();
+        assert_eq!(ralo_file["ralo_deleted"], true);
+        assert_eq!(ralo_file["ralo_deleted_mode"], "auto");
+        assert_eq!(ralo_file["ralo_deleted_result"], "phia_toi");
+        assert_eq!(ralo_file["text"], "luu tru ban xoa tu dong");
+        assert_eq!(ralo_file["file_name"], "archive.pdf");
+        assert_eq!(ralo_file["file_url"], "https://cdn.example.invalid/archive.pdf");
+
+        // include_server_ttl only shows normal + server TTL expired.
+        let (h_srv, _) = store
+            .history_with_visibility(
+                "user",
+                "peer-mix",
+                20,
+                0,
+                None,
+                ExpiredVisibility {
+                    include_server_ttl: true,
+                    include_ralo_deleted: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            h_srv.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["m-normal", "m-srv-ttl"]
+        );
+        assert_eq!(h_srv[1]["expired"], true);
+
+        // includes_all fast branch shows all 5 and tags both flags appropriately.
+        let (h_all, _) = store
+            .history_with_visibility(
+                "user",
+                "peer-mix",
+                20,
+                0,
+                None,
+                ExpiredVisibility::from_bool(true),
+            )
+            .unwrap();
+        assert_eq!(h_all.len(), 5);
+        assert_eq!(h_all.iter().filter(|m| m["ralo_deleted"] == true).count(), 3);
+        assert_eq!(h_all.iter().filter(|m| m["expired"] == true).count(), 1);
+
+        // history_many_with_visibility respects split visibility.
+        let aliases = vec!["peer-mix".to_owned(), "peer-only-ralo".to_owned()];
+        let (hm_ralo, _) = store
+            .history_many_with_visibility(
+                "user",
+                &aliases,
+                20,
+                0,
+                None,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(hm_ralo.len(), 5);
+        assert!(hm_ralo.iter().any(|m| m["id"] == "m-only-ralo" && m["ralo_deleted"] == true));
+        assert!(!hm_ralo.iter().any(|m| m["id"] == "m-srv-ttl"));
+
+        // threads_with_visibility hides peer-only-ralo by default and exposes last_ralo_deleted when included.
+        let threads_none = store.threads().unwrap();
+        assert!(!threads_none.iter().any(|t| t["thread_id"] == "peer-only-ralo"));
+        let mix_none = threads_none.iter().find(|t| t["thread_id"] == "peer-mix").unwrap();
+        assert_eq!(mix_none["count"], 1);
+        assert_eq!(mix_none["unread"], 1);
+        assert_eq!(mix_none["last_text"], "tin thuong");
+        assert!(mix_none.get("last_ralo_deleted").is_none());
+
+        let threads_ralo = store
+            .threads_with_visibility(ExpiredVisibility {
+                include_server_ttl: false,
+                include_ralo_deleted: true,
+            })
+            .unwrap();
+        let only_ralo_row = threads_ralo
+            .iter()
+            .find(|t| t["thread_id"] == "peer-only-ralo")
+            .unwrap();
+        assert_eq!(only_ralo_row["last_ralo_deleted"], true);
+        assert!(only_ralo_row.get("last_expired").is_none());
+        let mix_ralo = threads_ralo.iter().find(|t| t["thread_id"] == "peer-mix").unwrap();
+        assert_eq!(mix_ralo["count"], 4);
+        assert_eq!(mix_ralo["last_ralo_deleted"], true);
+
+        // Unread totals & threads exclude both server-TTL expired and ralo_deleted.
+        assert_eq!(store.unread_total().unwrap(), 1);
+        let unread_threads = store.unread_threads().unwrap();
+        assert_eq!(unread_threads, vec![("user".to_owned(), "peer-mix".to_owned())]);
+
+        // Search, export, attachments respect visibility.
+        let (_, total_def, _) = store.search_history("luu tru", None, None, 10, 0).unwrap();
+        assert_eq!(total_def, 0);
+        let (s_ralo, total_ralo, _) = store
+            .search_history_with_visibility(
+                "luu tru",
+                None,
+                None,
+                10,
+                0,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(total_ralo, 2);
+        assert_eq!(s_ralo.len(), 2);
+        assert!(s_ralo.iter().all(|m| m["ralo_deleted"] == true));
+
+        let (exp_none, _) = store.export_messages("user", "peer-mix", None, None, 20).unwrap();
+        assert_eq!(exp_none.len(), 1);
+        let (exp_ralo, _) = store
+            .export_messages_with_visibility(
+                "user",
+                "peer-mix",
+                None,
+                None,
+                20,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(exp_ralo.len(), 4);
+
+        assert!(store.m7_attachments("user", "peer-mix").unwrap().is_empty());
+        let att_ralo = store
+            .m7_attachments_with_visibility(
+                "user",
+                "peer-mix",
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(att_ralo.len(), 2);
+        assert!(att_ralo.iter().all(|(_, m)| m["ralo_deleted"] == true));
+
+        let (st_ralo, st_total, _) = store
+            .search_history_threads_with_visibility(
+                "luu tru",
+                Some("user"),
+                Some(&aliases),
+                10,
+                0,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(st_total, 2);
+        assert_eq!(st_ralo.len(), 2);
+
+        let (expm_ralo, _) = store
+            .export_messages_many_with_visibility(
+                "user",
+                &aliases,
+                None,
+                None,
+                20,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(expm_ralo.len(), 5);
+
+        let attm_ralo = store
+            .m7_attachments_many_with_visibility(
+                "user",
+                &aliases,
+                ExpiredVisibility {
+                    include_server_ttl: false,
+                    include_ralo_deleted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(attm_ralo.len(), 2);
+
+        // Notification candidates, deletion candidates, and poor-message scan skip ralo_deleted rows.
+        let notif = store.scan_recent_notification_candidates(50).unwrap();
+        let notif_ids: Vec<&str> = notif.iter().map(|(_, _, _, m)| m["id"].as_str().unwrap()).collect();
+        assert_eq!(notif_ids, vec!["m-normal"]);
+
+        let del_cands = store.deletion_candidates("user", "peer-mix", now).unwrap();
+        assert_eq!(del_cands.len(), 2);
+        let del_after = store.deletion_candidates_after("user", "peer-mix", now, 0.0_f64, "").unwrap();
+        assert_eq!(del_after.len(), 2);
+        let del_counts = store
+            .deletion_candidate_counts("user", "peer-mix", now, "fake-own", now - 86_400.0_f64)
+            .unwrap();
+        assert_eq!(del_counts.total, 2);
+
+        let poor = store.find_poor_messages(20).unwrap();
+        assert!(!poor.iter().any(|p| p.msg_id == "m-poor-ralo"));
+    }
+
+    #[test]
+    fn backfill_global_msg_id_updates_client_only_row_and_skips_collisions() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store
+            .record(
+                "group",
+                "9001",
+                &json!({
+                    "id": "",
+                    "client_id": "1001",
+                    "sender_id": "fake-own",
+                    "text": "xin chao",
+                    "time": 1_730_538_800.0,
+                    "raw": {"cliMsgId": "1001", "msgId": ""}
+                }),
+            )
+            .unwrap();
+        assert!(!store.backfill_global_msg_id("group", "9001", "1001", "0").unwrap());
+        assert!(!store.backfill_global_msg_id("group", "9001", "1001", "1001").unwrap());
+        assert!(store.backfill_global_msg_id("group", "9001", "1001", "555555").unwrap());
+        assert!(!store.backfill_global_msg_id("group", "9001", "1001", "555555").unwrap());
+        assert!(!store.backfill_global_msg_id("group", "9001", "1001", "666666").unwrap());
+
+        let (hist, _) = store.history("group", "9001", 10, 0, None).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["id"], "555555");
+        assert_eq!(hist[0]["global_msg_id"], "555555");
+        assert_eq!(hist[0]["raw"]["msgId"], "555555");
+        assert_eq!(hist[0]["raw"]["globalMsgId"], "555555");
+
+        store
+            .record(
+                "group",
+                "9001",
+                &json!({
+                    "id": "",
+                    "client_id": "1002",
+                    "sender_id": "fake-own",
+                    "text": "thu hai",
+                    "time": 1_730_538_805.0,
+                    "raw": {"cliMsgId": "1002", "msgId": ""}
+                }),
+            )
+            .unwrap();
+        assert!(!store.backfill_global_msg_id("group", "9001", "1002", "555555").unwrap());
+        assert!(
+            store
+                .backfill_global_msg_id_many(
+                    "group",
+                    &["other-alias".to_owned(), "9001".to_owned()],
+                    "1002",
+                    "777777",
+                )
+                .unwrap()
+        );
+        assert!(store.has_message_id("group", "9001", "777777").unwrap());
+    }
+
+    #[test]
+    fn sync_conversation_ttl_snapshot_reconciles_and_allows_older_server_ts_after_reset() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        assert!(store.set_conversation_ttl("group", "g1", 86_400_000_i64, 100.0).unwrap());
+        assert!(store.set_conversation_ttl("group", "g2", 604_800_000_i64, 1_900_000_000.0).unwrap());
+        assert!(store.set_conversation_ttl("user", "u1", 86_400_000_i64, 200.0).unwrap());
+
+        let active = vec![
+            ("group", "g1".to_owned(), 86_400_000_i64, None),
+            ("group", "g3".to_owned(), 2_592_000_000_i64, Some(1_730_538_800_000.0_f64)),
+            ("user", "u1".to_owned(), 604_800_000_i64, Some(150.0_f64)),
+        ];
+        let changed = store.sync_conversation_ttl_snapshot(&active).unwrap();
+        assert!(changed.contains(&("group".to_owned(), "g3".to_owned(), 2_592_000_000_i64)));
+        assert!(changed.contains(&("group".to_owned(), "g2".to_owned(), 0_i64)));
+        assert!(!changed.iter().any(|(_, t, _)| t == "g1" || t == "u1"));
+
+        assert_eq!(store.get_conversation_ttl("group", "g1").unwrap(), Some(86_400_000_i64));
+        assert_eq!(store.get_conversation_ttl("group", "g2").unwrap(), Some(0_i64));
+        assert_eq!(store.get_conversation_ttl("group", "g3").unwrap(), Some(2_592_000_000_i64));
+        assert_eq!(store.get_conversation_ttl("user", "u1").unwrap(), Some(86_400_000_i64));
+
+        assert!(store.set_conversation_ttl("group", "g2", 86_400_000_i64, 1_730_538_900.0).unwrap());
+        assert_eq!(store.get_conversation_ttl("group", "g2").unwrap(), Some(86_400_000_i64));
+    }
+
+    #[test]
+    fn cloud_history_many_helpers_handle_aliases_cursors_and_offsets() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        assert_eq!(store.thread_message_count_many("user", &[]).unwrap(), 0);
+        assert_eq!(store.oldest_cloud_cursor_many("user", &[]).unwrap(), None);
+        assert_eq!(store.client_msg_id_for_global_many("user", &[], "100").unwrap(), None);
+        assert_eq!(store.history_offset_after_global_many("user", &[], "100", false).unwrap(), None);
+
+        // Bản ghi cũ nhất không có mã số dương toàn cục -> bị bỏ qua khi tìm con trỏ.
+        store.record("user", "t-pc", &json!({
+            "id": "local-only", "sender_id": "t-pc", "text": "tam", "time": 5.0,
+            "raw": {"msgId": "local-only"}
+        })).unwrap();
+        // Bản ghi cũ nhất có msgId dạng số dương, lấy cmi từ raw.cliMsgId.
+        store.record("user", "t-mob", &json!({
+            "id": "m100", "sender_id": "t-mob", "text": "mot", "time": 10.0,
+            "raw": {"msgId": "100", "cliMsgId": "1001"}
+        })).unwrap();
+        // Tin hết hạn nằm giữa lịch sử.
+        store.record("user", "t-pc", &json!({
+            "id": "m150", "global_msg_id": "150", "sender_id": "t-pc", "text": "het han", "time": 15.0,
+            "ttl": 1000,
+            "raw": {"msgId": "150", "ttl": 1000}
+        })).unwrap();
+        // Tin trùng nhau trên hai bí danh cùng một global_msg_id.
+        store.record("user", "t-pc", &json!({
+            "id": "pc-200", "global_msg_id": "200", "client_id": "2002", "sender_id": "t-pc", "text": "hai", "time": 20.0,
+            "raw": {"msgId": "pc-200", "globalMsgId": "200"}
+        })).unwrap();
+        store.record("user", "t-mob", &json!({
+            "id": "200", "global_msg_id": "200", "client_id": "2002", "sender_id": "t-mob", "text": "hai", "time": 20.0,
+            "raw": {"msgId": "200", "globalMsgId": "200"}
+        })).unwrap();
+        store.record("user", "t-mob", &json!({
+            "id": "300", "global_msg_id": "300", "sender_id": "t-mob", "text": "ba", "time": 30.0,
+            "raw": {"msgId": "300", "globalMsgId": "300"}
+        })).unwrap();
+
+        let aliases = vec!["t-pc".to_owned(), " ".to_owned(), "t-mob".to_owned(), "t-pc".to_owned()];
+        assert_eq!(store.thread_message_count_many("user", &["t-pc".to_owned()]).unwrap(), 3);
+        assert_eq!(store.thread_message_count_many("user", &aliases).unwrap(), 6);
+
+        assert_eq!(store.oldest_cloud_cursor_many("user", &aliases).unwrap(), Some((1001, 100)));
+        assert_eq!(store.client_msg_id_for_global_many("user", &aliases, "200").unwrap(), Some(2002));
+        assert_eq!(store.client_msg_id_for_global_many("user", &aliases, "100").unwrap(), Some(1001));
+        assert_eq!(store.client_msg_id_for_global_many("user", &aliases, "300").unwrap(), None);
+        assert_eq!(store.client_msg_id_for_global_many("user", &aliases, " ").unwrap(), None);
+
+        // Thứ tự mới -> cũ (không gồm tin hết hạn): 300 (1), 200 đã khử trùng (2), 100 (3), local-only (4).
+        let off_200 = store.history_offset_after_global_many("user", &aliases, "200", false).unwrap();
+        assert_eq!(off_200, Some(2));
+        assert_eq!(store.history_offset_after_global_many("user", &aliases, "100", false).unwrap(), Some(3));
+        let (older_page, more) = store.history_many_with_options("user", &aliases, 10, off_200.unwrap(), None, false).unwrap();
+        assert!(!more);
+        let older_ids: Vec<&str> = older_page.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(older_ids, vec!["local-only", "m100"]);
+
+        // Khi gồm cả tin hết hạn, mốc 150 xuất hiện ở vị trí thứ 3 (sau 300, 200).
+        assert_eq!(store.history_offset_after_global_many("user", &aliases, "150", false).unwrap(), None);
+        assert_eq!(store.history_offset_after_global_many("user", &aliases, "150", true).unwrap(), Some(3));
+        assert_eq!(store.history_offset_after_global_many("user", &aliases, "999", true).unwrap(), None);
+    }
 }
 
 // M7: exact attachment lookup on the already account-bound database.
@@ -8188,6 +10772,10 @@ impl Store {
     }
 
     pub(crate) fn m7_attachments_with_options(&self, kind: &str, thread: &str, include_expired: bool) -> Result<Vec<(String,Value)>, Error> {
+        self.m7_attachments_with_visibility(kind, thread, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub(crate) fn m7_attachments_with_visibility(&self, kind: &str, thread: &str, vis: ExpiredVisibility) -> Result<Vec<(String,Value)>, Error> {
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare("SELECT msg_id,raw_json FROM messages WHERE thread_type=? AND thread_id=? AND msg_type IN ('file','photo','video','voice') ORDER BY ts DESC,rowid DESC LIMIT 2000")?;
@@ -8198,12 +10786,16 @@ impl Store {
             let raw: String = row.get(1)?;
             let val: Value = serde_json::from_str(&raw).map_err(|_| Error::Database)?;
             let mut healed = crate::ingress::heal(&val, &self.uid);
-            let expired = is_zalo_ttl_expired(&healed, now);
-            if !include_expired && expired {
+            let ttl_expired = is_zalo_ttl_expired(&healed, now);
+            let ralo_deleted = is_ralo_auto_deleted(&healed);
+            if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                 continue;
             }
-            if include_expired && expired {
+            if ttl_expired {
                 healed["expired"] = json!(true);
+            }
+            if ralo_deleted {
+                healed["ralo_deleted"] = json!(true);
             }
             bytes += raw.len();
             if bytes > 8 * 1024 * 1024 { break; }
@@ -8252,6 +10844,10 @@ impl Store {
     }
 
     pub(crate) fn m7_attachments_many_with_options(&self, kind: &str, threads: &[String], include_expired: bool) -> Result<Vec<(String, String, Value)>, Error> {
+        self.m7_attachments_many_with_visibility(kind, threads, ExpiredVisibility::from_bool(include_expired))
+    }
+
+    pub(crate) fn m7_attachments_many_with_visibility(&self, kind: &str, threads: &[String], vis: ExpiredVisibility) -> Result<Vec<(String, String, Value)>, Error> {
         let uniq = dedup_threads(threads, Some(16));
         if uniq.is_empty() {
             return Ok(Vec::new());
@@ -8285,12 +10881,16 @@ impl Store {
             let raw: String = row.get(2)?;
             let val: Value = serde_json::from_str(&raw).map_err(|_| Error::Database)?;
             let mut healed = crate::ingress::heal(&val, &self.uid);
-            let expired = is_zalo_ttl_expired(&healed, now);
-            if !include_expired && expired {
+            let ttl_expired = is_zalo_ttl_expired(&healed, now);
+            let ralo_deleted = is_ralo_auto_deleted(&healed);
+            if (ttl_expired && !vis.include_server_ttl) || (ralo_deleted && !vis.include_ralo_deleted) {
                 continue;
             }
-            if include_expired && expired {
+            if ttl_expired {
                 healed["expired"] = json!(true);
+            }
+            if ralo_deleted {
+                healed["ralo_deleted"] = json!(true);
             }
             if !msg_id.is_empty() {
                 seen.insert(msg_id.clone());

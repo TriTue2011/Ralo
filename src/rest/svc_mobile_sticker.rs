@@ -9,14 +9,14 @@ use super::super::{App, error, send::bad};
 use super::mobile_common::{
     dispatch_with, http_get, mobile_error_response, parse_bool_default, parse_i64_default,
     parse_optional_i64, parse_optional_str, parse_page_param, parse_positive_i32,
-    parse_required_str, parse_thread_kind, resolve_host, socket_call_checked, socket_checked,
+    parse_required_str, parse_thread_kind, resolve_hosts, socket_call_checked, socket_checked,
 };
 use crate::mobile::{
     crypto::extract_zcid_identity,
     login::MobileError,
     session::MobileSession,
     sticker_ops::*,
-    svc_common::resolve_suggest_sticker_host,
+    svc_common::resolve_suggest_sticker_hosts,
 };
 
 /// Domain E actions supported in Mobile mode (`mobile: true` in capability matrix).
@@ -96,8 +96,8 @@ async fn execute(
         }
         "get_recommended_stickers" => mobile_recommended_stickers(app, session_gen).await,
         "get_sticker_suggest_keywords" => {
-            let host =
-                resolve_host(app, session_gen, resolve_suggest_sticker_host(&session)).await?;
+            let hosts =
+                resolve_hosts(app, session_gen, resolve_suggest_sticker_hosts(&session)).await?;
             let device = app.zalo.mobile.login_snapshot().device;
             let (zcid_imei, zcid_model) = extract_zcid_identity(&session.zcid);
             let imei = device
@@ -115,7 +115,7 @@ async fn execute(
                 app,
                 session_gen,
                 &session,
-                &host,
+                &hosts,
                 "/suggestion/v3/getListKeyword",
                 &params,
             )

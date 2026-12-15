@@ -1624,3 +1624,1710 @@ async fn mobile_send_ralo_auto_delete_rules_schedule_and_tick_mobile_execute() {
 
     fake_sock.peer.abort();
 }
+
+#[tokio::test]
+async fn pc_send_sticker_quote_ralo_auto_delete_and_schedule_disk_failure() {
+    let (app, root, _fake, state, cookie) = setup().await;
+
+    let before = state.calls.lock().unwrap().len();
+    for (action, payload) in [
+        (
+            "send_sticker",
+            json!({"type":"user","thread_id":"fake-peer","sticker_id":123,"ralo_tu_xoa_sau":"bad"}),
+        ),
+        (
+            "quote_message",
+            json!({"type":"user","thread_id":"fake-peer","msg_id":"1","text":"hi","qmsg_owner":"fake-peer","ralo_tu_xoa_sau":"bad"}),
+        ),
+    ] {
+        let (code, _, body) = send(
+            &app,
+            "POST",
+            &format!("/api/svc/{action}"),
+            &cookie,
+            payload.to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "{action}: {body}");
+    }
+    assert_eq!(state.calls.lock().unwrap().len(), before);
+
+    let t0 = crate::auth::now();
+    let (c_stk, _, r_stk) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({"type":"user","thread_id":"fake-peer","sticker_id":123,"cate_id":45,"ralo_tu_xoa_sau":"45s"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_stk, 200, "{r_stk}");
+    assert_eq!(r_stk["ok"], true);
+    assert_eq!(state.calls.lock().unwrap().last().unwrap().1, "/api/message/sticker");
+    assert_eq!(state.calls.lock().unwrap().last().unwrap().2["ttl"], 0);
+    let stk_job = &r_stk["ralo_auto_delete"];
+    assert_eq!(stk_job["status"], "pending");
+    assert_eq!(stk_job["mode"], "auto");
+    assert_eq!(stk_job["type"], "user");
+    assert_eq!(stk_job["thread_id"], "fake-peer");
+    assert_eq!(stk_job["message"]["kind"], "sticker");
+    assert_eq!(stk_job["message"]["id"], r_stk["data"]["msgId"]);
+    let delta_stk = stk_job["at"].as_f64().unwrap() - t0;
+    assert!((40.0_f64..=50.0_f64).contains(&delta_stk), "delta={delta_stk}");
+
+    let (c_qt, _, r_qt) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "group",
+            "thread_id": "fake-group",
+            "msg_id": "fake-mid",
+            "qmsg_owner": "fake-sender",
+            "qmsg_cli_id": "123",
+            "text": "tra loi ralo",
+            "ralo_tu_xoa_sau": "30s",
+            "ralo_che_do": "thu_hoi"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_qt, 200, "{r_qt}");
+    assert_eq!(r_qt["ok"], true);
+    assert_eq!(state.calls.lock().unwrap().last().unwrap().1, "/api/group/quote");
+    let qt_job = &r_qt["ralo_auto_delete"];
+    assert_eq!(qt_job["status"], "pending");
+    assert_eq!(qt_job["mode"], "thu_hoi");
+    assert_eq!(qt_job["type"], "group");
+    assert_eq!(qt_job["thread_id"], "fake-group");
+    assert_eq!(qt_job["message"]["text"], "tra loi ralo");
+    assert_eq!(qt_job["message"]["id"], r_qt["data"]["msgId"]);
+
+    let (c_list, _, list) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(c_list, 200, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 2);
+
+    // Gây lỗi ghi đĩa trên auto_delete.json -> gửi vẫn thành công nhưng trả 503 báo chưa đặt được lịch.
+    let ad_path = root.0.join("auto_delete.json");
+    if ad_path.exists() {
+        std::fs::remove_file(&ad_path).unwrap();
+    }
+    std::fs::create_dir_all(&ad_path).unwrap();
+
+    for (path, payload) in [
+        (
+            "/api/thread/fake-peer/send",
+            json!({"message":"tin ralo loi dia","ralo_tu_xoa_sau":"30s"}),
+        ),
+        (
+            "/api/thread/fake-peer/send",
+            json!({"message":"a".repeat(3001),"ralo_tu_xoa_sau":"30s"}),
+        ),
+        (
+            "/api/svc/send_sticker",
+            json!({"type":"user","thread_id":"fake-peer","sticker_id":124,"cate_id":45,"ralo_tu_xoa_sau":"30s"}),
+        ),
+        (
+            "/api/svc/quote_message",
+            json!({"type":"group","thread_id":"fake-group","msg_id":"fake-mid","qmsg_owner":"fake-sender","qmsg_cli_id":"123","text":"tra loi loi dia","ralo_tu_xoa_sau":"30s"}),
+        ),
+    ] {
+        let (code, _, res) = send(&app, "POST", path, &cookie, payload.to_string()).await;
+        assert_eq!(code, 503, "{path}: {res}");
+        assert_eq!(res["ok"], false, "{path}: {res}");
+        assert_eq!(res["sent"], true, "{path}: {res}");
+        assert_eq!(res["status"], super::send::RALO_SCHEDULE_FAILED_CODE, "{path}: {res}");
+        assert_eq!(res["error"], super::send::RALO_SCHEDULE_FAILED_CODE, "{path}: {res}");
+        assert_eq!(res["ralo_auto_delete_status"], "failed", "{path}: {res}");
+        assert!(res["ralo_auto_delete_error"].as_str().is_some_and(|s| !s.is_empty()), "{path}: {res}");
+        assert!(res["warning"].as_str().is_some_and(|s| s.contains("Đã gửi tin")), "{path}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn mobile_send_sticker_and_quote_ralo_auto_delete_schedules_and_disk_failure() {
+    let root = Fixture::new();
+    let replies = vec![
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+    ];
+    let (port, fake_sock) = super::mobile_test_harness::spawn_fake_mobile_socket(100, replies).await;
+    let session =
+        super::mobile_test_harness::session_with_fake_socket_and_http(100, port, None, &[]);
+    super::mobile_test_harness::seed_mobile_account(&root, session);
+    let app = super::router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    for (action, payload) in [
+        (
+            "send_sticker",
+            json!({"type":"user","thread_id":"42","sticker_id":101,"cate_id":12,"ralo_tu_xoa_sau":"bad"}),
+        ),
+        (
+            "quote_message",
+            json!({"type":"group","thread_id":"900","msg_id":"666","qmsg_cli_id":"665","qmsg_owner":"303","text":"tra loi","ralo_tu_xoa_sau":"bad"}),
+        ),
+    ] {
+        let (code, _, body) = send(
+            &app,
+            "POST",
+            &format!("/api/svc/{action}"),
+            &cookie,
+            payload.to_string(),
+        )
+        .await;
+        assert_eq!(code, 400, "{action}: {body}");
+    }
+    assert!(fake_sock.recorded.lock().unwrap().is_empty());
+
+    let t0 = crate::auth::now();
+    let (c_stk, _, r_stk) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({"type":"user","thread_id":"42","sticker_id":101,"cate_id":12,"ralo_tu_xoa_sau":"60s"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_stk, 200, "{r_stk}");
+    assert_eq!(r_stk["ok"], true);
+    assert_eq!(r_stk["ralo_auto_delete"]["status"], "pending");
+    assert_eq!(r_stk["ralo_auto_delete"]["mode"], "auto");
+    assert_eq!(r_stk["ralo_auto_delete"]["type"], "user");
+    assert_eq!(r_stk["ralo_auto_delete"]["thread_id"], "42");
+    assert_eq!(r_stk["message"]["kind"], "sticker");
+    let delta_stk = r_stk["ralo_auto_delete"]["at"].as_f64().unwrap() - t0;
+    assert!((55.0_f64..=65.0_f64).contains(&delta_stk), "delta={delta_stk}");
+
+    let (c_qt, _, r_qt) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "group",
+            "thread_id": "900",
+            "msg_id": "666",
+            "qmsg_cli_id": "665",
+            "qmsg_owner": "303",
+            "text": "tra loi mobile ralo",
+            "qmsg_msg_type": "webchat",
+            "qmsg": "goc",
+            "ralo_tu_xoa_sau": "60s",
+            "ralo_che_do": "thu_hoi"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_qt, 200, "{r_qt}");
+    assert_eq!(r_qt["ok"], true);
+    assert_eq!(r_qt["ralo_auto_delete"]["status"], "pending");
+    assert_eq!(r_qt["ralo_auto_delete"]["mode"], "thu_hoi");
+    assert_eq!(r_qt["ralo_auto_delete"]["type"], "group");
+    assert_eq!(r_qt["ralo_auto_delete"]["thread_id"], "900");
+    assert_eq!(r_qt["message"]["text"], "tra loi mobile ralo");
+
+    let (c_list, _, list) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(c_list, 200, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 2);
+
+    let ad_path = root.0.join("auto_delete.json");
+    if ad_path.exists() {
+        std::fs::remove_file(&ad_path).unwrap();
+    }
+    std::fs::create_dir_all(&ad_path).unwrap();
+
+    for (path, payload) in [
+        (
+            "/api/thread/42/send",
+            json!({"message":"mobile loi dia","ralo_tu_xoa_sau":"30s"}),
+        ),
+        (
+            "/api/svc/send_sticker",
+            json!({"type":"user","thread_id":"42","sticker_id":102,"cate_id":12,"ralo_tu_xoa_sau":"30s"}),
+        ),
+        (
+            "/api/svc/quote_message",
+            json!({
+                "type": "group",
+                "thread_id": "900",
+                "msg_id": "667",
+                "qmsg_cli_id": "665",
+                "qmsg_owner": "303",
+                "text": "tra loi loi dia",
+                "qmsg_msg_type": "webchat",
+                "qmsg": "goc",
+                "ralo_tu_xoa_sau": "30s"
+            }),
+        ),
+    ] {
+        let (code, _, res) = send(&app, "POST", path, &cookie, payload.to_string()).await;
+        assert_eq!(code, 503, "{path}: {res}");
+        assert_eq!(res["ok"], false, "{path}: {res}");
+        assert_eq!(res["sent"], true, "{path}: {res}");
+        assert_eq!(res["status"], super::send::RALO_SCHEDULE_FAILED_CODE, "{path}: {res}");
+        assert_eq!(res["error"], super::send::RALO_SCHEDULE_FAILED_CODE, "{path}: {res}");
+        assert_eq!(res["ralo_auto_delete_status"], "failed", "{path}: {res}");
+        assert!(res["ralo_auto_delete_error"].as_str().is_some_and(|s| !s.is_empty()), "{path}: {res}");
+        assert!(res["warning"].as_str().is_some_and(|s| s.contains("Đã gửi tin")), "{path}: {res}");
+    }
+
+    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 5);
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn mobile_send_sticker_schedules_auto_delete_even_when_store_write_fails() {
+    let root = Fixture::new();
+    let replies = vec![
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+        super::mobile_test_harness::FakeSocketReply::send_ack(),
+    ];
+    let (port, fake_sock) = super::mobile_test_harness::spawn_fake_mobile_socket(100, replies).await;
+    let session =
+        super::mobile_test_harness::session_with_fake_socket_and_http(100, port, None, &[]);
+    super::mobile_test_harness::seed_mobile_account(&root, session);
+    let app = super::router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code1, _, res1) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({"type":"user","thread_id":"42","sticker_id":101,"cate_id":12}).to_string(),
+    )
+    .await;
+    assert_eq!(code1, 200, "{res1}");
+    assert_eq!(res1["ok"], true, "{res1}");
+    assert_eq!(res1["storage_status"], "saved", "{res1}");
+
+    {
+        let conn = rusqlite::Connection::open(root.0.join("messages.db")).unwrap();
+        conn.execute(
+            "CREATE TRIGGER fail_messages_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (code2, _, res2) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({
+            "type": "user",
+            "thread_id": "42",
+            "sticker_id": 102,
+            "cate_id": 12,
+            "ralo_tu_xoa_sau": "60s",
+            "ralo_che_do": "thu_hoi"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code2, 503, "{res2}");
+    assert_eq!(res2["ok"], false, "{res2}");
+    assert_eq!(res2["sent"], true, "{res2}");
+    assert_eq!(res2["error"], "da_gui_nhung_khong_luu_duoc_tin", "{res2}");
+    assert_eq!(res2["status"], "da_gui_nhung_khong_luu_duoc_tin", "{res2}");
+    assert_eq!(res2["storage_status"], "failed", "{res2}");
+    assert!(res2["storage_error"].as_str().is_some_and(|s| !s.is_empty()), "{res2}");
+    assert_eq!(res2["ralo_auto_delete_status"], "scheduled", "{res2}");
+    assert_eq!(res2["ralo_auto_delete"]["status"], "pending", "{res2}");
+    assert_eq!(res2["ralo_auto_delete"]["mode"], "thu_hoi", "{res2}");
+    assert_eq!(res2["ralo_auto_delete"]["thread_id"], "42", "{res2}");
+    assert_eq!(
+        res2["ralo_auto_delete"]["message"]["client_id"],
+        res2["data"]["cliMsgId"],
+        "{res2}"
+    );
+
+    let (c_list, _, list) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(c_list, 200, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1, "{list}");
+
+    let ad_path = root.0.join("auto_delete.json");
+    if ad_path.exists() {
+        std::fs::remove_file(&ad_path).unwrap();
+    }
+    std::fs::create_dir_all(&ad_path).unwrap();
+
+    let (code3, _, res3) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        json!({
+            "type": "user",
+            "thread_id": "42",
+            "sticker_id": 103,
+            "cate_id": 12,
+            "ralo_tu_xoa_sau": "60s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(code3, 503, "{res3}");
+    assert_eq!(res3["ok"], false, "{res3}");
+    assert_eq!(res3["sent"], true, "{res3}");
+    assert_eq!(res3["error"], super::send::RALO_SCHEDULE_FAILED_CODE, "{res3}");
+    assert_eq!(res3["storage_status"], "failed", "{res3}");
+    assert!(res3["storage_error"].as_str().is_some_and(|s| !s.is_empty()), "{res3}");
+    assert_eq!(res3["ralo_auto_delete_status"], "failed", "{res3}");
+    assert!(res3["ralo_auto_delete_error"].as_str().is_some_and(|s| !s.is_empty()), "{res3}");
+    assert!(
+        res3["warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("kho") && s.contains("lịch")),
+        "{res3}"
+    );
+
+    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 3);
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn pc_send_text_and_file_schedule_auto_delete_when_store_write_fails() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    let (app, root, _fake, state, cookie) = setup().await;
+
+    let (c_ok, _, r_ok) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "pc binhthuong"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_ok, 200, "{r_ok}");
+    assert_eq!(r_ok["ok"], true, "{r_ok}");
+
+    {
+        let conn = rusqlite::Connection::open(root.0.join("messages.db")).unwrap();
+        conn.execute(
+            "CREATE TRIGGER fail_messages_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (c_txt, _, r_txt) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({
+            "message": "pc text loi kho",
+            "ralo_tu_xoa_sau": "60s",
+            "ralo_che_do": "thu_hoi"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_txt, 503, "{r_txt}");
+    assert_eq!(r_txt["ok"], false, "{r_txt}");
+    assert_eq!(r_txt["sent"], true, "{r_txt}");
+    assert_eq!(r_txt["error"], super::send::STORAGE_FAILED_CODE, "{r_txt}");
+    assert_eq!(r_txt["status"], super::send::STORAGE_FAILED_CODE, "{r_txt}");
+    assert_eq!(r_txt["storage_status"], "failed", "{r_txt}");
+    assert!(
+        r_txt["storage_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{r_txt}"
+    );
+    assert_eq!(r_txt["ralo_auto_delete_status"], "scheduled", "{r_txt}");
+    assert_eq!(r_txt["ralo_auto_delete"]["status"], "pending", "{r_txt}");
+    assert_eq!(r_txt["ralo_auto_delete"]["mode"], "thu_hoi", "{r_txt}");
+    assert_eq!(r_txt["ralo_auto_delete"]["thread_id"], "fake-peer", "{r_txt}");
+    assert_eq!(
+        r_txt["ralo_auto_delete"]["message"]["id"],
+        r_txt["data"]["msgId"],
+        "{r_txt}"
+    );
+    assert!(
+        r_txt["warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("kho") && s.contains("lịch")),
+        "{r_txt}"
+    );
+
+    let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+    let mut mp = Vec::new();
+    for (k, v) in [
+        ("kind", "photo"),
+        ("width", "10"),
+        ("height", "10"),
+        ("ralo_tu_xoa_sau", "60s"),
+        ("ralo_che_do", "thu_hoi"),
+    ] {
+        mp.extend_from_slice(
+            format!("--r\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp.extend_from_slice(
+        b"--r\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pic.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n",
+    );
+    mp.extend_from_slice(jpeg);
+    mp.extend_from_slice(b"\r\n--r--\r\n");
+
+    let req = HttpRequest::builder()
+        .method("POST")
+        .uri("/api/thread/fake-peer/sendfile")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=r")
+        .body(Body::from(mp))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let c_file = resp.status().as_u16();
+    let raw_file = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let r_file: Value = serde_json::from_slice(&raw_file).unwrap();
+    assert_eq!(c_file, 503, "{r_file}");
+    assert_eq!(r_file["ok"], false, "{r_file}");
+    assert_eq!(r_file["sent"], true, "{r_file}");
+    assert_eq!(r_file["error"], super::send::STORAGE_FAILED_CODE, "{r_file}");
+    assert_eq!(r_file["status"], super::send::STORAGE_FAILED_CODE, "{r_file}");
+    assert_eq!(r_file["storage_status"], "failed", "{r_file}");
+    assert!(
+        r_file["storage_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{r_file}"
+    );
+    assert_eq!(r_file["ralo_auto_delete_status"], "scheduled", "{r_file}");
+    assert_eq!(r_file["ralo_auto_delete"]["status"], "pending", "{r_file}");
+    assert_eq!(r_file["ralo_auto_delete"]["mode"], "thu_hoi", "{r_file}");
+    assert_eq!(r_file["ralo_auto_delete"]["thread_id"], "fake-peer", "{r_file}");
+    assert_eq!(r_file["ralo_auto_delete"]["message"]["kind"], "photo", "{r_file}");
+    assert_eq!(
+        r_file["ralo_auto_delete"]["message"]["id"],
+        r_file["data"]["msgId"],
+        "{r_file}"
+    );
+
+    let (c_list, _, list) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+    assert_eq!(c_list, 200, "{list}");
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 2, "{list}");
+
+    let ad_path = root.0.join("auto_delete.json");
+    if ad_path.exists() {
+        std::fs::remove_file(&ad_path).unwrap();
+    }
+    std::fs::create_dir_all(&ad_path).unwrap();
+
+    let (c_both, _, r_both) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({
+            "message": "pc loi ca hai",
+            "ralo_tu_xoa_sau": "60s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_both, 503, "{r_both}");
+    assert_eq!(r_both["ok"], false, "{r_both}");
+    assert_eq!(r_both["sent"], true, "{r_both}");
+    assert_eq!(
+        r_both["error"],
+        super::send::RALO_SCHEDULE_FAILED_CODE,
+        "{r_both}"
+    );
+    assert_eq!(r_both["storage_status"], "failed", "{r_both}");
+    assert!(
+        r_both["storage_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{r_both}"
+    );
+    assert_eq!(r_both["ralo_auto_delete_status"], "failed", "{r_both}");
+    assert!(
+        r_both["ralo_auto_delete_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{r_both}"
+    );
+    assert!(
+        r_both["warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("kho") && s.contains("lịch")),
+        "{r_both}"
+    );
+
+    assert_eq!(state.calls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn mobile_auto_delete_hai_phia_group_delete_for_everyone_and_error_reasons() {
+    let root = Fixture::new();
+    {
+        let store = crate::store::Store::open(&root.0, "100").unwrap();
+        let now = crate::auth::now();
+        for (kind, tid, mid, cid, sid, is_self, text, msg_type) in [
+            ("group", "900001796", "9101", "8101", "100", true, "tin cua minh 1", "webchat"),
+            ("group", "900001796", "", "8108", "100", true, "tin cua minh moi gui", "webchat"),
+            ("group", "900001796", "9103", "8103", "100", true, "tin cua minh auto fallback", "webchat"),
+            ("group", "900001796", "9102", "8102", "100", true, "tin nhom thu hoi", "webchat"),
+            ("user", "42", "9104", "8104", "100", true, "tin 1-1 thu hoi", "webchat"),
+            ("group", "900001796", "9105", "8105", "2500000000", false, "tin nguoi khac photo", "chat.photo"),
+            ("group", "900001796", "9106", "8106", "55", false, "tin nguoi khac loi 219", "webchat"),
+            ("group", "900001796", "9107", "8107", "55", false, "tin nguoi khac loi 114", "webchat"),
+        ] {
+            let doc_id = if mid.is_empty() { cid } else { mid };
+            store
+                .record(
+                    kind,
+                    tid,
+                    &json!({
+                        "id": doc_id,
+                        "client_id": cid,
+                        "sender_id": sid,
+                        "is_self": is_self,
+                        "text": text,
+                        "time": now,
+                        "raw": {
+                            "msgId": mid,
+                            "cliMsgId": cid,
+                            "uidFrom": sid,
+                            "idTo": tid,
+                            "msgType": msg_type,
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+    }
+
+    let replies = vec![
+        // Case 1: own group 9101 + hai_phia -> 205/3 (il=2)
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 2: own group freshly-sent 8108 + hai_phia -> 205/3 (il=2, gmi="")
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 3: own group 9103 + auto -> 205/3 (il=2) fails -219, fallback 205/3 (il=1)
+        super::mobile_test_harness::FakeSocketReply::Json(json!({
+            "error_code": -219,
+            "error_message": "Invalid data"
+        })),
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 4: own group 9102 + thu_hoi -> 204/2
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 5: own user 9104 + thu_hoi -> 114/2
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 6: other group 9105 + hai_phia -> 205/3 (il=2)
+        super::mobile_test_harness::FakeSocketReply::Json(json!({"error_code": 0})),
+        // Case 7: other group 9106 + hai_phia -> 205/3 fails -219
+        super::mobile_test_harness::FakeSocketReply::Json(json!({
+            "error_code": -219,
+            "error_message": "Invalid data"
+        })),
+        // Case 8: other group 9107 + hai_phia -> 205/3 fails 114
+        super::mobile_test_harness::FakeSocketReply::Json(json!({
+            "error_code": 114,
+            "error_message": "Permission denied"
+        })),
+    ];
+    let (port, fake_sock) = super::mobile_test_harness::spawn_fake_mobile_socket(100, replies).await;
+    let session =
+        super::mobile_test_harness::session_with_fake_socket_and_http(100, port, None, &[]);
+    super::mobile_test_harness::seed_mobile_account(&root, session);
+    let app = super::router(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_RECALL_POLL_MS", "50")])
+            .unwrap(),
+    );
+    let cookie = login_ok(&app).await;
+
+    let run_job = |kind: &'static str, tid: &'static str, mid: &'static str, mode: &'static str| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let (cj, _, job) = send(
+                &app,
+                "POST",
+                "/api/auto-delete/hen",
+                &cookie,
+                json!({
+                    "type": kind,
+                    "thread_id": tid,
+                    "message_id": mid,
+                    "luc": 0,
+                    "che_do": mode,
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(cj, 200, "{kind}/{mid}/{mode}: {job}");
+            let jid = job["id"].clone();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_, _, all) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+                    let found = all["jobs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|j| j["id"] == jid)
+                        .unwrap()
+                        .clone();
+                    if found["status"] != "pending" {
+                        return found;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Own group 9101 + hai_phia -> 205/3 delete for everyone (xoa_moi_nguoi).
+    let j1 = run_job("group", "900001796", "9101", "hai_phia").await;
+    assert_eq!(j1["status"], "done", "{j1}");
+    assert_eq!(j1["result"], "xoa_moi_nguoi", "{j1}");
+
+    // 2. Own group freshly-sent 8108 (raw.msgId == "") + hai_phia -> 205/3 with gmi == "".
+    let j2 = run_job("group", "900001796", "8108", "hai_phia").await;
+    assert_eq!(j2["status"], "done", "{j2}");
+    assert_eq!(j2["result"], "xoa_moi_nguoi", "{j2}");
+
+    // 3. Own group 9103 + auto -> 205/3 il=2 fails -219, falls back to 205/3 il=1 (phia_toi).
+    let j3 = run_job("group", "900001796", "9103", "auto").await;
+    assert_eq!(j3["status"], "done", "{j3}");
+    assert_eq!(j3["result"], "phia_toi", "{j3}");
+
+    // 4. Own group 9102 + thu_hoi -> 204/2 recall.
+    let j4 = run_job("group", "900001796", "9102", "thu_hoi").await;
+    assert_eq!(j4["status"], "done", "{j4}");
+    assert_eq!(j4["result"], "thu_hoi", "{j4}");
+
+    // 4b. Own 1-1 user + hai_phia -> fails immediately with 0 socket calls.
+    let calls_before_user_two_sided = fake_sock.recorded.lock().unwrap().len();
+    let j_user_two_sided = run_job("user", "42", "9104", "hai_phia").await;
+    assert_eq!(j_user_two_sided["status"], "failed", "{j_user_two_sided}");
+    assert!(
+        j_user_two_sided["result"]
+            .as_str()
+            .unwrap()
+            .contains("Chat riêng không xoá cho người kia được"),
+        "{j_user_two_sided}"
+    );
+    assert_eq!(
+        fake_sock.recorded.lock().unwrap().len(),
+        calls_before_user_two_sided
+    );
+
+    // 5. Own 1-1 user 9104 + thu_hoi -> 114/2 recall.
+    let j5 = run_job("user", "42", "9104", "thu_hoi").await;
+    assert_eq!(j5["status"], "done", "{j5}");
+    assert_eq!(j5["result"], "thu_hoi", "{j5}");
+
+    // 6. Other group 9105 (sender_id 2500000000, chat.photo) + hai_phia -> 205/3 il=2.
+    let j6 = run_job("group", "900001796", "9105", "hai_phia").await;
+    assert_eq!(j6["status"], "done", "{j6}");
+    assert_eq!(j6["result"], "xoa_moi_nguoi", "{j6}");
+
+    // 7. Other group 9106 + hai_phia -> -219 error without claiming admin permission.
+    let j7 = run_job("group", "900001796", "9106", "hai_phia").await;
+    assert_eq!(j7["status"], "failed", "{j7}");
+    let j7_res = j7["result"].as_str().unwrap();
+    assert!(j7_res.contains("-219"), "{j7}");
+    assert!(!j7_res.contains("quản trị"), "{j7}");
+
+    // 8. Other group 9107 + hai_phia -> 114 error mentioning admin permission.
+    let j8 = run_job("group", "900001796", "9107", "hai_phia").await;
+    assert_eq!(j8["status"], "failed", "{j8}");
+    let j8_res = j8["result"].as_str().unwrap();
+    assert!(j8_res.contains("114"), "{j8}");
+    assert!(j8_res.contains("quản trị"), "{j8}");
+
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 9);
+
+        // Call 0: Case 1 (own group 9101 + hai_phia -> 205/3 il=2)
+        assert_eq!((recorded[0].cmd, recorded[0].sub_cmd), (205, 3));
+        let del0: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(del0["il"], 2);
+        assert_eq!(del0["data"][0]["t"], 3);
+        assert_eq!(del0["data"][0]["ti"], 900001796_i64);
+        assert_eq!(del0["data"][0]["si"], 100_i64);
+        assert_eq!(del0["data"][0]["di"], 900001796_i64);
+        assert_eq!(del0["data"][0]["cmi"], "8101");
+        assert_eq!(del0["data"][0]["gmi"], "9101");
+        assert_eq!(del0["data"][0]["mt"], 1_i64);
+
+        // Call 1: Case 2 (own group freshly-sent 8108 + hai_phia -> 205/3 il=2, gmi == "")
+        assert_eq!((recorded[1].cmd, recorded[1].sub_cmd), (205, 3));
+        let del1: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        assert_eq!(del1["il"], 2);
+        assert_eq!(del1["data"][0]["t"], 3);
+        assert_eq!(del1["data"][0]["ti"], 900001796_i64);
+        assert_eq!(del1["data"][0]["si"], 100_i64);
+        assert_eq!(del1["data"][0]["di"], 900001796_i64);
+        assert_eq!(del1["data"][0]["cmi"], "8108");
+        assert_eq!(del1["data"][0]["gmi"], "");
+        assert_eq!(del1["data"][0]["mt"], 1_i64);
+
+        // Calls 2 & 3: Case 3 (own group 9103 + auto -> 205/3 il=2, fallback 205/3 il=1, never 204/2)
+        assert_eq!((recorded[2].cmd, recorded[2].sub_cmd), (205, 3));
+        let del2: Value = serde_json::from_slice(&recorded[2].body).unwrap();
+        assert_eq!(del2["il"], 2);
+        assert_eq!(del2["data"][0]["gmi"], "9103");
+
+        assert_eq!((recorded[3].cmd, recorded[3].sub_cmd), (205, 3));
+        let del3: Value = serde_json::from_slice(&recorded[3].body).unwrap();
+        assert_eq!(del3["il"], 1);
+        assert_eq!(del3["data"][0]["gmi"], "9103");
+
+        // Call 4: Case 4 (own group 9102 + thu_hoi -> 204/2 recall)
+        assert_eq!(
+            (
+                recorded[4].cmd,
+                recorded[4].sub_cmd,
+                recorded[4].msg_type,
+                recorded[4].destination,
+                recorded[4].destination_type
+            ),
+            (204, 2, 2, 900001796, 4)
+        );
+        assert_eq!(
+            recorded[4].body,
+            crate::mobile::chat::recall_body(900001796, 8102, 9102, 1, 100)
+        );
+
+        // Call 5: Case 5 (own user 9104 + thu_hoi -> 114/2 recall)
+        assert_eq!(
+            (
+                recorded[5].cmd,
+                recorded[5].sub_cmd,
+                recorded[5].msg_type,
+                recorded[5].destination,
+                recorded[5].destination_type
+            ),
+            (114, 2, 2, 42, 3)
+        );
+        assert_eq!(
+            recorded[5].body,
+            crate::mobile::chat::recall_body(42, 8104, 9104, 1, 100)
+        );
+
+        // Call 6: Case 6 (other group 9105 chat.photo + hai_phia -> 205/3 il=2, positive si)
+        assert_eq!((recorded[6].cmd, recorded[6].sub_cmd), (205, 3));
+        let del6: Value = serde_json::from_slice(&recorded[6].body).unwrap();
+        assert_eq!(del6["il"], 2);
+        assert_eq!(del6["data"][0]["t"], 3);
+        assert_eq!(del6["data"][0]["ti"], 900001796_i64);
+        assert_eq!(del6["data"][0]["si"], 2_500_000_000_i64);
+        assert_eq!(del6["data"][0]["di"], 900001796_i64);
+        assert_eq!(del6["data"][0]["cmi"], "8105");
+        assert_eq!(del6["data"][0]["gmi"], "9105");
+        assert_eq!(del6["data"][0]["mt"], 32_i64);
+
+        // Call 7: Case 7 (other group 9106 + hai_phia -> 205/3 il=2, -219)
+        assert_eq!((recorded[7].cmd, recorded[7].sub_cmd), (205, 3));
+        let del7: Value = serde_json::from_slice(&recorded[7].body).unwrap();
+        assert_eq!(del7["il"], 2);
+        assert_eq!(del7["data"][0]["gmi"], "9106");
+
+        // Call 8: Case 8 (other group 9107 + hai_phia -> 205/3 il=2, 114)
+        assert_eq!((recorded[8].cmd, recorded[8].sub_cmd), (205, 3));
+        let del8: Value = serde_json::from_slice(&recorded[8].body).unwrap();
+        assert_eq!(del8["il"], 2);
+        assert_eq!(del8["data"][0]["gmi"], "9107");
+    }
+
+    let store = crate::store::Store::open(&root.0, "100").unwrap();
+    let (u_hist, _) = store.history("user", "42", 20, 0, None).unwrap();
+    assert_eq!(
+        u_hist.iter().find(|m| m["id"] == "9104").unwrap()["recalled"],
+        true
+    );
+
+    let (g_hist, _) = store.history("group", "900001796", 20, 0, None).unwrap();
+    assert!(!g_hist.iter().any(|m| m["id"] == "9101"));
+    assert!(!g_hist.iter().any(|m| m["id"] == "8108" || m["client_id"] == "8108"));
+    assert!(!g_hist.iter().any(|m| m["id"] == "9103"));
+    assert_eq!(
+        g_hist.iter().find(|m| m["id"] == "9102").unwrap()["recalled"],
+        true
+    );
+    assert!(!g_hist.iter().any(|m| m["id"] == "9105"));
+    let kept_9106 = g_hist.iter().find(|m| m["id"] == "9106").unwrap();
+    assert_ne!(kept_9106.get("recalled"), Some(&json!(true)));
+    let kept_9107 = g_hist.iter().find(|m| m["id"] == "9107").unwrap();
+    assert_ne!(kept_9107.get("recalled"), Some(&json!(true)));
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn mobile_stop_disappearing_resets_ttl_and_next_send_has_no_ttl() {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use axum::{body::Body, http::Request as HttpRequest};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use futures_util::StreamExt as _;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        sync::{Notify, mpsc},
+    };
+    use tower::ServiceExt as _;
+    use crate::mobile::{
+        constants::{CHAT_ELEMENT_VERSION, SOCKET_KEY_DATA},
+        crypto::{SocketCrypto, pack_chat_element_frame, unpack_chat_element_frame},
+    };
+    use super::mobile_test_harness::{
+        CapturedSocketCall, FakeSocketReply, seed_mobile_account,
+        session_with_fake_socket_and_http,
+    };
+
+    let root = Fixture::new();
+    {
+        let store = crate::store::Store::open(&root.0, "100").unwrap();
+        store
+            .set_conversation_ttl("group", "900001796", 86_400_000_i64, 1_730_538_000.0_f64)
+            .unwrap();
+        store
+            .record(
+                "group",
+                "900001796",
+                &json!({
+                    "id": "7200",
+                    "client_id": "3200",
+                    "sender_id": "100",
+                    "is_self": true,
+                    "text": "tin truoc khi ngung tu xoa",
+                    "time": crate::auth::now(),
+                    "ttl": 86_400_000_i64,
+                    "raw": {
+                        "msgId": "7200",
+                        "cliMsgId": "3200",
+                        "uidFrom": "100",
+                        "idTo": "900001796",
+                        "msgType": "webchat",
+                        "ttl": 86_400_000_i64,
+                    }
+                }),
+            )
+            .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        FakeSocketReply::send_ack(),
+    ])));
+    let recorded = Arc::new(Mutex::new(Vec::<CapturedSocketCall>::new()));
+    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let connected_count = Arc::new(AtomicUsize::new(0));
+    let connected_notify = Arc::new(Notify::new());
+
+    let queue_srv = Arc::clone(&queue);
+    let recorded_srv = Arc::clone(&recorded);
+    let conn_count_srv = Arc::clone(&connected_count);
+    let conn_notify_srv = Arc::clone(&connected_notify);
+
+    let peer = tokio::spawn(async move {
+        let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(Duration::from_secs(30), listener.accept()).await
+        else {
+            return;
+        };
+        let Ok(Some(bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut preamble = Vec::new();
+            while !preamble.ends_with(b"\r\n\r\n") {
+                preamble.push(socket.read_u8().await.ok()?);
+            }
+            let size = socket.read_u32_le().await.ok()? as usize;
+            if size < 4 {
+                return None;
+            }
+            let mut bytes = vec![0_u8; size];
+            bytes[..4].copy_from_slice(&(size as u32).to_le_bytes());
+            socket.read_exact(&mut bytes[4..]).await.ok()?;
+            Some(bytes)
+        })
+        .await
+        else {
+            return;
+        };
+        let (auth, _, _) =
+            SocketCrypto::open_authen_frame(&bytes, [0x42_u8; 32], |_| Some([0x61_u8; 32]))
+                .unwrap();
+        let auth = unpack_chat_element_frame(&auth, SOCKET_KEY_DATA).unwrap();
+        let crypto = Arc::new(
+            SocketCrypto::new("ks_test_00000001", &STANDARD.encode([0x61_u8; 32])).unwrap(),
+        );
+        let ack = pack_chat_element_frame(
+            b"",
+            100,
+            3,
+            3,
+            1,
+            5,
+            auth.seq_id,
+            0,
+            0,
+            0,
+            0,
+            0,
+            CHAT_ELEMENT_VERSION,
+            SOCKET_KEY_DATA,
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        socket
+            .write_all(&crypto.seal_data_frame(&ack).unwrap())
+            .await
+            .unwrap();
+        conn_count_srv.fetch_add(1, Ordering::SeqCst);
+        conn_notify_srv.notify_waiters();
+
+        let (mut read_half, mut write_half) = socket.into_split();
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let writer_crypto = Arc::clone(&crypto);
+        let writer_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_wire = outbound_rx.recv() => {
+                        let Some(wire) = maybe_wire else { break; };
+                        if write_half.write_all(&wire).await.is_err() {
+                            break;
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                    maybe_push = push_rx.recv() => {
+                        let Some(body) = maybe_push else { break; };
+                        let ce = pack_chat_element_frame(
+                            &body,
+                            100,
+                            3,
+                            3,
+                            201,
+                            83,
+                            9001,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            CHAT_ELEMENT_VERSION,
+                            SOCKET_KEY_DATA,
+                        );
+                        if let Ok(wire) = writer_crypto.seal_data_frame(&ce) {
+                            if write_half.write_all(&wire).await.is_err() {
+                                break;
+                            }
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        loop {
+            let Ok(Ok(size)) =
+                tokio::time::timeout(Duration::from_secs(30), read_half.read_u32_le()).await
+            else {
+                break;
+            };
+            let size = size as usize;
+            if size < 4 {
+                break;
+            }
+            let mut bytes = vec![0_u8; size];
+            bytes[..4].copy_from_slice(&(size as u32).to_le_bytes());
+            let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_half.read_exact(&mut bytes[4..]),
+            )
+            .await
+            else {
+                break;
+            };
+            let frame = unpack_chat_element_frame(
+                &crypto.open_data_frame(&bytes).unwrap(),
+                SOCKET_KEY_DATA,
+            )
+            .unwrap();
+            if matches!(frame.cmd, 2 | 121 | 122 | 224) || (frame.cmd == 202 && frame.sub_cmd == 3) {
+                continue;
+            }
+            recorded_srv.lock().unwrap().push(CapturedSocketCall {
+                cmd: frame.cmd,
+                sub_cmd: frame.sub_cmd,
+                msg_type: frame.msg_type,
+                destination: frame.des_id,
+                destination_type: frame.des_type,
+                client_id: frame.global_msg_id,
+                body: frame.decoded_body_data.clone(),
+            });
+            let reply = queue_srv
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra socket command");
+            let (resp_msg_type, resp_ret, body_bytes) = match reply {
+                FakeSocketReply::Json(val) => (3_i8, 0_i32, serde_json::to_vec(&val).unwrap()),
+                FakeSocketReply::RawAck {
+                    ret_code,
+                    msg_type,
+                    body,
+                } => (msg_type, ret_code, body),
+            };
+            let resp = pack_chat_element_frame(
+                &body_bytes,
+                100,
+                3,
+                resp_msg_type,
+                frame.cmd,
+                frame.sub_cmd,
+                frame.seq_id,
+                0,
+                frame.des_id,
+                frame.des_type,
+                frame.global_msg_id,
+                resp_ret,
+                CHAT_ELEMENT_VERSION,
+                SOCKET_KEY_DATA,
+            );
+            if let Ok(wire) = crypto.seal_data_frame(&resp) {
+                let _ = outbound_tx.send(wire);
+            }
+        }
+        writer_handle.abort();
+    });
+
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+    let app = super::router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = connected_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if connected_count.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (c_before, _, conv_before) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(c_before, 200, "{conv_before}");
+    let thr_before = conv_before["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_type"] == "group" && t["thread_id"] == "900001796")
+        .expect("expected group 900001796 before stopping disappearing");
+    assert_eq!(thr_before["auto_delete_ttl"], 86_400_000_i64, "{thr_before}");
+
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/api/events")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+    let mut sse_buf = String::new();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sse_buf.push_str(&String::from_utf8_lossy(&first_chunk));
+
+    let stop_payload = json!({
+        "id": 7201_i64,
+        "cliMsgId": 3201_i64,
+        "fromU": 100_i64,
+        "to": 900001796_i64,
+        "ts": 1_730_538_903_000_i64,
+        "msgType": "webchat",
+        "layoutType": 1_i64,
+        "ttl": 86_400_000_i64,
+        "attach": {
+            "action": "msginfo.actionlist",
+            "ttl_section": 2_i64,
+            "ttl": 86_400_000_i64,
+            "params": {
+                "msg": {
+                    "vi": "Bạn ngừng Tin nhắn tự xóa.",
+                    "en": "You turned off disappearing messages."
+                },
+                "actions": [
+                    {
+                        "actionType": "action.open.setting.disappear.msg",
+                        "actionLabel": "Thay đổi",
+                        "actionLabelv2": { "vi": "Thay đổi", "en": "Change" }
+                    }
+                ]
+            }
+        }
+    });
+    push_tx.send(stop_payload.to_string().into_bytes()).unwrap();
+
+    let sse_ttl = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while let Some(pos) = sse_buf.find("\n\n") {
+                let block = sse_buf[..pos].to_owned();
+                sse_buf.drain(..pos + 2);
+                if block.lines().any(|l| l.trim() == "event: auto_delete_ttl") {
+                    if let Some(data_line) = block.lines().find_map(|l| l.strip_prefix("data: ")) {
+                        return serde_json::from_str::<Value>(data_line).unwrap();
+                    }
+                }
+            }
+            let chunk = sse_stream.next().await.unwrap().unwrap();
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sse_ttl["thread_type"], "group");
+    assert_eq!(sse_ttl["thread_id"], "900001796");
+    assert_eq!(sse_ttl["ttl"], 0_i64);
+
+    {
+        let store = crate::store::Store::open(&root.0, "100").unwrap();
+        assert_eq!(
+            store.get_conversation_ttl("group", "900001796"),
+            Ok(Some(0_i64))
+        );
+    }
+
+    let (c_after, _, conv_after) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(c_after, 200, "{conv_after}");
+    let thr_after = conv_after["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["thread_type"] == "group" && t["thread_id"] == "900001796")
+        .expect("expected group 900001796 after stopping disappearing");
+    assert!(
+        thr_after.get("auto_delete_ttl").is_none(),
+        "auto_delete_ttl must be cleared after stop: {thr_after}"
+    );
+
+    let (c_send, _, res_send) = send(
+        &app,
+        "POST",
+        "/api/thread/900001796/send",
+        &cookie,
+        json!({"type": "group", "message": "tin sau khi ngung tu xoa"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_send, 200, "{res_send}");
+    assert!(
+        res_send["message"].get("ttl").is_none(),
+        "sent message must not have ttl: {res_send}"
+    );
+    assert!(
+        res_send["message"]["raw"].get("ttl").is_none(),
+        "sent message raw must not have ttl: {res_send}"
+    );
+
+    {
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].cmd, 201);
+        assert_eq!(rec[0].body, b"tin sau khi ngung tu xoa");
+    }
+
+    {
+        let store = crate::store::Store::open(&root.0, "100").unwrap();
+        let (hist, _) = store.history("group", "900001796", 20, 0, None).unwrap();
+        let saved = hist
+            .iter()
+            .find(|m| m["text"] == "tin sau khi ngung tu xoa")
+            .expect("expected sent message in store history");
+        assert!(saved.get("ttl").is_none(), "stored msg must not have ttl: {saved}");
+        assert!(saved["raw"].get("ttl").is_none(), "stored msg.raw must not have ttl: {saved}");
+    }
+
+    peer.abort();
+}
+
+#[tokio::test]
+async fn pc_send_ralo_bao_gio_xoa_text_link_contact_noop_and_note_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    // 1. Noop: ralo_bao_gio_xoa=true không có ralo_tu_xoa_sau, và ralo_bao_gio_xoa=false
+    let before = state.calls.lock().unwrap().len();
+    let (c_noop, _, r_noop) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin noop", "ralo_bao_gio_xoa": true}).to_string(),
+    )
+    .await;
+    assert_eq!(c_noop, 200_u16, "{r_noop}");
+    assert!(r_noop.get("ralo_auto_delete").is_none(), "{r_noop}");
+    assert!(r_noop.get("ralo_bao_gio_xoa").is_none(), "{r_noop}");
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        assert_eq!(calls.last().unwrap().2["message"], "tin noop");
+    }
+
+    let before = state.calls.lock().unwrap().len();
+    let (c_off, _, r_off) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin tat", "ralo_tu_xoa_sau": "45s", "ralo_bao_gio_xoa": false}).to_string(),
+    )
+    .await;
+    assert_eq!(c_off, 200_u16, "{r_off}");
+    assert_eq!(r_off["ralo_auto_delete"]["mode"], "auto");
+    assert!(r_off.get("ralo_bao_gio_xoa").is_none(), "{r_off}");
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        assert_eq!(calls.last().unwrap().2["message"], "tin tat");
+    }
+
+    // 2. Tin chữ cùng ngày (45s => HH:MM) & khác ngày (30h => HH:MM dd/MM)
+    let before = state.calls.lock().unwrap().len();
+    let (c_same, _, r_same) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin cung ngay", "ralo_tu_xoa_sau": "45s", "ralo_bao_gio_xoa": true}).to_string(),
+    )
+    .await;
+    assert_eq!(c_same, 200_u16, "{r_same}");
+    let same_line = r_same["ralo_bao_gio_xoa"]["text"]
+        .as_str()
+        .expect("ralo_bao_gio_xoa.text");
+    let same_stamp = same_line.strip_prefix("🕒 Tự xoá lúc ").unwrap();
+    assert_eq!(same_stamp.len(), 5_usize, "{same_line}");
+    assert!(!same_stamp.contains('/'), "{same_line}");
+    assert!(r_same["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+    assert!(r_same["ralo_bao_gio_xoa"]["job"].is_null());
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        assert_eq!(calls.last().unwrap().2["message"], format!("tin cung ngay\n{same_line}"));
+    }
+
+    let before = state.calls.lock().unwrap().len();
+    let (c_30h, _, r_30h) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/send",
+        &cookie,
+        json!({"message": "tin 30h", "ralo_tu_xoa_sau": "30h", "ralo_bao_gio_xoa": "1"}).to_string(),
+    )
+    .await;
+    assert_eq!(c_30h, 200_u16, "{r_30h}");
+    let line_30h = r_30h["ralo_bao_gio_xoa"]["text"].as_str().unwrap();
+    let stamp_30h = line_30h.strip_prefix("🕒 Tự xoá lúc ").unwrap();
+    assert!(stamp_30h.contains('/'), "{line_30h}");
+    assert_eq!(stamp_30h.len(), 11_usize, "{line_30h}");
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        assert_eq!(calls.last().unwrap().2["message"], format!("tin 30h\n{line_30h}"));
+    }
+
+    // 3. sendlink: có message / chỉ có desc / không chữ
+    let before = state.calls.lock().unwrap().len();
+    let (c_lm, _, r_lm) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/sendlink",
+        &cookie,
+        json!({
+            "link": "https://example.com/a",
+            "message": "Xem link",
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_lm, 200_u16, "{r_lm}");
+    let lm_line = r_lm["ralo_bao_gio_xoa"]["text"].as_str().unwrap();
+    assert!(lm_line.starts_with("🕒 Tự xoá lúc "), "{lm_line}");
+    assert!(r_lm["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        let last = calls.last().unwrap();
+        assert_eq!(last.1, "/api/message/link");
+        assert_eq!(last.2["msg"], format!("Xem link\n{lm_line}"));
+    }
+
+    let before = state.calls.lock().unwrap().len();
+    let (c_ld, _, r_ld) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/sendlink",
+        &cookie,
+        json!({
+            "link": "https://example.com/b",
+            "desc": "Mo ta link",
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ld, 200_u16, "{r_ld}");
+    let ld_line = r_ld["ralo_bao_gio_xoa"]["text"].as_str().unwrap();
+    assert!(ld_line.starts_with("🕒 Tự xoá lúc "), "{ld_line}");
+    assert!(r_ld["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1_usize);
+        let last = calls.last().unwrap();
+        assert_eq!(last.1, "/api/message/link");
+        assert_eq!(last.2["msg"], "");
+        assert_eq!(last.2["desc"], format!("Mo ta link\n{ld_line}"));
+    }
+
+    let before = state.calls.lock().unwrap().len();
+    let (c_ln, _, r_ln) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-group/sendlink",
+        &cookie,
+        json!({
+            "type": "group",
+            "link": "https://example.com/c",
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_che_do": "phia_toi",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_ln, 200_u16, "{r_ln}");
+    let ln_note = &r_ln["ralo_bao_gio_xoa"];
+    let ln_text = ln_note["text"].as_str().unwrap();
+    assert!(ln_text.starts_with("🕒 Tin trên tự xoá lúc "), "{ln_note}");
+    assert!(ln_note["note_msg_id"].as_str().is_some_and(|s| !s.is_empty()), "{ln_note}");
+    assert_eq!(ln_note["job"]["mode"], "phia_toi");
+    assert_eq!(ln_note["job"]["at"], r_ln["ralo_auto_delete"]["at"]);
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 2_usize);
+        assert_eq!(calls[before].1, "/api/group/sendlink");
+        assert_eq!(calls[before + 1_usize].1, "/api/group/sendmsg");
+        assert_eq!(calls[before + 1_usize].2["message"], ln_text);
+    }
+
+    // 4. sendcontact => 2 lệnh + job tin báo cùng `at` và `mode`
+    let before = state.calls.lock().unwrap().len();
+    let (c_cnt, _, r_cnt) = send(
+        &app,
+        "POST",
+        "/api/thread/fake-peer/sendcontact",
+        &cookie,
+        json!({
+            "contact_id": "200001",
+            "name": "Ban B",
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_che_do": "thu_hoi",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_cnt, 200_u16, "{r_cnt}");
+    let cnt_note = &r_cnt["ralo_bao_gio_xoa"];
+    let cnt_text = cnt_note["text"].as_str().unwrap();
+    assert!(cnt_text.starts_with("🕒 Tin trên tự xoá lúc "), "{cnt_note}");
+    assert!(cnt_note["note_msg_id"].as_str().is_some_and(|s| !s.is_empty()), "{cnt_note}");
+    assert_eq!(cnt_note["job"]["mode"], "thu_hoi");
+    assert_eq!(cnt_note["job"]["at"], r_cnt["ralo_auto_delete"]["at"]);
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 2_usize);
+        assert_eq!(calls[before].1, "/api/message/contact");
+        assert_eq!(calls[before + 1_usize].1, "/api/message/sms");
+        assert_eq!(calls[before + 1_usize].2["message"], cnt_text);
+    }
+
+    // 5. Lỗi khi gửi tin báo => phản hồi chính vẫn 200, giữ ralo_auto_delete, gắn error vào ralo_bao_gio_xoa
+    #[derive(Clone)]
+    struct FailSecondSend {
+        sends: Arc<AtomicUsize>,
+    }
+    async fn fail_second_send(State(st): State<FailSecondSend>, request: Request) -> Response {
+        let path = request.uri().path().to_owned();
+        if path.ends_with("/conv/autodelete/getConvers") {
+            return Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": {"convers": []}})).unwrap()
+            }))
+            .into_response();
+        }
+        let query = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+        let q: std::collections::HashMap<_, _> = query.query_pairs().into_owned().collect();
+        let encoded = if request.method() == Method::GET || q.contains_key("params") {
+            q["params"].clone()
+        } else {
+            let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let form = reqwest::Url::parse(&format!(
+                "http://fake.invalid/?{}",
+                String::from_utf8(bytes.to_vec()).unwrap()
+            ))
+            .unwrap();
+            form.query_pairs()
+                .find(|(k, _)| k == "params")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let body = crypto::postlogin(&json!({"data": encoded}), KEY).unwrap();
+        if st.sends.fetch_add(1_usize, Ordering::Relaxed) >= 1_usize {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response();
+        }
+        let response = json!({"msgId": format!("fake-msg-{}", body["clientId"])});
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": response})).unwrap()
+        }))
+        .into_response()
+    }
+    let fail_fake = FakeZalo::spawn(
+        Router::new()
+            .fallback(fail_second_send)
+            .with_state(FailSecondSend {
+                sends: Arc::new(AtomicUsize::new(0_usize)),
+            }),
+    )
+    .await;
+    let fail_root = Fixture::new();
+    saved(&fail_root);
+    let fail_app = router_with_endpoints(
+        fail_root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fail_fake.addr),
+    );
+    let fail_cookie = login_ok(&fail_app).await;
+    let (c_err, _, r_err) = send(
+        &fail_app,
+        "POST",
+        "/api/thread/fake-peer/sendcontact",
+        &fail_cookie,
+        json!({
+            "contact_id": "200001",
+            "name": "Ban Loi",
+            "ralo_tu_xoa_sau": "45s",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_err, 200_u16, "{r_err}");
+    assert_eq!(r_err["ralo_auto_delete"]["status"], "pending");
+    assert!(
+        r_err["ralo_bao_gio_xoa"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("🕒 Tin trên tự xoá lúc ")
+    );
+    assert!(r_err["ralo_bao_gio_xoa"]["note_msg_id"].is_null());
+    assert!(r_err["ralo_bao_gio_xoa"]["job"].is_null());
+    assert!(
+        r_err["ralo_bao_gio_xoa"]["error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn mobile_group_ralo_bao_gio_xoa_note_uses_205_3_and_inherits_giu_ban_luu() {
+    use super::mobile_test_harness::{
+        FakeSocketReply, seed_mobile_account, session_with_fake_socket_and_http,
+        spawn_fake_mobile_socket,
+    };
+    use crate::store::{ExpiredVisibility, Store};
+
+    let root = Fixture::new();
+    let replies = vec![
+        FakeSocketReply::send_ack(),
+        FakeSocketReply::send_ack(),
+        FakeSocketReply::Json(json!({"error_code": 0})),
+        FakeSocketReply::Json(json!({"error_code": 0})),
+    ];
+    let (port, fake_sock) = spawn_fake_mobile_socket(100_i32, replies).await;
+    let session = session_with_fake_socket_and_http(100_i64, port, None, &[]);
+    seed_mobile_account(&root, session);
+    let app = super::router(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_RECALL_POLL_MS", "50")])
+            .unwrap(),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (c_keep, _, r_keep) = send(
+        &app,
+        "POST",
+        "/api/thread/900/auto_delete_keep",
+        &cookie,
+        json!({"type": "group", "giu_ban_luu": true}).to_string(),
+    )
+    .await;
+    assert_eq!(c_keep, 200_u16, "{r_keep}");
+    assert_eq!(r_keep["giu_ban_luu"], true, "{r_keep}");
+
+    let (c_send, _, r) = send(
+        &app,
+        "POST",
+        "/api/thread/900/sendcontact",
+        &cookie,
+        json!({
+            "type": "group",
+            "contact_id": "200002",
+            "name": "Ban Nhom",
+            "ralo_tu_xoa_sau": "1s",
+            "ralo_che_do": "hai_phia",
+            "ralo_bao_gio_xoa": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_send, 200_u16, "{r}");
+    assert_eq!(r["ralo_auto_delete"]["mode"], "hai_phia", "{r}");
+    assert_eq!(
+        r["ralo_auto_delete"]["strategy_preview"]["strategy"],
+        "xoa_moi_nguoi",
+        "{r}"
+    );
+    assert_eq!(r["ralo_bao_gio_xoa"]["job"]["mode"], "hai_phia", "{r}");
+    assert_eq!(
+        r["ralo_bao_gio_xoa"]["job"]["strategy_preview"]["strategy"],
+        "xoa_moi_nguoi",
+        "{r}"
+    );
+    assert_eq!(
+        r["ralo_bao_gio_xoa"]["job"]["at"],
+        r["ralo_auto_delete"]["at"],
+        "{r}"
+    );
+    let note_text = r["ralo_bao_gio_xoa"]["text"]
+        .as_str()
+        .expect("ralo_bao_gio_xoa.text")
+        .to_owned();
+    assert!(
+        note_text.starts_with("🕒 Tin trên tự xoá lúc "),
+        "{r}"
+    );
+
+    let main_jid = r["ralo_auto_delete"]["id"].clone();
+    let note_jid = r["ralo_bao_gio_xoa"]["job"]["id"].clone();
+
+    let (main_job, note_job) = tokio::time::timeout(std::time::Duration::from_secs(5_u64), async {
+        loop {
+            let (_, _, all) = send(&app, "GET", "/api/auto-delete", &cookie, "").await;
+            let jobs = all["jobs"].as_array().unwrap();
+            let main_found = jobs.iter().find(|j| j["id"] == main_jid).cloned();
+            let note_found = jobs.iter().find(|j| j["id"] == note_jid).cloned();
+            if let (Some(m), Some(n)) = (main_found, note_found) {
+                if m["status"] != "pending" && n["status"] != "pending" {
+                    break (m, n);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25_u64)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(main_job["status"], "done", "{main_job}");
+    assert_eq!(main_job["result"], "xoa_moi_nguoi", "{main_job}");
+    assert_eq!(note_job["status"], "done", "{note_job}");
+    assert_eq!(note_job["result"], "xoa_moi_nguoi", "{note_job}");
+
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 4_usize);
+        assert_eq!(
+            (
+                recorded[1].cmd,
+                recorded[1].sub_cmd,
+                recorded[1].destination,
+                recorded[1].destination_type,
+            ),
+            (201_i16, 1_i8, 900_i32, 4_i8)
+        );
+        assert_eq!(
+            std::str::from_utf8(&recorded[1].body).unwrap(),
+            note_text
+        );
+        for call in [&recorded[2], &recorded[3]] {
+            assert_eq!((call.cmd, call.sub_cmd), (205_i16, 3_i8));
+            let del: Value = serde_json::from_slice(&call.body).unwrap();
+            assert_eq!(del["il"], 2_i64, "{del}");
+        }
+    }
+
+    let store = Store::open(&root.0, "100").unwrap();
+    assert!(
+        store
+            .history("group", "900", 20_usize, 0_usize, None)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let kept_hist = store
+        .history_with_visibility(
+            "group",
+            "900",
+            20_usize,
+            0_usize,
+            None,
+            ExpiredVisibility {
+                include_server_ttl: false,
+                include_ralo_deleted: true,
+            },
+        )
+        .unwrap()
+        .0;
+    assert_eq!(kept_hist.len(), 2_usize, "{kept_hist:?}");
+    for msg in &kept_hist {
+        assert_eq!(msg["ralo_deleted"], true, "{msg}");
+        assert_eq!(msg["ralo_deleted_mode"], "hai_phia", "{msg}");
+        assert_eq!(msg["ralo_deleted_result"], "xoa_moi_nguoi", "{msg}");
+    }
+    assert!(
+        kept_hist.iter().any(|m| m["text"] == note_text),
+        "{kept_hist:?}"
+    );
+
+    fake_sock.peer.abort();
+}

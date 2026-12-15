@@ -25,20 +25,21 @@ use crate::{
     accounts::SessionMode,
     mobile::{
         board_ops::{
-            CMD_BOARD_TOPIC_UNPIN, CMD_FRIEND_BOARD_LIST, CMD_FRIEND_BOARD_PIN,
-            CMD_FRIEND_BOARD_UNPIN, CMD_GROUP_TOPIC_CREATE, CMD_PIN_TOPICS_LIST,
-            FriendPinTopicInput, GroupMessagePinInput, SUBCMD_BOARD_TOPIC_UNPIN,
-            SUBCMD_FRIEND_BOARD_LIST, SUBCMD_FRIEND_BOARD_PIN, SUBCMD_FRIEND_BOARD_UNPIN,
-            SUBCMD_GROUP_TOPIC_CREATE, SUBCMD_PIN_TOPICS_LIST, TOPIC_TYPE_MESSAGE,
-            build_get_friend_board_list_params, build_get_list_pin_topics_params,
-            build_pin_friend_message_params, build_pin_group_message_params,
+            BoardTopicRef, CMD_BOARD_TOPIC_UNPIN, CMD_FRIEND_BOARD_LIST, CMD_FRIEND_BOARD_PIN,
+            CMD_FRIEND_BOARD_REORDER, CMD_FRIEND_BOARD_UNPIN, CMD_GROUP_TOPIC_CREATE,
+            CMD_PIN_TOPICS_LIST, CMD_PIN_TOPICS_REORDER, FriendPinTopicInput,
+            GroupMessagePinInput, SUBCMD_BOARD_TOPIC_UNPIN, SUBCMD_FRIEND_BOARD_LIST,
+            SUBCMD_FRIEND_BOARD_PIN, SUBCMD_FRIEND_BOARD_REORDER, SUBCMD_FRIEND_BOARD_UNPIN,
+            SUBCMD_GROUP_TOPIC_CREATE, SUBCMD_PIN_TOPICS_LIST, SUBCMD_PIN_TOPICS_REORDER,
+            TOPIC_TYPE_MESSAGE, build_get_friend_board_list_params,
+            build_get_list_pin_topics_params, build_pin_friend_message_params,
+            build_pin_group_message_params, build_reorder_board_topics_params,
             build_unpin_board_topic_params, build_unpin_friend_message_params,
         },
         id_map::{IdKind, is_pc_id},
         login::MobileError,
-        svc_common::{
-            check_inner_code, http_get_signed, resolve_setting_host, unwrap_socket_value,
-        },
+        personal::{http_get_signed_hosts, resolve_setting_hosts},
+        svc_common::{check_inner_code, unwrap_socket_value},
     },
     storage::write_private_atomic,
     zalo::{
@@ -61,24 +62,39 @@ pub(super) struct HiddenThread {
     pub(super) kind: String,
 }
 
+fn default_synced() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct HiddenState {
     #[serde(default)]
     pub(super) pin_hash: String,
-    #[serde(default)]
     pub(super) threads: Vec<HiddenThread>,
+    #[serde(default = "default_synced")]
+    pub(super) synced: bool,
 }
 
 fn hidden_state_path(dir: &Path) -> PathBuf {
     dir.join(HIDDEN_STATE_FILE)
 }
 
-fn load_hidden_state(dir: &Path) -> HiddenState {
+enum HiddenStateLoadError {
+    Missing,
+    Unreadable,
+    Corrupt,
+}
+
+fn load_hidden_state_checked(dir: &Path) -> Result<HiddenState, HiddenStateLoadError> {
     let path = hidden_state_path(dir);
-    let Ok(bytes) = fs::read(path) else {
-        return HiddenState::default();
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HiddenStateLoadError::Missing);
+        }
+        Err(_) => return Err(HiddenStateLoadError::Unreadable),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).map_err(|_| HiddenStateLoadError::Corrupt)
 }
 
 fn save_hidden_state(dir: &Path, state: &HiddenState) {
@@ -276,46 +292,37 @@ fn parse_hidden_threads(app: &App, data: &Value) -> Option<Vec<HiddenThread>> {
     Some(out)
 }
 
+fn extract_pin_hash_from_container(container: &Value) -> Option<String> {
+    ["pin_hash", "pinHash", "pin", "new_pin"]
+        .iter()
+        .find_map(|k| {
+            container
+                .get(*k)
+                .and_then(|v| normalize_hex_hash(&cursor_text(v)))
+        })
+}
+
 pub(super) fn sync_hidden_state(app: &App, data: &mut Value) {
     let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_hidden_state(&app.zalo.dir);
+    let mut state = load_hidden_state_checked(&app.zalo.dir).unwrap_or_default();
 
-    let pin_val = ["pin_hash", "pinHash", "pin", "new_pin"]
-        .iter()
-        .find_map(|k| data.get(*k))
-        .or_else(|| {
-            data.get("data").and_then(|inner| {
-                ["pin_hash", "pinHash", "pin", "new_pin"]
-                    .iter()
-                    .find_map(|k| inner.get(*k))
-            })
-        });
-    if let Some(v) = pin_val {
-        let s = cursor_text(v);
-        let trimmed = s.trim();
-        if let Some(hex) = normalize_hex_hash(trimmed) {
-            state.pin_hash = hex;
-        } else if trimmed.is_empty() || v.is_null() {
-            state.pin_hash.clear();
-        }
-    } else if data.get("has_pin") == Some(&Value::Bool(false))
-        || data.get("data").and_then(|d| d.get("has_pin")) == Some(&Value::Bool(false))
+    if let Some(hex) = extract_pin_hash_from_container(data)
+        .or_else(|| data.get("data").and_then(extract_pin_hash_from_container))
     {
-        state.pin_hash.clear();
+        state.pin_hash = hex;
     }
 
     if let Some(threads) = parse_hidden_threads(app, data) {
         state.threads = threads;
+        state.synced = true;
     }
 
     save_hidden_state(&app.zalo.dir, &state);
 
     if let Some(obj) = data.as_object_mut() {
-        obj.entry("has_pin".to_owned())
-            .or_insert_with(|| json!(!state.pin_hash.is_empty()));
+        obj.insert("has_pin".to_owned(), json!(!state.pin_hash.is_empty()));
         if !state.pin_hash.is_empty() {
-            obj.entry("pin_hash".to_owned())
-                .or_insert_with(|| json!(state.pin_hash));
+            obj.insert("pin_hash".to_owned(), json!(state.pin_hash));
         }
     }
 }
@@ -365,7 +372,7 @@ pub(super) fn sync_hidden_toggled(app: &App, body: &Value) {
     let pin_raw = cursor_text(&body["pin"]);
 
     let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_hidden_state(&app.zalo.dir);
+    let mut state = load_hidden_state_checked(&app.zalo.dir).unwrap_or_default();
     if is_valid_four_digit_pin(&pin_raw) {
         state.pin_hash = md5_hex(pin_raw.trim());
     }
@@ -392,6 +399,7 @@ pub(super) fn sync_hidden_toggled(app: &App, body: &Value) {
                 .retain(|t| !(t.kind == kind && (t.thread_id == canon || aliases.contains(&t.thread_id))));
         }
     }
+    state.synced = true;
     save_hidden_state(&app.zalo.dir, &state);
 }
 
@@ -401,16 +409,17 @@ pub(super) fn sync_pin_updated(app: &App, body: &Value) {
         return;
     }
     let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_hidden_state(&app.zalo.dir);
+    let mut state = load_hidden_state_checked(&app.zalo.dir).unwrap_or_default();
     state.pin_hash = md5_hex(pin.trim());
     save_hidden_state(&app.zalo.dir, &state);
 }
 
 pub(super) fn sync_pin_reset(app: &App) {
     let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_hidden_state(&app.zalo.dir);
+    let mut state = load_hidden_state_checked(&app.zalo.dir).unwrap_or_default();
     state.pin_hash.clear();
     state.threads.clear();
+    state.synced = true;
     save_hidden_state(&app.zalo.dir, &state);
 }
 
@@ -1322,6 +1331,276 @@ pub(super) async fn unpin_message(
     .into_response()
 }
 
+struct ParsedReorderTopic {
+    raw_id: String,
+    topic_type: i32,
+}
+
+fn parse_reorder_topics(body: &Value) -> Result<Vec<ParsedReorderTopic>, Response> {
+    let Some(raw) = body.get("topics").filter(|v| !v.is_null() && *v != "") else {
+        return Err(bad("thieu topics"));
+    };
+    let arr_owned: Vec<Value>;
+    let items: &[Value] = match raw {
+        Value::Array(arr) => arr,
+        Value::String(s) => {
+            arr_owned = serde_json::from_str::<Vec<Value>>(s.trim())
+                .map_err(|_| bad("topics phai la danh sach JSON"))?;
+            &arr_owned
+        }
+        _ => return Err(bad("topics phai la danh sach")),
+    };
+    if items.is_empty() {
+        return Err(bad("thieu topics"));
+    }
+    if items.len() > 255 {
+        return Err(bad("danh sach topics vuot qua 255 muc"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Object(_) => {
+                let raw_id = optional_text_any(item, &["topic_id", "topicId", "id"])
+                    .trim()
+                    .to_owned();
+                if raw_id.is_empty() {
+                    return Err(bad("topic_id khong hop le"));
+                }
+                let topic_type =
+                    parse_i32_any(item, &["topic_type", "topicType", "type"], TOPIC_TYPE_MESSAGE)?;
+                if topic_type < 0 {
+                    return Err(bad("topic_type phai khong am"));
+                }
+                out.push(ParsedReorderTopic { raw_id, topic_type });
+            }
+            Value::String(s) => {
+                let raw_id = s.trim().to_owned();
+                if raw_id.is_empty() {
+                    return Err(bad("topic_id khong hop le"));
+                }
+                out.push(ParsedReorderTopic {
+                    raw_id,
+                    topic_type: TOPIC_TYPE_MESSAGE,
+                });
+            }
+            Value::Number(n) => {
+                let raw_id = n
+                    .as_i64()
+                    .filter(|&v| v > 0)
+                    .map(|v| v.to_string())
+                    .or_else(|| n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()))
+                    .ok_or_else(|| bad("topic_id khong hop le"))?;
+                out.push(ParsedReorderTopic {
+                    raw_id,
+                    topic_type: TOPIC_TYPE_MESSAGE,
+                });
+            }
+            _ => return Err(bad("topics khong hop le")),
+        }
+    }
+    Ok(out)
+}
+
+pub(super) async fn reorder_pins(
+    AxumPath(id): AxumPath<String>,
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+
+    if app.zalo.mode() == SessionMode::Mobile {
+        let Some((session_gen, session)) = app.zalo.mobile.session_with_gen() else {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_mobile");
+        };
+        if session.is_expired() {
+            return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_mobile");
+        }
+        let body = match send::body(request).await {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let kind = match send::kind(&body) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
+        let (canonical_id, target_i32) = match resolve_mobile_thread_i32(&app, kind, &id) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let board_version =
+            match parse_i64_any(&body, &["board_version", "boardVersion", "version"], 0_i64) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        let parsed_topics = match parse_reorder_topics(&body) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let topic_refs = match parsed_topics
+            .iter()
+            .map(|t| {
+                let topic_id = t
+                    .raw_id
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| bad("topic_id phai la so nguyen duong"))?;
+                Ok(BoardTopicRef {
+                    topic_id,
+                    topic_type: t.topic_type,
+                })
+            })
+            .collect::<Result<Vec<BoardTopicRef>, Response>>()
+        {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+
+        let (cmd, sub_cmd) = if kind == "group" {
+            (CMD_PIN_TOPICS_REORDER, SUBCMD_PIN_TOPICS_REORDER)
+        } else {
+            (CMD_FRIEND_BOARD_REORDER, SUBCMD_FRIEND_BOARD_REORDER)
+        };
+        let params = match build_reorder_board_topics_params(target_i32, board_version, &topic_refs)
+        {
+            Ok(p) => p,
+            Err(e) => return mobile_error_response(&app, session_gen, e).await,
+        };
+        let data = match socket_checked(&app, session_gen, cmd, sub_cmd, params).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let own = mobile_own_uid(&app, session.uid);
+        app.zalo.events.publish_for(
+            &own,
+            json!({
+                "type": "pin",
+                "thread_type": kind,
+                "thread_id": canonical_id,
+                "action": "reorder",
+                "at": crate::auth::now(),
+            }),
+        );
+
+        return Json(json!({
+            "ok": true,
+            "thread_type": kind,
+            "thread_id": canonical_id,
+            "data": data,
+        }))
+        .into_response();
+    }
+
+    let receive = match send::receiving(&app, &request) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let body = match send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let kind = match send::kind(&body) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let clean_id = if kind == "group" {
+        normalize_pc_group_id(&id)
+    } else {
+        id.trim().to_owned()
+    };
+    if clean_id.is_empty() {
+        return bad("thieu thread_id");
+    }
+
+    let board_version =
+        match parse_i64_any(&body, &["board_version", "boardVersion", "version"], 0_i64) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    let parsed_topics = match parse_reorder_topics(&body) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let wire_topics: Vec<Value> = parsed_topics
+        .iter()
+        .map(|t| {
+            json!({
+                "topicId": t.raw_id,
+                "topicType": t.topic_type,
+            })
+        })
+        .collect();
+
+    let data = if kind == "group" {
+        let wire_body = json!({
+            "groupId": clean_id,
+            "topics": wire_topics,
+            "boardVersion": board_version,
+        });
+        match svc_transport::request(
+            &receive.chat,
+            Method::Post,
+            GROUP_BOARD_HOST,
+            "/api/board/pin/update",
+            Some(&wire_body),
+            true,
+            &BTreeMap::new(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return send::upstream(e),
+        }
+    } else {
+        let host = match resolve_friend_board_host(&receive.chat) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        let wire_body = json!({
+            "conversationId": clean_id,
+            "topics": wire_topics,
+            "version": board_version,
+            "lang": "vi",
+        });
+        match svc_transport::request(
+            &receive.chat,
+            Method::Get,
+            &host,
+            "/api/friendboard/reorder",
+            Some(&wire_body),
+            true,
+            &BTreeMap::new(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return send::upstream(e),
+        }
+    };
+
+    receive.ingress.events.publish_for(
+        &receive.chat.own(),
+        json!({
+            "type": "pin",
+            "thread_type": kind,
+            "thread_id": clean_id,
+            "action": "reorder",
+            "at": crate::auth::now(),
+        }),
+    );
+
+    Json(json!({
+        "ok": true,
+        "thread_type": kind,
+        "thread_id": clean_id,
+        "data": data,
+    }))
+    .into_response()
+}
+
 pub(super) async fn get_hidden_state(State(app): State<Arc<App>>, request: Request) -> Response {
     if !authenticated(&app, request.headers()) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
@@ -1336,7 +1615,7 @@ pub(super) async fn get_hidden_state(State(app): State<Arc<App>>, request: Reque
             if let Some((session_gen, session)) = app.zalo.mobile.session_with_gen()
                 && !session.is_expired()
             {
-                let host = match resolve_setting_host(&session) {
+                let hosts = match resolve_setting_hosts(&session) {
                     Ok(h) => h,
                     Err(e) => return mobile_error_response(&app, session_gen, e).await,
                 };
@@ -1344,10 +1623,10 @@ pub(super) async fn get_hidden_state(State(app): State<Arc<App>>, request: Reque
                     Ok(c) => c,
                     Err(e) => return mobile_error_response(&app, session_gen, e).await,
                 };
-                match http_get_signed(
+                match http_get_signed_hosts(
                     &client,
                     &session,
-                    &host,
+                    &hosts,
                     "/api/setting/hidden/getAll",
                     &BTreeMap::new(),
                 )
@@ -1376,17 +1655,56 @@ pub(super) async fn get_hidden_state(State(app): State<Arc<App>>, request: Reque
         }
     }
 
-    let state = {
+    let loaded = {
         let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        load_hidden_state(&app.zalo.dir)
+        load_hidden_state_checked(&app.zalo.dir)
     };
-    Json(json!({
-        "ok": true,
-        "has_pin": !state.pin_hash.is_empty(),
-        "pin_hash": state.pin_hash,
-        "threads": state.threads,
-    }))
-    .into_response()
+    match loaded {
+        Ok(state) if state.synced => Json(json!({
+            "ok": true,
+            "synced": true,
+            "has_pin": !state.pin_hash.is_empty(),
+            "pin_hash": state.pin_hash,
+            "threads": state.threads,
+        }))
+        .into_response(),
+        Ok(state) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "synced": false,
+                "error": "chua_dong_bo_hoi_thoai_an",
+                "has_pin": !state.pin_hash.is_empty(),
+                "pin_hash": state.pin_hash,
+                "threads": Value::Null,
+            })),
+        )
+            .into_response(),
+        Err(HiddenStateLoadError::Missing) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "synced": false,
+                "error": "chua_dong_bo_hoi_thoai_an",
+                "has_pin": false,
+                "pin_hash": "",
+                "threads": Value::Null,
+            })),
+        )
+            .into_response(),
+        Err(HiddenStateLoadError::Unreadable | HiddenStateLoadError::Corrupt) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "synced": false,
+                "error": "khong_doc_duoc_trang_thai_an",
+                "has_pin": false,
+                "pin_hash": "",
+                "threads": Value::Null,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub(super) async fn verify_hidden_pin(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -1406,7 +1724,7 @@ pub(super) async fn verify_hidden_pin(State(app): State<Arc<App>>, request: Requ
     }
     let state = {
         let _guard = HIDDEN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        load_hidden_state(&app.zalo.dir)
+        load_hidden_state_checked(&app.zalo.dir).unwrap_or_default()
     };
     let has_pin = !state.pin_hash.is_empty();
     let valid = has_pin && md5_hex(pin).eq_ignore_ascii_case(&state.pin_hash);
@@ -1470,11 +1788,14 @@ mod tests {
     async fn hidden_state_persists_from_svc_and_verifies_pin_without_leaking() {
         let (app, _root, _fake, _state, cookie) = setup().await;
 
-        // Initial hidden state is empty
+        // Initial hidden state is unsynced (missing file -> 503)
         let (c, _, init) = send(&app, "GET", "/api/hidden", &cookie, "").await;
-        assert_eq!(c, 200);
+        assert_eq!(c, 503);
+        assert_eq!(init["ok"], false);
+        assert_eq!(init["synced"], false);
         assert_eq!(init["has_pin"], false);
-        assert_eq!(init["threads"], json!([]));
+        assert!(init["threads"].is_null());
+        assert_eq!(init["error"], "chua_dong_bo_hoi_thoai_an");
 
         // Set PIN via svc update_hidden_convers_pin
         let (c, _, res) = send(
@@ -1515,6 +1836,7 @@ mod tests {
 
         let (c, _, after) = send(&app, "GET", "/api/hidden", &cookie, "").await;
         assert_eq!(c, 200);
+        assert_eq!(after["synced"], true);
         assert_eq!(after["has_pin"], true);
         assert_eq!(after["pin_hash"], md5_hex("1234"));
         assert_eq!(
@@ -1553,9 +1875,86 @@ mod tests {
         );
         let (c, _, cleared) = send(&app, "GET", "/api/hidden", &cookie, "").await;
         assert_eq!(c, 200);
+        assert_eq!(cleared["synced"], true);
         assert_eq!(cleared["has_pin"], false);
         assert_eq!(cleared["pin_hash"], "");
         assert_eq!(cleared["threads"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_hidden_distinguishes_missing_corrupt_unreadable_from_synced_empty() {
+        let (app, root, _fake, _state, cookie) = setup().await;
+        let state_path = root.0.join(HIDDEN_STATE_FILE);
+
+        // 1. Missing file -> 503 chua_dong_bo_hoi_thoai_an
+        let (c, _, missing) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 503);
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["synced"], false);
+        assert_eq!(missing["error"], "chua_dong_bo_hoi_thoai_an");
+        assert!(missing["threads"].is_null());
+
+        // 2. Corrupt JSON -> 503 khong_doc_duoc_trang_thai_an
+        fs::write(&state_path, b"{broken").unwrap();
+        let (c, _, corrupt) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 503);
+        assert_eq!(corrupt["ok"], false);
+        assert_eq!(corrupt["synced"], false);
+        assert_eq!(corrupt["error"], "khong_doc_duoc_trang_thai_an");
+        assert!(corrupt["threads"].is_null());
+
+        // 3. Malformed JSON missing `threads` -> 503 khong_doc_duoc_trang_thai_an
+        fs::write(&state_path, b"{}").unwrap();
+        let (c, _, malformed) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 503);
+        assert_eq!(malformed["ok"], false);
+        assert_eq!(malformed["synced"], false);
+        assert_eq!(malformed["error"], "khong_doc_duoc_trang_thai_an");
+        assert!(malformed["threads"].is_null());
+
+        // 4. Unreadable path (directory instead of file) -> 503 khong_doc_duoc_trang_thai_an
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir_all(&state_path).unwrap();
+        let (c, _, unreadable) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 503);
+        assert_eq!(unreadable["ok"], false);
+        assert_eq!(unreadable["synced"], false);
+        assert_eq!(unreadable["error"], "khong_doc_duoc_trang_thai_an");
+        assert!(unreadable["threads"].is_null());
+
+        // 5. Remove directory, call get_hidden_conversations returning no thread list -> still 503 synced: false
+        fs::remove_dir_all(&state_path).unwrap();
+        let (c, _, svc_get) = send(
+            &app,
+            "POST",
+            "/api/svc/get_hidden_conversations",
+            &cookie,
+            "{}",
+        )
+        .await;
+        assert_eq!(c, 200, "{svc_get}");
+        let (c, _, still_unsynced) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 503);
+        assert_eq!(still_unsynced["ok"], false);
+        assert_eq!(still_unsynced["synced"], false);
+        assert_eq!(still_unsynced["error"], "chua_dong_bo_hoi_thoai_an");
+        assert!(still_unsynced["threads"].is_null());
+
+        // 6. Explicitly reset hidden pin/list -> 200, ok: true, synced: true, threads: []
+        let (c, _, svc_reset) = send(
+            &app,
+            "POST",
+            "/api/svc/reset_hidden_convers_pin",
+            &cookie,
+            r#"{"confirm":true}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{svc_reset}");
+        let (c, _, synced_empty) = send(&app, "GET", "/api/hidden", &cookie, "").await;
+        assert_eq!(c, 200);
+        assert_eq!(synced_empty["ok"], true);
+        assert_eq!(synced_empty["synced"], true);
+        assert_eq!(synced_empty["threads"], json!([]));
     }
 
     #[tokio::test]
@@ -2350,6 +2749,450 @@ mod tests {
                     kind: "group".to_owned(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pc_and_web_reorder_pins_and_svc_zca_routes() {
+        const TEST_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
+
+        #[derive(Clone)]
+        struct WireCall {
+            method: String,
+            path: String,
+            body: Value,
+        }
+
+        async fn fake_reorder_upstream(
+            State(calls): State<Arc<Mutex<Vec<WireCall>>>>,
+            request: Request,
+        ) -> Response {
+            let method = request.method().as_str().to_owned();
+            let path = request.uri().path().to_owned();
+            if path == "/api/login/getLoginInfo" {
+                return Json(json!({"error_code": 0, "data": {"zpw_enk": TEST_KEY}}))
+                    .into_response();
+            }
+            let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+            let q: BTreeMap<String, String> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if path.ends_with("/conv/autodelete/getConvers") {
+                return Json(json!({
+                    "error_code": 0,
+                    "data": crypto::session_encrypt(
+                        TEST_KEY,
+                        &json!({"error_code": 0, "data": {"convers": []}})
+                    ).unwrap()
+                }))
+                .into_response();
+            }
+            let encoded = if method == "GET" || q.contains_key("params") {
+                q["params"].clone()
+            } else {
+                let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+                let form = reqwest::Url::parse(&format!(
+                    "http://fake.invalid/?{}",
+                    String::from_utf8(bytes.to_vec()).unwrap()
+                ))
+                .unwrap();
+                form.query_pairs()
+                    .find(|(k, _)| k == "params")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            };
+            let body = crypto::postlogin(&json!({"data": encoded}), TEST_KEY).unwrap();
+            calls.lock().unwrap().push(WireCall { method, path, body });
+            Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(
+                    TEST_KEY,
+                    &json!({"error_code": 0, "data": {"boardVersion": 10}})
+                ).unwrap()
+            }))
+            .into_response()
+        }
+
+        for client_name in ["pc", "web"] {
+            let calls: Arc<Mutex<Vec<WireCall>>> = Arc::new(Mutex::new(Vec::new()));
+            let fake = FakeZalo::spawn(
+                Router::new()
+                    .fallback(fake_reorder_upstream)
+                    .with_state(Arc::clone(&calls)),
+            )
+            .await;
+
+            let root = Fixture::new();
+            write_private_atomic(
+                &root.0.join("session.json"),
+                &serde_json::to_vec(&json!({
+                    "service_map": {
+                        "friend_board": [format!("http://{}", fake.addr)]
+                    },
+                    "zpw_sek": "fake-cookie",
+                    "uid": "fake-own",
+                    "client": client_name,
+                    "device_id": "fake-device",
+                    "zpw_enk": TEST_KEY
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let app = router_with_endpoints(
+                root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+                ZaloEndpoints::loopback(fake.addr),
+            );
+            let cookie = login_ok(&app).await;
+
+            // 1. POST /api/thread/g123/pins/reorder (group) -> POST /api/board/pin/update
+            let res = send(
+                &app,
+                "POST",
+                "/api/thread/g123/pins/reorder",
+                &cookie,
+                r#"{"type":"group","board_version":7,"topics":[{"topic_id":"901","topic_type":3},{"id":"902"}]}"#,
+            )
+            .await;
+            assert_eq!(res.0, 200, "{client_name} group reorder: {}", res.2);
+            assert_eq!(res.2["ok"], true);
+            assert_eq!(res.2["thread_type"], "group");
+            assert_eq!(res.2["thread_id"], "123");
+            {
+                let recorded = calls.lock().unwrap();
+                let call = recorded.last().unwrap();
+                assert_eq!(call.method, "POST");
+                assert_eq!(call.path, "/api/board/pin/update");
+                assert_eq!(
+                    call.body,
+                    json!({
+                        "groupId": "123",
+                        "topics": [
+                            {"topicId": "901", "topicType": 3},
+                            {"topicId": "902", "topicType": 2}
+                        ],
+                        "boardVersion": 7
+                    })
+                );
+            }
+
+            // 2. POST /api/thread/u200/pins/reorder (user) -> GET /api/friendboard/reorder
+            let res = send(
+                &app,
+                "POST",
+                "/api/thread/u200/pins/reorder",
+                &cookie,
+                r#"{"type":"user","version":5,"topics":["902",{"topicId":"901"}]}"#,
+            )
+            .await;
+            assert_eq!(res.0, 200, "{client_name} user reorder: {}", res.2);
+            assert_eq!(res.2["ok"], true);
+            assert_eq!(res.2["thread_type"], "user");
+            assert_eq!(res.2["thread_id"], "u200");
+            {
+                let recorded = calls.lock().unwrap();
+                let call = recorded.last().unwrap();
+                assert_eq!(call.method, "GET");
+                assert_eq!(call.path, "/api/friendboard/reorder");
+                assert_eq!(
+                    call.body,
+                    json!({
+                        "conversationId": "u200",
+                        "topics": [
+                            {"topicId": "902", "topicType": 2},
+                            {"topicId": "901", "topicType": 2}
+                        ],
+                        "version": 5,
+                        "lang": "vi"
+                    })
+                );
+            }
+
+            // 3. POST /api/svc/reorder_pin_topics with structured fields
+            let res = send(
+                &app,
+                "POST",
+                "/api/svc/reorder_pin_topics",
+                &cookie,
+                r#"{"groupId":"g123","boardVersion":8,"topics":[{"topicId":"901","topicType":2}]}"#,
+            )
+            .await;
+            assert_eq!(res.0, 200, "{client_name} svc reorder_pin_topics: {}", res.2);
+            assert_eq!(res.2["ok"], true);
+            assert_eq!(res.2["source"], "zca");
+            assert_eq!(res.2["unverified"], true);
+            {
+                let recorded = calls.lock().unwrap();
+                let call = recorded.last().unwrap();
+                assert_eq!(call.method, "POST");
+                assert_eq!(call.path, "/api/board/pin/update");
+                assert_eq!(
+                    call.body,
+                    json!({
+                        "groupId": "123",
+                        "topics": [{"topicId": "901", "topicType": 2}],
+                        "boardVersion": 8
+                    })
+                );
+            }
+
+            // 4. POST /api/svc/reorder_friend_board with structured fields
+            let res = send(
+                &app,
+                "POST",
+                "/api/svc/reorder_friend_board",
+                &cookie,
+                r#"{"conversationId":"u200","version":9,"topics":[{"topicId":"901","topicType":2}]}"#,
+            )
+            .await;
+            assert_eq!(res.0, 200, "{client_name} svc reorder_friend_board: {}", res.2);
+            assert_eq!(res.2["ok"], true);
+            assert_eq!(res.2["source"], "zca");
+            assert_eq!(res.2["unverified"], true);
+            {
+                let recorded = calls.lock().unwrap();
+                let call = recorded.last().unwrap();
+                assert_eq!(call.method, "GET");
+                assert_eq!(call.path, "/api/friendboard/reorder");
+                assert_eq!(
+                    call.body,
+                    json!({
+                        "conversationId": "u200",
+                        "topics": [{"topicId": "901", "topicType": 2}],
+                        "version": 9,
+                        "lang": "vi"
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_reorder_pins_and_hidden_pin_preserved_when_get_all_omits_pin() {
+        use crate::rest::mobile_test_harness::spawn_fake_mobile_http;
+
+        let replies = vec![
+            // 1. POST /api/thread/555/pins/reorder (group) -> 1704/0
+            FakeSocketReply::Json(json!({"error_code": 0, "data": {"boardVersion": 8}})),
+            // 2. POST /api/thread/201/pins/reorder (user) -> 1707/0
+            FakeSocketReply::Json(json!({"error_code": 0, "data": {"boardVersion": 9}})),
+            // 3. POST /api/svc/update_hidden_convers_pin -> 626/2
+            FakeSocketReply::Json(json!({"error_code": 0, "data": {"ok": true}})),
+        ];
+
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let zcid = session_with_fake_socket_and_http(100, port, None, &[]).zcid;
+        let (fake_http, _http_calls) = spawn_fake_mobile_http(&zcid, |path, _query, _body| {
+            if path == "/api/setting/hidden/getAll" {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "error_code": 0,
+                        "data": {
+                            "hiddens": [
+                                {"sourceId": 201, "type": 1},
+                                {"sourceId": "901", "type": 2}
+                            ]
+                        }
+                    }),
+                )
+            } else {
+                (StatusCode::NOT_FOUND, json!({"error_code": -1}))
+            }
+        })
+        .await;
+        let http_base = format!("http://{}", fake_http.addr);
+        let session =
+            session_with_fake_socket_and_http(100, port, Some(&http_base), &["system_setting_s"]);
+
+        let root = Fixture::new();
+        seed_mobile_account(&root, session);
+
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        // 1. Group reorder -> 1704/0
+        let (c, _, res) = send(
+            &app,
+            "POST",
+            "/api/thread/555/pins/reorder",
+            &cookie,
+            r#"{"type":"group","board_version":4,"topics":[{"topic_id":"701","topic_type":3},{"id":"702"}]}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{res}");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["thread_type"], "group");
+        assert_eq!(res["thread_id"], "555");
+
+        // 2. User reorder -> 1707/0
+        let (c, _, res) = send(
+            &app,
+            "POST",
+            "/api/thread/201/pins/reorder",
+            &cookie,
+            r#"{"type":"user","version":5,"topics":["801"]}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{res}");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["thread_type"], "user");
+        assert_eq!(res["thread_id"], "201");
+
+        // 3. Set PIN -> sync_pin_updated stores md5("1234")
+        let (c, _, res) = send(
+            &app,
+            "POST",
+            "/api/svc/update_hidden_convers_pin",
+            &cookie,
+            r#"{"pin":"1234","confirm":true}"#,
+        )
+        .await;
+        assert_eq!(c, 200, "{res}");
+
+        // 4. Mobile get_hidden_conversations returns hiddens WITHOUT pin; pin_hash must be preserved and returned
+        let (c, _, hidden_svc) = send(
+            &app,
+            "POST",
+            "/api/svc/get_hidden_conversations",
+            &cookie,
+            "{}",
+        )
+        .await;
+        assert_eq!(c, 200, "{hidden_svc}");
+        assert_eq!(hidden_svc["data"]["has_pin"], true, "{hidden_svc}");
+        assert_eq!(
+            hidden_svc["data"]["pin_hash"],
+            md5_hex("1234"),
+            "{hidden_svc}"
+        );
+        assert_eq!(
+            hidden_svc["data"]["hidden_items"],
+            json!([
+                {"thread_id": "201", "type": "user"},
+                {"thread_id": "901", "type": "group"}
+            ])
+        );
+
+        // 5. GET /api/hidden?refresh=1 also preserves pin_hash
+        let (c, _, hidden_rest) = send(&app, "GET", "/api/hidden?refresh=1", &cookie, "").await;
+        assert_eq!(c, 200, "{hidden_rest}");
+        assert_eq!(hidden_rest["has_pin"], true);
+        assert_eq!(hidden_rest["pin_hash"], md5_hex("1234"));
+        assert_eq!(
+            hidden_rest["threads"],
+            json!([
+                {"thread_id": "201", "type": "user"},
+                {"thread_id": "901", "type": "group"}
+            ])
+        );
+
+        // 6. Verify PIN still succeeds
+        let (c, _, verified) =
+            send(&app, "POST", "/api/hidden/verify", &cookie, r#"{"pin":"1234"}"#).await;
+        assert_eq!(c, 200, "{verified}");
+        assert_eq!(verified, json!({"ok": true, "valid": true, "has_pin": true}));
+
+        {
+            let recorded = fake_sock.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(
+                (recorded[0].cmd, recorded[0].sub_cmd),
+                (CMD_PIN_TOPICS_REORDER, SUBCMD_PIN_TOPICS_REORDER)
+            );
+            assert_eq!(
+                recorded[0].body.as_slice(),
+                build_reorder_board_topics_params(
+                    555,
+                    4,
+                    &[
+                        BoardTopicRef {
+                            topic_id: 701,
+                            topic_type: 3,
+                        },
+                        BoardTopicRef {
+                            topic_id: 702,
+                            topic_type: TOPIC_TYPE_MESSAGE,
+                        },
+                    ],
+                )
+                .unwrap()
+                .as_slice()
+            );
+            assert_eq!(
+                (recorded[1].cmd, recorded[1].sub_cmd),
+                (CMD_FRIEND_BOARD_REORDER, SUBCMD_FRIEND_BOARD_REORDER)
+            );
+            assert_eq!(
+                recorded[1].body.as_slice(),
+                build_reorder_board_topics_params(
+                    201,
+                    5,
+                    &[BoardTopicRef {
+                        topic_id: 801,
+                        topic_type: TOPIC_TYPE_MESSAGE,
+                    }],
+                )
+                .unwrap()
+                .as_slice()
+            );
+        }
+
+        fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_hidden_state_preserves_pin_hash_when_empty_or_false() {
+        let root = Fixture::new();
+        let config = Arc::new(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let endpoints = ZaloEndpoints::default();
+        let zalo = Arc::new(super::super::AccountRuntime::load_with_mobile_uid(
+            &config,
+            &config.data_dir,
+            None,
+            None,
+            endpoints.clone(),
+            None,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(crate::events::EventHub::default()),
+        ));
+        let accounts = Arc::new(Mutex::new(super::super::account_registry::AccountRegistry {
+            metadata: crate::accounts::Accounts::open(&config.data_dir, None),
+            root: zalo.clone(),
+            additional: Default::default(),
+            pending_mobile: Default::default(),
+        }));
+        let app = super::super::App {
+            devices: zalo.devices.clone(),
+            auth: Arc::new(Mutex::new(crate::auth::Auth::load(&config))),
+            zalo,
+            accounts,
+            qr: Arc::new(super::super::account_qr::AccountQr::new(endpoints)),
+            privacy: Arc::new(Mutex::new(super::super::privacy::Gate::default())),
+            proxy: Arc::new(crate::proxy::ProxyStore::new(&config.data_dir)),
+            config,
+            ingress_prefix: None,
+        };
+
+        sync_pin_updated(&app, &json!({"pin": "5678"}));
+        let mut resp_data = json!({
+            "pin_hash": "",
+            "has_pin": false,
+            "hiddens": [{"sourceId": 201, "type": 1}]
+        });
+        sync_hidden_state(&app, &mut resp_data);
+        assert_eq!(resp_data["has_pin"], true);
+        assert_eq!(resp_data["pin_hash"], md5_hex("5678"));
+        let Ok(saved) = load_hidden_state_checked(&app.zalo.dir) else { panic!("không đọc được trạng thái ẩn") };
+        assert_eq!(saved.pin_hash, md5_hex("5678"));
+        assert_eq!(
+            saved.threads,
+            vec![HiddenThread {
+                thread_id: "201".to_owned(),
+                kind: "user".to_owned(),
+            }]
         );
     }
 }

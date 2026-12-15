@@ -409,12 +409,21 @@ pub(super) async fn set(State(app): State<Arc<App>>, Path(uid): Path<String>, re
     runtime.set_mode(SessionMode::Mobile);
     app.qr.cancel_for(&runtime);
     runtime.mobile.pause().await;
+    runtime.stop_mobile_local_workers();
     if runtime.logout().is_err() {
         runtime.set_mode(old);
+        if old == SessionMode::Mobile {
+            runtime.mobile.resume();
+            runtime.start_mobile_local_workers();
+        }
         return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_dung_duoc_phien_pc");
     }
     if app.accounts.lock().unwrap().metadata.set_mode(&uid, mode).is_err() {
         runtime.set_mode(old);
+        if old == SessionMode::Mobile {
+            runtime.mobile.resume();
+            runtime.start_mobile_local_workers();
+        }
         return error(StatusCode::INTERNAL_SERVER_ERROR, "khong_luu_duoc_che_do");
     }
     runtime.set_mode(mode);

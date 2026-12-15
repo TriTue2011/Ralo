@@ -489,14 +489,14 @@ where
 async fn mapped_mobile_message_and_call_emit_pc_id_on_all_surfaces_while_wire_acks_stay_mobile() {
     let pc_id = "7100000000000008601";
     let mobile_id = "900008325";
-    let mobile_uid_i32 = 900008325_i32;
+    let mobile_uid_i32 = 900_008_325_i32;
 
     let server = FakeMobileServer::spawn().await;
     let fake_http = spawn_fake_mobile_http(
         json!([
             {
                 "userId": mobile_id,
-                "displayName": "Lê Văn Thử",
+                "displayName": "Nguyễn Thử",
                 "avatar": "",
                 "phoneNumber": "0901234567"
             }
@@ -592,13 +592,13 @@ async fn mapped_mobile_message_and_call_emit_pc_id_on_all_surfaces_while_wire_ac
         json!({
             "id": 888_101_i64,
             "cliMsgId": 1_700_000_100_000_i64,
-            "fromU": 900008325_i64,
+            "fromU": 900_008_325_i64,
             "to": 100_i64,
             "ts": 1_700_000_100_000_i64,
             "msgType": "webchat",
             "mcrypt": 0_i64,
-            "msg": "Alo từ Lê Văn Thử (ĐT)",
-            "dName": "Lê Văn Thử",
+            "msg": "Alo từ Nguyễn Thử (ĐT)",
+            "dName": "Nguyễn Thử",
         }),
     );
 
@@ -642,8 +642,8 @@ async fn mapped_mobile_message_and_call_emit_pc_id_on_all_surfaces_while_wire_ac
         json!({
             "id": 7771_i64,
             "userId": 100_i64,
-            "partnerId": 900008325_i64,
-            "Dname": "Lê Văn Thử",
+            "partnerId": 900_008_325_i64,
+            "Dname": "Nguyễn Thử",
             "callType": 3_i64,
             "sessId": "sess_mobile_7771_padding_30_bytes_ok",
             "rtpIP": "1.2.3.4:4400",
@@ -702,7 +702,7 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
     let server = FakeMobileServer::spawn().await;
     let fake_http = spawn_fake_mobile_http(
         json!([
-            { "userId": mobile_id, "displayName": "Lê Văn Thử" },
+            { "userId": mobile_id, "displayName": "Nguyễn Thử" },
             { "userId": unmapped_mob, "displayName": "Người Chưa Ghép" }
         ]),
         json!({ "data": [], "hasMoreList": false }),
@@ -764,7 +764,7 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
     .await;
     assert_eq!(wh_code, 200);
 
-    // Seed AI AutoReply rules with both PC and mobile rule for Lê Văn Thử + unmapped rule
+    // Seed AI AutoReply rules with both PC and mobile rule for Nguyễn Thử + unmapped rule
     // (bat=false: quy tắc đang bật bắt buộc có nguồn AI; ở đây chỉ kiểm gộp danh tính quy tắc)
     let (c_ar_put, _, ar_put_resp) = send(
         &app,
@@ -774,8 +774,8 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
         json!({
             "bat_tong": true,
             "nguoi_cu_the": [
-                { "id": pc_id, "label": "Lê Văn Thử PC", "bat": false },
-                { "id": mobile_id, "label": "Lê Văn Thử ĐT", "bat": false },
+                { "id": pc_id, "label": "Nguyễn Thử PC", "bat": false },
+                { "id": mobile_id, "label": "Nguyễn Thử ĐT", "bat": false },
                 { "id": unmapped_mob, "label": "Chưa Ghép", "bat": false }
             ],
             "confirm": "mat-khau-gia-de-thu"
@@ -788,7 +788,7 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
     // 1. Before mapping: unmapped_mob and mobile_id arrive with mobile IDs
     for (msg_id, uid_i32, uid_i64, text) in [
         (888_201_i64, 999_888_777_i32, 999_888_777_i64, "Tin chưa ghép"),
-        (888_202_i64, 900008325_i32, 900008325_i64, "Tin trước khi ghép"),
+        (888_202_i64, 900_008_325_i32, 900_008_325_i64, "Tin trước khi ghép"),
     ] {
         server.push_json(
             113,
@@ -813,12 +813,12 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
         CMD_INCOMING_OR_ANSWER,
         0,
         2,
-        900008325_i32,
+        900_008_325_i32,
         json!({
             "id": 7772_i64,
             "userId": 100_i64,
-            "partnerId": 900008325_i64,
-            "Dname": "Lê Văn Thử",
+            "partnerId": 900_008_325_i64,
+            "Dname": "Nguyễn Thử",
             "callType": 3_i64,
             "sessId": "sess_mobile_7772_padding_30_bytes_ok",
             "rtpIP": "1.2.3.4:4400",
@@ -890,7 +890,7 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
     let ar_rules = ar_cfg["config"]["nguoi_cu_the"].as_array().unwrap();
     let viet_ar: Vec<&Value> = ar_rules.iter().filter(|r| r["id"] == pc_id).collect();
     assert_eq!(viet_ar.len(), 1, "{ar_cfg}");
-    assert_eq!(viet_ar[0]["label"], "Lê Văn Thử PC");
+    assert_eq!(viet_ar[0]["label"], "Nguyễn Thử PC");
     assert!(!ar_rules.iter().any(|r| r["id"] == mobile_id), "{ar_cfg}");
     assert!(ar_rules.iter().any(|r| r["id"] == unmapped_mob), "{ar_cfg}");
 
@@ -908,11 +908,11 @@ async fn unmapped_mobile_contact_keeps_mobile_id_until_late_merge_then_consolida
         113,
         41,
         2,
-        900008325_i32,
+        900_008_325_i32,
         json!({
             "id": 888_203_i64,
             "cliMsgId": 1_700_000_203_000_i64,
-            "fromU": 900008325_i64,
+            "fromU": 900_008_325_i64,
             "to": 100_i64,
             "ts": 1_700_000_203_000_i64,
             "msgType": "webchat",

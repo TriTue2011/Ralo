@@ -14,11 +14,11 @@ use crate::mobile::{
     crypto::{extract_zcid_identity, make_signature, md5_hex},
     login::MobileError,
     personal::{
-        build_signed_get_request, http_post_encrypted, resolve_register_host,
+        build_signed_get_request, http_post_encrypted_hosts, resolve_register_hosts,
         unwrap_mobile_envelope,
     },
     session::{MobileDeviceIdentity, MobileSession, SessionBoxToken},
-    svc_common::PacketBuf,
+    svc_common::{PacketBuf, resolve_host_list},
 };
 
 pub const CMD_SEND_BANK_CARD: i16 = 2125;
@@ -37,68 +37,141 @@ const MAX_CLOUD_VIEWER_CACHE_ENTRIES: usize = 64;
 // 1. Host resolution
 // ---------------------------------------------------------------------------
 
-fn resolve_host_candidates(
-    session: &MobileSession,
-    keys: &[&str],
-    fallback: &str,
-) -> Result<String, MobileError> {
-    if let Some(first) = session
-        .resolved_service_hosts(keys, &[fallback])
-        .into_iter()
-        .next()
-    {
-        return Ok(first);
-    }
-    Err(MobileError::InvalidArgument(format!(
-        "Host không hợp lệ hoặc bị chặn: {fallback}"
-    )))
+/// Resolves ordered Cloud service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:58`).
+pub fn resolve_zalo_cloud_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(session, &["zcloud"], &[DEFAULT_ZALO_CLOUD_HOST])
 }
 
 /// Resolves the Zalo Cloud service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:58`).
 pub fn resolve_zalo_cloud_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["zcloud"], DEFAULT_ZALO_CLOUD_HOST)
+    resolve_zalo_cloud_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_ZALO_CLOUD_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered ZFML Family service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:68`).
+pub fn resolve_zfml_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["zcloud_family", "zfamily"],
+        &[DEFAULT_ZFML_HOST],
+    )
 }
 
 /// Resolves the ZFML Family service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:68`).
 pub fn resolve_zfml_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["zcloud_family", "zfamily"], DEFAULT_ZFML_HOST)
+    resolve_zfml_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_ZFML_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered MsgBackup Talk service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:29`).
+pub fn resolve_bkmsg_talk_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["bkmsg_talk_s", "bkmsg"],
+        &[DEFAULT_BKMSG_TALK_HOST],
+    )
 }
 
 /// Resolves the MsgBackup Talk service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:29`).
 pub fn resolve_bkmsg_talk_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(
+    resolve_bkmsg_talk_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_BKMSG_TALK_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered Media API service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:56`).
+pub fn resolve_media_api_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
         session,
-        &["bkmsg_talk_s", "bkmsg"],
-        DEFAULT_BKMSG_TALK_HOST,
+        &["MEDIA_API", "media_api"],
+        &[DEFAULT_MEDIA_API_HOST],
     )
 }
 
 /// Resolves the Media API service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:56`).
 pub fn resolve_media_api_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(
-        session,
-        &["MEDIA_API", "media_api"],
-        DEFAULT_MEDIA_API_HOST,
-    )
+    resolve_media_api_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_MEDIA_API_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered M service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:22`).
+pub fn resolve_zalo_m_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(session, &["zalo_m"], &[DEFAULT_ZALO_M_HOST])
 }
 
 /// Resolves the Zalo M service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:22`).
 pub fn resolve_zalo_m_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["zalo_m"], DEFAULT_ZALO_M_HOST)
+    resolve_zalo_m_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_ZALO_M_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered QR Wallet service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:65`).
+pub fn resolve_qr_wallet_hosts(session: &MobileSession) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(session, &["qr_wallet"], &[DEFAULT_QR_WALLET_HOST])
 }
 
 /// Resolves the QR Wallet service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:65`).
 pub fn resolve_qr_wallet_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(session, &["qr_wallet"], DEFAULT_QR_WALLET_HOST)
+    resolve_qr_wallet_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_QR_WALLET_HOST}"
+            ))
+        })
+}
+
+/// Resolves ordered Profile UserPlatform service base URLs (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:71`).
+pub fn resolve_profile_user_platform_hosts(
+    session: &MobileSession,
+) -> Result<Vec<String>, MobileError> {
+    resolve_host_list(
+        session,
+        &["profile_userplatform_api"],
+        &[DEFAULT_PROFILE_USER_PLATFORM_HOST],
+    )
 }
 
 /// Resolves the Profile UserPlatform service base URL (`tham-khao/apk-26-11-02/java-dex/sources/defpackage/d17.java:71`).
 pub fn resolve_profile_user_platform_host(session: &MobileSession) -> Result<String, MobileError> {
-    resolve_host_candidates(
-        session,
-        &["profile_userplatform_api"],
-        DEFAULT_PROFILE_USER_PLATFORM_HOST,
-    )
+    resolve_profile_user_platform_hosts(session)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            MobileError::InvalidArgument(format!(
+                "Host không hợp lệ hoặc bị chặn: {DEFAULT_PROFILE_USER_PLATFORM_HOST}"
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -214,79 +287,97 @@ fn build_auth_cookie(session: &MobileSession, sig: &str) -> String {
     )
 }
 
-async fn send_and_unwrap(
+struct SendAttemptError {
+    err: MobileError,
+    pre_send_connect: bool,
+}
+
+async fn send_and_unwrap_classified(
     req: reqwest::RequestBuilder,
     method: &str,
     path: &str,
     zcid: &str,
-) -> Result<Value, MobileError> {
+) -> Result<Value, SendAttemptError> {
     let mut resp = req.send().await.map_err(|e| {
+        let pre_send_connect = e.is_connect();
         let is_timeout = e.is_timeout();
         let clean = e.without_url();
-        if is_timeout {
+        let err = if is_timeout {
             MobileError::Timeout(format!("HTTP {method} timeout on {path}: {clean}"))
         } else {
             MobileError::Transport(format!("HTTP {method} failed on {path}: {clean}"))
+        };
+        SendAttemptError {
+            err,
+            pre_send_connect,
         }
     })?;
     let status = resp.status();
     if let Some(len) = resp.content_length()
         && len > MAX_HTTP_RESPONSE_BYTES as u64
     {
-        return Err(MobileError::Transport(format!(
-            "HTTP {method} response too large on {path}: {len} bytes"
-        )));
+        return Err(SendAttemptError {
+            err: MobileError::Transport(format!(
+                "HTTP {method} response too large on {path}: {len} bytes"
+            )),
+            pre_send_connect: false,
+        });
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         let is_timeout = e.is_timeout();
         let clean = e.without_url();
-        if is_timeout {
+        let err = if is_timeout {
             MobileError::Timeout(format!("HTTP {method} body timeout on {path}: {clean}"))
         } else {
             MobileError::Transport(format!("HTTP {method} body read failed on {path}: {clean}"))
+        };
+        SendAttemptError {
+            err,
+            pre_send_connect: false,
         }
     })? {
         if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
-            return Err(MobileError::Transport(format!(
-                "HTTP {method} response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes on {path}"
-            )));
+            return Err(SendAttemptError {
+                err: MobileError::Transport(format!(
+                    "HTTP {method} response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes on {path}"
+                )),
+                pre_send_connect: false,
+            });
         }
         bytes.extend_from_slice(&chunk);
     }
     if status.as_u16() >= 400 {
-        if crate::mobile::service_map::is_retryable_http_status(status) {
-            return Err(MobileError::Transport(format!(
-                "HTTP {method} {status} on {path}"
-            )));
-        }
-        return Err(MobileError::Server {
-            code: i32::from(status.as_u16()),
-            message: format!("HTTP {method} {status} on {path}"),
+        let err = if crate::mobile::service_map::is_retryable_http_status(status) {
+            MobileError::Transport(format!("HTTP {method} {status} on {path}"))
+        } else {
+            MobileError::Server {
+                code: i32::from(status.as_u16()),
+                message: format!("HTTP {method} {status} on {path}"),
+            }
+        };
+        return Err(SendAttemptError {
+            err,
+            pre_send_connect: false,
         });
     }
-    unwrap_mobile_envelope(&bytes, Some(zcid))
+    unwrap_mobile_envelope(&bytes, Some(zcid)).map_err(|err| SendAttemptError {
+        err,
+        pre_send_connect: false,
+    })
 }
 
-/// Executes a Mode 1 plaintext signed GET request with custom headers and unwraps the mobile envelope.
-pub async fn http_get_signed_with_headers(
+/// Executes a Mode 1 plaintext signed GET request across ordered host candidates with custom headers and unwraps the mobile envelope.
+pub async fn http_get_signed_with_headers_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
     extra_headers: &[(&str, &str)],
 ) -> Result<Value, MobileError> {
-    let candidates = {
-        let list = session.fallback_hosts_for_base(base_url);
-        if list.is_empty() {
-            vec![base_url.to_owned()]
-        } else {
-            list
-        }
-    };
     let mut last_err: Option<MobileError> = None;
-    for candidate in &candidates {
+    for candidate in base_urls {
         let (full_url, cookie) =
             build_signed_get_request(session, candidate, path, extra_params, now_ms())?;
         let mut req = apply_session_box_headers(
@@ -303,15 +394,37 @@ pub async fn http_get_signed_with_headers(
                 req = req.header(name, val);
             }
         }
-        match send_and_unwrap(req, "GET", path, &session.zcid).await {
+        match send_and_unwrap_classified(req, "GET", path, &session.zcid).await {
             Ok(val) => return Ok(val),
-            Err(err) if crate::mobile::service_map::is_retryable_host_error(&err) => {
+            Err(SendAttemptError { err, .. })
+                if crate::mobile::service_map::is_retryable_host_error(&err) =>
+            {
                 last_err = Some(err);
             }
-            Err(err) => return Err(err),
+            Err(SendAttemptError { err, .. }) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP GET failed on {path}"))))
+}
+
+/// Executes a Mode 1 plaintext signed GET request with custom headers and unwraps the mobile envelope.
+pub async fn http_get_signed_with_headers(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    base_url: &str,
+    path: &str,
+    extra_params: &BTreeMap<String, String>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value, MobileError> {
+    http_get_signed_with_headers_hosts(
+        client,
+        session,
+        &[base_url.to_owned()],
+        path,
+        extra_params,
+        extra_headers,
+    )
+    .await
 }
 
 /// Builds a Mode 11 plaintext signed form POST request (`RequestBase.java:705-787`), returning `(full_url, body_str, cookie)`.
@@ -334,27 +447,18 @@ pub fn build_signed_form_post_request(
     Ok((full_url, body_str, cookie))
 }
 
-/// Executes a plaintext signed `application/x-www-form-urlencoded` POST request with custom headers (`RequestBase.java:705-787`).
-///
-/// Reference: `tham-khao/apk-26-11-02/java-dex/sources/com/zing/zalocore/connection/RequestBase.java:705-787`.
-pub async fn http_post_signed_form_with_headers(
+/// Executes a plaintext signed `application/x-www-form-urlencoded` POST request across ordered host candidates (`RequestBase.java:705-787`).
+/// Retries next host ONLY on pre-send connect errors (`e.is_connect()`).
+pub async fn http_post_signed_form_with_headers_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
     extra_headers: &[(&str, &str)],
 ) -> Result<Value, MobileError> {
-    let candidates = {
-        let list = session.fallback_hosts_for_base(base_url);
-        if list.is_empty() {
-            vec![base_url.to_owned()]
-        } else {
-            list
-        }
-    };
     let mut last_err: Option<MobileError> = None;
-    for candidate in &candidates {
+    for candidate in base_urls {
         let (full_url, body_str, cookie) =
             build_signed_form_post_request(session, candidate, path, extra_params, now_ms())?;
         let mut req = apply_session_box_headers(
@@ -373,15 +477,40 @@ pub async fn http_post_signed_form_with_headers(
             }
         }
         req = req.body(body_str);
-        match send_and_unwrap(req, "POST", path, &session.zcid).await {
+        match send_and_unwrap_classified(req, "POST", path, &session.zcid).await {
             Ok(val) => return Ok(val),
-            Err(err) if crate::mobile::service_map::is_retryable_host_error(&err) => {
+            Err(SendAttemptError {
+                err,
+                pre_send_connect: true,
+            }) => {
                 last_err = Some(err);
             }
-            Err(err) => return Err(err),
+            Err(SendAttemptError { err, .. }) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP POST failed on {path}"))))
+}
+
+/// Executes a plaintext signed `application/x-www-form-urlencoded` POST request with custom headers (`RequestBase.java:705-787`).
+///
+/// Reference: `tham-khao/apk-26-11-02/java-dex/sources/com/zing/zalocore/connection/RequestBase.java:705-787`.
+pub async fn http_post_signed_form_with_headers(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    base_url: &str,
+    path: &str,
+    extra_params: &BTreeMap<String, String>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value, MobileError> {
+    http_post_signed_form_with_headers_hosts(
+        client,
+        session,
+        &[base_url.to_owned()],
+        path,
+        extra_params,
+        extra_headers,
+    )
+    .await
 }
 
 /// Binary attachment part for `ZiNgMeMoBiLe` multipart uploads (`v2h.java:22`, `RequestBase.java:1884-1892`).
@@ -478,27 +607,18 @@ pub fn build_signed_multipart_body(
     Ok((body, sig))
 }
 
-/// Executes a signed `multipart/form-data; boundary=ZiNgMeMoBiLe` POST request (`RequestBase.java:1804-1895`).
-///
-/// Reference: `tham-khao/apk-26-11-02/java-dex/sources/com/zing/zalocore/connection/RequestBase.java:1804-1895`.
-pub async fn http_post_signed_multipart(
+/// Executes a signed `multipart/form-data; boundary=ZiNgMeMoBiLe` POST request across ordered host candidates (`RequestBase.java:1804-1895`).
+/// Retries next host ONLY on pre-send connect errors (`e.is_connect()`).
+pub async fn http_post_signed_multipart_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_fields: &BTreeMap<String, String>,
     binary_parts: &[MultipartBinaryPart<'_>],
 ) -> Result<Value, MobileError> {
-    let candidates = {
-        let list = session.fallback_hosts_for_base(base_url);
-        if list.is_empty() {
-            vec![base_url.to_owned()]
-        } else {
-            list
-        }
-    };
     let mut last_err: Option<MobileError> = None;
-    for candidate in &candidates {
+    for candidate in base_urls {
         let full_url = join_base_and_path(candidate, path)?;
         reqwest::Url::parse(&full_url)
             .map_err(|e| MobileError::InvalidArgument(format!("URL không hợp lệ: {e}")))?;
@@ -520,15 +640,40 @@ pub async fn http_post_signed_multipart(
         )
         .body(body_bytes);
 
-        match send_and_unwrap(req, "POST", path, &session.zcid).await {
+        match send_and_unwrap_classified(req, "POST", path, &session.zcid).await {
             Ok(val) => return Ok(val),
-            Err(err) if crate::mobile::service_map::is_retryable_host_error(&err) => {
+            Err(SendAttemptError {
+                err,
+                pre_send_connect: true,
+            }) => {
                 last_err = Some(err);
             }
-            Err(err) => return Err(err),
+            Err(SendAttemptError { err, .. }) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP POST failed on {path}"))))
+}
+
+/// Executes a signed `multipart/form-data; boundary=ZiNgMeMoBiLe` POST request (`RequestBase.java:1804-1895`).
+///
+/// Reference: `tham-khao/apk-26-11-02/java-dex/sources/com/zing/zalocore/connection/RequestBase.java:1804-1895`.
+pub async fn http_post_signed_multipart(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    base_url: &str,
+    path: &str,
+    extra_fields: &BTreeMap<String, String>,
+    binary_parts: &[MultipartBinaryPart<'_>],
+) -> Result<Value, MobileError> {
+    http_post_signed_multipart_hosts(
+        client,
+        session,
+        &[base_url.to_owned()],
+        path,
+        extra_fields,
+        binary_parts,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +743,8 @@ pub async fn fetch_cloud_viewer_key(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let zcloud = resolve_zalo_cloud_host(session)?;
+    let zcloud_hosts = resolve_zalo_cloud_hosts(session)?;
+    let zcloud = zcloud_hosts[0].clone();
     if !force_refresh {
         let now = crate::auth::now();
         let cached = {
@@ -628,10 +774,10 @@ pub async fn fetch_cloud_viewer_key(
         }
     }
 
-    let raw = http_get_signed_with_headers(
+    let raw = http_get_signed_with_headers_hosts(
         client,
         session,
-        &zcloud,
+        &zcloud_hosts,
         "/cloudmedia/keys/v1/authenticate",
         &BTreeMap::new(),
         &[],
@@ -696,22 +842,20 @@ async fn fetch_viewer_key_string(
         })
 }
 
-/// Calls a Zalo Cloud GET endpoint with `cloud-viewer-key` header and auto-refreshes once on `-205` / `-204`.
-///
-/// Reference: `tham-khao/apk-26-11-02/java-dex3/sources/defpackage/k4v.java:47-68`.
-pub async fn call_zcloud_get(
+/// Calls a Cloud GET endpoint across ordered host candidates with `cloud-viewer-key` header and auto-refreshes once on `-205` / `-204`.
+pub async fn call_zcloud_get_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    host: &str,
+    hosts: &[String],
     path: &str,
     params: &BTreeMap<String, String>,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
     let key = fetch_viewer_key_string(client, session, force_refresh).await?;
-    let res = http_get_signed_with_headers(
+    let res = http_get_signed_with_headers_hosts(
         client,
         session,
-        host,
+        hosts,
         path,
         params,
         &[("cloud-viewer-key", key.as_str())],
@@ -724,10 +868,72 @@ pub async fn call_zcloud_get(
         }) => {
             clear_uid_cache(session.uid);
             let fresh_key = fetch_viewer_key_string(client, session, true).await?;
-            http_get_signed_with_headers(
+            http_get_signed_with_headers_hosts(
                 client,
                 session,
-                host,
+                hosts,
+                path,
+                params,
+                &[("cloud-viewer-key", fresh_key.as_str())],
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+/// Calls a Zalo Cloud GET endpoint with `cloud-viewer-key` header and auto-refreshes once on `-205` / `-204`.
+///
+/// Reference: `tham-khao/apk-26-11-02/java-dex3/sources/defpackage/k4v.java:47-68`.
+pub async fn call_zcloud_get(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    host: &str,
+    path: &str,
+    params: &BTreeMap<String, String>,
+    force_refresh: bool,
+) -> Result<Value, MobileError> {
+    call_zcloud_get_hosts(
+        client,
+        session,
+        &[host.to_owned()],
+        path,
+        params,
+        force_refresh,
+    )
+    .await
+}
+
+/// Calls a Cloud signed form POST endpoint across ordered host candidates with `cloud-viewer-key` header and auto-refreshes once on `-205` / `-204`.
+pub async fn call_zcloud_post_form_hosts(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    hosts: &[String],
+    path: &str,
+    params: &BTreeMap<String, String>,
+    force_refresh: bool,
+) -> Result<Value, MobileError> {
+    let key = fetch_viewer_key_string(client, session, force_refresh).await?;
+    let res = http_post_signed_form_with_headers_hosts(
+        client,
+        session,
+        hosts,
+        path,
+        params,
+        &[("cloud-viewer-key", key.as_str())],
+    )
+    .await;
+
+    match res {
+        Err(MobileError::Server {
+            code: -205 | -204, ..
+        }) => {
+            clear_uid_cache(session.uid);
+            let fresh_key = fetch_viewer_key_string(client, session, true).await?;
+            http_post_signed_form_with_headers_hosts(
+                client,
+                session,
+                hosts,
                 path,
                 params,
                 &[("cloud-viewer-key", fresh_key.as_str())],
@@ -749,35 +955,15 @@ pub async fn call_zcloud_post_form(
     params: &BTreeMap<String, String>,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let key = fetch_viewer_key_string(client, session, force_refresh).await?;
-    let res = http_post_signed_form_with_headers(
+    call_zcloud_post_form_hosts(
         client,
         session,
-        host,
+        &[host.to_owned()],
         path,
         params,
-        &[("cloud-viewer-key", key.as_str())],
+        force_refresh,
     )
-    .await;
-
-    match res {
-        Err(MobileError::Server {
-            code: -205 | -204, ..
-        }) => {
-            clear_uid_cache(session.uid);
-            let fresh_key = fetch_viewer_key_string(client, session, true).await?;
-            http_post_signed_form_with_headers(
-                client,
-                session,
-                host,
-                path,
-                params,
-                &[("cloud-viewer-key", fresh_key.as_str())],
-            )
-            .await
-        }
-        other => other,
-    }
+    .await
 }
 
 fn has_invalid_multipart_header_chars(raw: &str) -> bool {
@@ -830,31 +1016,92 @@ pub fn build_zcloud_mode9_multipart_body(
     Ok(body)
 }
 
-async fn send_zcloud_post_mode9_multipart_once(
+async fn send_zcloud_post_mode9_multipart_hosts(
     client: &reqwest::Client,
     session: &MobileSession,
-    host: &str,
+    hosts: &[String],
     path: &str,
     extra_query: &BTreeMap<String, String>,
-    body_bytes: Vec<u8>,
+    body_bytes: &[u8],
     viewer_key: &str,
 ) -> Result<Value, MobileError> {
-    let (full_url, cookie) =
-        build_signed_get_request(session, host, path, extra_query, now_ms())?;
     let content_type = format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}");
-    let req = apply_session_box_headers(
-        client
-            .post(&full_url)
-            .header("Accept", "*/*")
-            .header("User-Agent", UA_UX_HTTP)
-            .header("Content-Type", content_type)
-            .header("Cookie", &cookie)
-            .header("cloud-viewer-key", viewer_key),
+    let mut last_err: Option<MobileError> = None;
+    for host in hosts {
+        let (full_url, cookie) =
+            build_signed_get_request(session, host, path, extra_query, now_ms())?;
+        let req = apply_session_box_headers(
+            client
+                .post(&full_url)
+                .header("Accept", "*/*")
+                .header("User-Agent", UA_UX_HTTP)
+                .header("Content-Type", &content_type)
+                .header("Cookie", &cookie)
+                .header("cloud-viewer-key", viewer_key),
+            session,
+            &full_url,
+        )
+        .body(body_bytes.to_vec());
+        match send_and_unwrap_classified(req, "POST", path, &session.zcid).await {
+            Ok(val) => return Ok(val),
+            Err(SendAttemptError {
+                err,
+                pre_send_connect: true,
+            }) => {
+                last_err = Some(err);
+            }
+            Err(SendAttemptError { err, .. }) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| MobileError::Transport(format!("HTTP POST failed on {path}"))))
+}
+
+/// Calls a Cloud Mode 9 multipart POST endpoint across ordered host candidates with `cloud-viewer-key` and auto-refreshes once on `-205` / `-204`.
+pub async fn call_zcloud_post_mode9_multipart_hosts(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    hosts: &[String],
+    path: &str,
+    extra_query: &BTreeMap<String, String>,
+    field_name: &str,
+    filename: &str,
+    content_type: &str,
+    payload: &[u8],
+    force_refresh: bool,
+) -> Result<Value, MobileError> {
+    let body_bytes =
+        build_zcloud_mode9_multipart_body(field_name, filename, content_type, payload)?;
+    let key = fetch_viewer_key_string(client, session, force_refresh).await?;
+    let res = send_zcloud_post_mode9_multipart_hosts(
+        client,
         session,
-        &full_url,
+        hosts,
+        path,
+        extra_query,
+        &body_bytes,
+        key.as_str(),
     )
-    .body(body_bytes);
-    send_and_unwrap(req, "POST", path, &session.zcid).await
+    .await;
+
+    match res {
+        Err(MobileError::Server {
+            code: -205 | -204, ..
+        }) => {
+            clear_uid_cache(session.uid);
+            let fresh_key = fetch_viewer_key_string(client, session, true).await?;
+            send_zcloud_post_mode9_multipart_hosts(
+                client,
+                session,
+                hosts,
+                path,
+                extra_query,
+                &body_bytes,
+                fresh_key.as_str(),
+            )
+            .await
+        }
+        other => other,
+    }
 }
 
 /// Calls a Zalo Cloud Mode 9 multipart POST endpoint with `cloud-viewer-key` and auto-refreshes once on `-205` / `-204`.
@@ -870,39 +1117,19 @@ pub async fn call_zcloud_post_mode9_multipart(
     payload: &[u8],
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let body_bytes =
-        build_zcloud_mode9_multipart_body(field_name, filename, content_type, payload)?;
-    let key = fetch_viewer_key_string(client, session, force_refresh).await?;
-    let res = send_zcloud_post_mode9_multipart_once(
+    call_zcloud_post_mode9_multipart_hosts(
         client,
         session,
-        host,
+        &[host.to_owned()],
         path,
         extra_query,
-        body_bytes.clone(),
-        key.as_str(),
+        field_name,
+        filename,
+        content_type,
+        payload,
+        force_refresh,
     )
-    .await;
-
-    match res {
-        Err(MobileError::Server {
-            code: -205 | -204, ..
-        }) => {
-            clear_uid_cache(session.uid);
-            let fresh_key = fetch_viewer_key_string(client, session, true).await?;
-            send_zcloud_post_mode9_multipart_once(
-                client,
-                session,
-                host,
-                path,
-                extra_query,
-                body_bytes,
-                fresh_key.as_str(),
-            )
-            .await
-        }
-        other => other,
-    }
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -921,13 +1148,13 @@ pub async fn get_cloud_info(
     trigger_source: &str,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
+    let hosts = resolve_zalo_cloud_hosts(session)?;
     let mut params = BTreeMap::new();
     params.insert("trigger_source".to_owned(), trigger_source.to_owned());
-    call_zcloud_get(
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/zalocloud/cloudinfo/v4/info",
         &params,
         force_refresh,
@@ -962,12 +1189,12 @@ pub async fn get_cloud_download_urls(
     noise_ids: &[String],
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
+    let hosts = resolve_zalo_cloud_hosts(session)?;
     let params = build_cloud_download_urls_params(noise_ids);
-    call_zcloud_get(
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/downloadurls/v1",
         &params,
         force_refresh,
@@ -985,11 +1212,11 @@ pub async fn get_family_profile(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zfml_host(session)?;
-    call_zcloud_get(
+    let hosts = resolve_zfml_hosts(session)?;
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/zfamily/family-profile/v1/family",
         &BTreeMap::new(),
         force_refresh,
@@ -1007,11 +1234,11 @@ pub async fn reset_cloud_queue(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
-    call_zcloud_post_form(
+    let hosts = resolve_zalo_cloud_hosts(session)?;
+    call_zcloud_post_form_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/queue/mb/v1/reset",
         &BTreeMap::new(),
         force_refresh,
@@ -1064,13 +1291,13 @@ pub async fn verify_cloud_media(
     tracking_source: &str,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
+    let hosts = resolve_zalo_cloud_hosts(session)?;
     let params =
         build_verify_cloud_media_params(load_type, last_noise_id, list_noise_ids, tracking_source);
-    call_zcloud_get(
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/queue/mb/verify",
         &params,
         force_refresh,
@@ -1102,10 +1329,10 @@ pub async fn get_backup_msg_info_with_device(
         }
         None => DEFAULT_DEVICE_TYPE,
     };
-    let host = resolve_bkmsg_talk_host(session)?;
+    let hosts = resolve_bkmsg_talk_hosts(session)?;
     let mut params = BTreeMap::new();
     params.insert("device_type".to_owned(), dev.to_string());
-    match http_get_signed_with_headers(client, session, &host, "/api/msgbackup/info", &params, &[]).await {
+    match http_get_signed_with_headers_hosts(client, session, &hosts, "/api/msgbackup/info", &params, &[]).await {
         Ok(mut val) => {
             if let Value::Object(ref mut map) = val {
                 map.insert("has_backup".to_owned(), Value::Bool(true));
@@ -1143,7 +1370,7 @@ pub async fn submit_sync_media_actions(
     session: &MobileSession,
     sync_list: &[Value],
 ) -> Result<Value, MobileError> {
-    let host = resolve_media_api_host(session)?;
+    let hosts = resolve_media_api_hosts(session)?;
     let json_bytes = serde_json::to_vec(sync_list)
         .map_err(|e| MobileError::Crypto(format!("json serialize sync_list failed: {e}")))?;
     let part = MultipartBinaryPart {
@@ -1152,10 +1379,10 @@ pub async fn submit_sync_media_actions(
         content_type: "application/json",
         bytes: &json_bytes,
     };
-    http_post_signed_multipart(
+    http_post_signed_multipart_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/syncationmedia/v1/api/submitaction",
         &BTreeMap::new(),
         &[part],
@@ -1183,7 +1410,7 @@ pub async fn send_report(
     reason: i64,
     content: &str,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_m_host(session)?;
+    let hosts = resolve_zalo_m_hosts(session)?;
     let mut fields = BTreeMap::new();
     fields.insert("uidto".to_owned(), uid_to.to_owned());
     fields.insert("objectid".to_owned(), object_id.to_owned());
@@ -1199,10 +1426,10 @@ pub async fn send_report(
         content_type: "application/octet-stream",
         bytes: &bin,
     };
-    http_post_signed_multipart(
+    http_post_signed_multipart_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/api/community/abuse/reportv2",
         &fields,
         &[part],
@@ -1218,11 +1445,11 @@ pub async fn get_cloud_settings(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
-    call_zcloud_get(
+    let hosts = resolve_zalo_cloud_hosts(session)?;
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/info/v1/cloud-settings",
         &BTreeMap::new(),
         force_refresh,
@@ -1238,11 +1465,11 @@ pub async fn get_usage_my_cloud(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
-    call_zcloud_get(
+    let hosts = resolve_zalo_cloud_hosts(session)?;
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/info/v1/usage-mycloud",
         &BTreeMap::new(),
         force_refresh,
@@ -1258,11 +1485,11 @@ pub async fn get_usage_z_cloud(
     session: &MobileSession,
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
-    call_zcloud_get(
+    let hosts = resolve_zalo_cloud_hosts(session)?;
+    call_zcloud_get_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/info/v2/usage-zcloud",
         &BTreeMap::new(),
         force_refresh,
@@ -1298,13 +1525,13 @@ pub async fn submit_cloud_media_ext_info(
     info: &[Value],
     force_refresh: bool,
 ) -> Result<Value, MobileError> {
-    let host = resolve_zalo_cloud_host(session)?;
+    let hosts = resolve_zalo_cloud_hosts(session)?;
     let payload = serde_json::to_vec(&json!({ "info": info }))
         .map_err(|e| MobileError::Crypto(format!("json serialize submitMediaExtInfo failed: {e}")))?;
-    call_zcloud_post_mode9_multipart(
+    call_zcloud_post_mode9_multipart_hosts(
         client,
         session,
-        &host,
+        &hosts,
         "/cloudmedia/queue/mb/submitMediaExtInfo",
         &BTreeMap::new(),
         "data",
@@ -1329,12 +1556,12 @@ pub async fn create_bank_account(
     bin: &str,
     num: &str,
 ) -> Result<Value, MobileError> {
-    let host = resolve_qr_wallet_host(session)?;
-    http_post_encrypted(
+    let hosts = resolve_qr_wallet_hosts(session)?;
+    http_post_encrypted_hosts(
         client,
         session,
         device,
-        &host,
+        &hosts,
         "/banking/api/zinstant/create-bank-card",
         &json!({ "bin": bin, "num": num }),
     )
@@ -1455,6 +1682,10 @@ pub fn extract_bank_list_config(raw: &Value) -> Option<(String, Option<String>)>
     None
 }
 
+fn should_allow_local_bank_list(is_test: bool, hosts: &[String]) -> bool {
+    is_test && !hosts.is_empty() && hosts.iter().all(|h| is_loopback_base(h))
+}
+
 /// Fetches supported bank list via `/api/settings/getListZaloSettings` (`features@qr.bank_card`) + verified JSON download
 /// (`vfl.java:236-246`, `ucd.java:5,7-48,74-84`, `mhl.java:1633-1645`, `tek.java:31-36`, `j020.java:17-41`, `k020.java:15-51`, `v8n.java:57-92`).
 pub async fn get_list_bank(
@@ -1462,8 +1693,17 @@ pub async fn get_list_bank(
     session: &MobileSession,
     device: Option<&MobileDeviceIdentity>,
 ) -> Result<Value, MobileError> {
-    let host = resolve_register_host(session)?;
-    let allow_local = is_loopback_base(&host);
+    get_list_bank_inner(client, session, device, cfg!(test)).await
+}
+
+async fn get_list_bank_inner(
+    client: &reqwest::Client,
+    session: &MobileSession,
+    device: Option<&MobileDeviceIdentity>,
+    is_test: bool,
+) -> Result<Value, MobileError> {
+    let hosts = resolve_register_hosts(session)?;
+    let allow_local = should_allow_local_bank_list(is_test, &hosts);
     let (zcid_imei, zcid_model) = extract_zcid_identity(&session.zcid);
     let imei = device
         .map(|d| d.idfa.trim().to_owned())
@@ -1473,11 +1713,11 @@ pub async fn get_list_bank(
         .map(|d| d.platform_model.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or(zcid_model);
-    let cfg = http_post_encrypted(
+    let cfg = http_post_encrypted_hosts(
         client,
         session,
         device,
-        &host,
+        &hosts,
         "/api/settings/getListZaloSettings",
         &json!({
             "listKeyLv0": "[\"features@qr\"]",
@@ -1507,8 +1747,9 @@ pub async fn get_list_bank(
         })?;
     let valid_url = validate_bank_list_url(&bank_url, allow_local)?;
 
+    let use_local_test_client = allow_local && is_loopback_base(&valid_url);
     let fetch_client_owned;
-    let fetch_client: &reqwest::Client = if allow_local {
+    let fetch_client: &reqwest::Client = if use_local_test_client {
         client
     } else {
         fetch_client_owned = reqwest::Client::builder()
@@ -1641,7 +1882,7 @@ mod tests {
     use axum::{
         Json, Router,
         extract::{Query, State},
-        http::HeaderMap,
+        http::{HeaderMap, StatusCode},
         routing::{get, post},
     };
     use tokio::net::TcpListener;
@@ -1673,6 +1914,7 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -2282,5 +2524,638 @@ mod tests {
         .unwrap();
         let grp_meta = r##"{"s":2,"o":"group_999","p":"|0|||||","pars_v":0,"opt_2001":0,"a":0}"##;
         assert!(grp.ends_with(grp_meta.as_bytes()));
+    }
+
+    #[test]
+    fn resolve_service_hosts_isolated_per_key_with_final_default() {
+        let mut sess = sample_session(100_000_101, "1_ABCDEF");
+        sess.service_host_lists.insert(
+            "zcloud".into(),
+            vec![
+                "https://shared.edge.zaloapp.com".into(),
+                "https://zcloud2.zaloapp.com".into(),
+            ],
+        );
+        sess.service_host_lists.insert(
+            "zalo_m".into(),
+            vec![
+                "https://shared.edge.zaloapp.com".into(),
+                "https://zalom2.zaloapp.com".into(),
+            ],
+        );
+
+        assert_eq!(
+            resolve_zalo_cloud_hosts(&sess).unwrap(),
+            vec![
+                "https://shared.edge.zaloapp.com".to_owned(),
+                "https://zcloud2.zaloapp.com".to_owned(),
+                DEFAULT_ZALO_CLOUD_HOST.to_owned(),
+            ]
+        );
+        assert_eq!(
+            resolve_zalo_m_hosts(&sess).unwrap(),
+            vec![
+                "https://shared.edge.zaloapp.com".to_owned(),
+                "https://zalom2.zaloapp.com".to_owned(),
+                DEFAULT_ZALO_M_HOST.to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_report_does_not_retry_next_host_after_response_body_read_error() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_hits_srv = primary_hits.clone();
+        let primary_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && buf.len() >= total
+                    {
+                        break;
+                    }
+                }
+                primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let secondary_hits_srv = secondary_hits.clone();
+        let app = Router::new().route(
+            "/api/community/abuse/reportv2",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "ok": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, app).await.unwrap();
+        });
+
+        let mut sess = sample_session(990_003_111_i64, "");
+        sess.service_host_lists.insert(
+            "zalo_m".into(),
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+        );
+        let client = reqwest::Client::new();
+        let res = send_report(&client, &sess, "200001", "obj_1", 3, "spam").await;
+        assert!(res.is_err());
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        primary_handle.abort();
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_report_does_not_retry_next_host_on_http_5xx() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+
+        let primary_hits_srv = primary_hits.clone();
+        let primary_app = Router::new().route(
+            "/api/community/abuse/reportv2",
+            post(move || {
+                let hits = primary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            axum::serve(primary_listener, primary_app).await.unwrap();
+        });
+
+        let secondary_hits_srv = secondary_hits.clone();
+        let secondary_app = Router::new().route(
+            "/api/community/abuse/reportv2",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "ok": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, secondary_app)
+                .await
+                .unwrap();
+        });
+
+        let mut sess = sample_session(990_003_155_i64, "");
+        sess.service_host_lists.insert(
+            "zalo_m".into(),
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+        );
+        let client = reqwest::Client::new();
+        let res = send_report(&client, &sess, "200001", "obj_1", 3, "spam").await;
+        assert!(matches!(res, Err(MobileError::Transport(_))));
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        primary_handle.abort();
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_report_retries_next_host_when_primary_fails_before_send_connect() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits_srv = secondary_hits.clone();
+        let app = Router::new().route(
+            "/api/community/abuse/reportv2",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "ok": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, app).await.unwrap();
+        });
+
+        let mut sess = sample_session(990_003_222_i64, "");
+        sess.service_host_lists.insert(
+            "zalo_m".into(),
+            vec![
+                format!("http://{closed_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+        );
+        let client = reqwest::Client::new();
+        let res = send_report(&client, &sess, "200001", "obj_1", 3, "spam").await;
+        assert!(res.is_ok(), "expected fallback to succeed: {res:?}");
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn send_report_retries_next_host_on_dns_sinkhole() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+        struct TestSinkholeDns {
+            records: HashMap<String, Vec<SocketAddr>>,
+        }
+
+        impl Resolve for TestSinkholeDns {
+            fn resolve(&self, name: Name) -> Resolving {
+                let host = name.as_str().to_ascii_lowercase();
+                let addrs = self.records.get(&host).cloned().unwrap_or_default();
+                Box::pin(async move {
+                    let valid = crate::mobile::service_map::filter_non_sinkhole_addrs(&host, addrs)?;
+                    Ok(Box::new(valid.into_iter()) as Addrs)
+                })
+            }
+        }
+
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits_srv = secondary_hits.clone();
+        let app = Router::new().route(
+            "/api/community/abuse/reportv2",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "ok": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_port = secondary_listener.local_addr().unwrap().port();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, app).await.unwrap();
+        });
+
+        let mut records = HashMap::new();
+        records.insert(
+            "primary-sinkhole.invalid".to_owned(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), secondary_port)],
+        );
+        records.insert(
+            "localhost".to_owned(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), secondary_port)],
+        );
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(TestSinkholeDns { records }))
+            .build()
+            .unwrap();
+
+        let mut sess = sample_session(990_003_288_i64, "");
+        sess.service_host_lists.insert(
+            "zalo_m".into(),
+            vec![
+                format!("http://primary-sinkhole.invalid:{secondary_port}"),
+                format!("http://localhost:{secondary_port}"),
+            ],
+        );
+
+        let res = send_report(&client, &sess, "200001", "obj_1", 3, "spam").await;
+        assert!(res.is_ok(), "expected sinkhole failover to succeed: {res:?}");
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_post_signed_form_with_headers_hosts_retries_pre_send_connect_only() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let client = reqwest::Client::new();
+        let sess = sample_session(990_003_333_i64, "");
+
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits_srv = secondary_hits.clone();
+        let secondary_app = Router::new().route(
+            "/cloudmedia/queue/mb/v1/reset",
+            post(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "error_code": 0, "data": { "reset": true } }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, secondary_app)
+                .await
+                .unwrap();
+        });
+
+        // 1. Closed primary port -> pre-send connect error fails over to secondary
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let ok_res = http_post_signed_form_with_headers_hosts(
+            &client,
+            &sess,
+            &[
+                format!("http://{closed_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/cloudmedia/queue/mb/v1/reset",
+            &BTreeMap::new(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_res["reset"], true);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Primary HTTP 502 -> Err, no failover
+        secondary_hits.store(0, Ordering::SeqCst);
+        let primary_502_hits = Arc::new(AtomicUsize::new(0));
+        let primary_502_hits_srv = primary_502_hits.clone();
+        let primary_502_app = Router::new().route(
+            "/cloudmedia/queue/mb/v1/reset",
+            post(move || {
+                let hits = primary_502_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_502_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_502_addr = primary_502_listener.local_addr().unwrap();
+        let primary_502_handle = tokio::spawn(async move {
+            axum::serve(primary_502_listener, primary_502_app)
+                .await
+                .unwrap();
+        });
+
+        let err_502 = http_post_signed_form_with_headers_hosts(
+            &client,
+            &sess,
+            &[
+                format!("http://{primary_502_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/cloudmedia/queue/mb/v1/reset",
+            &BTreeMap::new(),
+            &[],
+        )
+        .await;
+        assert!(matches!(err_502, Err(MobileError::Transport(_))));
+        assert_eq!(primary_502_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Primary HTTP 200 truncated body -> Err, no failover
+        secondary_hits.store(0, Ordering::SeqCst);
+        let primary_body_hits = Arc::new(AtomicUsize::new(0));
+        let primary_body_hits_srv = primary_body_hits.clone();
+        let primary_body_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_body_addr = primary_body_listener.local_addr().unwrap();
+        let primary_body_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = primary_body_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && buf.len() >= total
+                    {
+                        break;
+                    }
+                }
+                primary_body_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let err_body = http_post_signed_form_with_headers_hosts(
+            &client,
+            &sess,
+            &[
+                format!("http://{primary_body_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+            "/cloudmedia/queue/mb/v1/reset",
+            &BTreeMap::new(),
+            &[],
+        )
+        .await;
+        assert!(err_body.is_err());
+        assert_eq!(primary_body_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        primary_502_handle.abort();
+        primary_body_handle.abort();
+        secondary_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn get_backup_msg_info_retries_next_host_on_5xx_for_read_only_get() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+
+        let primary_hits_srv = primary_hits.clone();
+        let primary_app = Router::new().route(
+            "/api/msgbackup/info",
+            get(move || {
+                let hits = primary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::BAD_GATEWAY
+                }
+            }),
+        );
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_handle = tokio::spawn(async move {
+            axum::serve(primary_listener, primary_app).await.unwrap();
+        });
+
+        let secondary_hits_srv = secondary_hits.clone();
+        let secondary_app = Router::new().route(
+            "/api/msgbackup/info",
+            get(move || {
+                let hits = secondary_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "error_code": 0,
+                        "data": { "lastBackupTime": 1_700_000_000_i64 }
+                    }))
+                }
+            }),
+        );
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_handle = tokio::spawn(async move {
+            axum::serve(secondary_listener, secondary_app)
+                .await
+                .unwrap();
+        });
+
+        let mut sess = sample_session(990_003_444_i64, "");
+        sess.service_host_lists.insert(
+            "bkmsg_talk_s".into(),
+            vec![
+                format!("http://{primary_addr}"),
+                format!("http://{secondary_addr}"),
+            ],
+        );
+
+        let client = reqwest::Client::new();
+        let res = get_backup_msg_info(&client, &sess).await.unwrap();
+        assert_eq!(res["has_backup"], true);
+        assert_eq!(res["lastBackupTime"], 1_700_000_000_i64);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+
+        primary_handle.abort();
+        secondary_handle.abort();
+    }
+
+    #[test]
+    fn should_allow_local_bank_list_enforces_test_only_and_all_loopback() {
+        assert!(!should_allow_local_bank_list(
+            false,
+            &["http://127.0.0.1:8080".into()],
+        ));
+        assert!(!should_allow_local_bank_list(true, &[]));
+        assert!(!should_allow_local_bank_list(
+            true,
+            &[
+                "http://127.0.0.1:8080".into(),
+                "http://public.invalid".into(),
+            ],
+        ));
+        assert!(!should_allow_local_bank_list(
+            true,
+            &["https://register.zalo.me".into()],
+        ));
+        assert!(should_allow_local_bank_list(
+            true,
+            &["http://127.0.0.1:8080".into()],
+        ));
+        assert!(should_allow_local_bank_list(
+            true,
+            &[
+                "http://127.0.0.1:8080".into(),
+                "http://localhost:9090".into(),
+            ],
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_list_bank_rejects_loopback_url_in_prod_mode_and_mixed_hosts() {
+        const BANK_BODY: &str = r##"[{"bin":"970436","shortName":"Vietcombank"}]"##;
+        let expected_checksum = md5_hex(BANK_BODY.as_bytes());
+        let bank_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bank_url = format!("http://{addr}/cdn/banks");
+        let bank_hits_srv = bank_hits.clone();
+        let app = Router::new()
+            .route(
+                "/api/settings/getListZaloSettings",
+                post(move || {
+                    let bank_url = bank_url.clone();
+                    let checksum = expected_checksum.clone();
+                    async move {
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "settings": {
+                                    "features@qr": {
+                                        "bank_card": {
+                                            "bank_list": bank_url,
+                                            "bank_list_checksum": checksum,
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cdn/banks",
+                get(move || {
+                    let hits = bank_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        BANK_BODY
+                    }
+                }),
+            );
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let mut sess = sample_session(100_000_101, "1_ABCDEF0123456789ABCDEF0123456789");
+        sess.service_host_lists
+            .insert("register_talk_m_s".into(), vec![format!("http://{addr}")]);
+
+        let prod_res = get_list_bank_inner(&client, &sess, None, false).await;
+        assert!(
+            matches!(prod_res, Err(MobileError::InvalidArgument(_))),
+            "expected prod mode to reject loopback bank_list_url: {prod_res:?}"
+        );
+        assert_eq!(bank_hits.load(Ordering::SeqCst), 0);
+
+        let mut mixed_sess =
+            sample_session(100_000_101, "1_ABCDEF0123456789ABCDEF0123456789");
+        mixed_sess.service_host_lists.insert(
+            "register_talk_m_s".into(),
+            vec![format!("http://{addr}"), "http://public.invalid".into()],
+        );
+        let mixed_res = get_list_bank_inner(&client, &mixed_sess, None, true).await;
+        assert!(
+            matches!(mixed_res, Err(MobileError::InvalidArgument(_))),
+            "expected mixed hosts to reject loopback bank_list_url: {mixed_res:?}"
+        );
+        assert_eq!(bank_hits.load(Ordering::SeqCst), 0);
+
+        let ok_res = get_list_bank_inner(&client, &sess, None, true).await;
+        assert!(
+            ok_res.is_ok(),
+            "expected pure loopback in test mode to succeed: {ok_res:?}"
+        );
+        assert_eq!(bank_hits.load(Ordering::SeqCst), 1);
+        let body = ok_res.unwrap();
+        assert_eq!(body["banks"][0]["bin"], "970436");
+
+        server_handle.abort();
     }
 }

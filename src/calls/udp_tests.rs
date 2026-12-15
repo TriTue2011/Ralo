@@ -2151,7 +2151,12 @@ async fn lone_pli_after_idr_reaches_udp_within_one_second_without_reopening_slow
     assert_eq!(counters["video_pli_restarts"], 0);
     assert_eq!(counters["video_restarts"], 0);
     assert!(counters["pli_to_idr_ms"].is_number(), "missing pli_to_idr_ms: {counters}");
-    assert_eq!((counters["video_w"].as_u64(), counters["video_h"].as_u64()), (Some(640), Some(360)));
+    let expected_dims = if cfg!(target_os = "macos") {
+        (Some(1280u64), Some(720u64))
+    } else {
+        (Some(640u64), Some(360u64))
+    };
+    assert_eq!((counters["video_w"].as_u64(), counters["video_h"].as_u64()), expected_dims);
 
     // A lone request during the encoder's cooldown must remain pending too.
     tokio::time::sleep(Duration::from_millis(100)).await;

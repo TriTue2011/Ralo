@@ -42,6 +42,7 @@ pub(super) fn sample_mobile_session(uid: i64) -> MobileSession {
         service_hosts: BTreeMap::new(),
         service_host_lists: BTreeMap::new(),
         service_map_synced_at_ms: 0,
+        upload_target_cache: BTreeMap::new(),
         socket_servers: vec![],
         key_set_id: None,
         key_set_value: None,

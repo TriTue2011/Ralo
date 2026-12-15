@@ -130,6 +130,26 @@ pub fn build_parse_link_params(url: &str, retry_count: i16) -> Result<Vec<u8>, M
 
 pub const MFETCH_LOAD_BACKWARD: i64 = 1; // eck.java:1228
 
+pub const MY_CLOUD_FEMC_PATH: &str = "/api/cm/femc";
+pub const MY_CLOUD_TRACKING_MANUAL: i32 = 0;
+pub const MY_CLOUD_TRACKING_AUTO: i32 = 1;
+
+/// Builds inner JSON payload for `{femc_host}/api/cm/femc` (Cloud history).
+pub fn build_my_cloud_femc_payload(
+    last_cli_msg_id: i64,
+    last_global_msg_id: i64,
+    tracking_source: i32,
+) -> Value {
+    json!({
+        "clientLanguage": "0",
+        "trackingSource": tracking_source.max(0).to_string(),
+        "data": json!({
+            "lastClientMsgId": last_cli_msg_id.max(0),
+            "lastGlobalMsgId": last_global_msg_id.max(0),
+        }).to_string(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MfetchGroupRange {
     pub gid: i64,
@@ -414,8 +434,8 @@ pub fn parse_cloud_history_page(val: &Value) -> CloudHistoryPage {
         .or_else(|| json_opt_i64_field(val, &["lastClientMsgId"]))
         .unwrap_or(0);
     let last_global_msg_id = inner
-        .and_then(|d| json_opt_i64_field(d, &["lastMsgId"]))
-        .or_else(|| json_opt_i64_field(val, &["lastMsgId"]))
+        .and_then(|d| json_opt_i64_field(d, &["lastMsgId", "lastGlobalMsgId"]))
+        .or_else(|| json_opt_i64_field(val, &["lastMsgId", "lastGlobalMsgId"]))
         .unwrap_or(0);
     let messages = inner
         .and_then(|d| {
@@ -1331,5 +1351,66 @@ mod tests {
         assert!(build_preload_groups_payload(&[]).is_err());
         assert!(build_preload_groups_payload(&[9001, 0]).is_err());
         assert!(build_preload_groups_payload(&[-1]).is_err());
+    }
+
+    #[test]
+    fn build_my_cloud_femc_payload_formats_first_and_next_pages() {
+        let first = build_my_cloud_femc_payload(0, 0, MY_CLOUD_TRACKING_MANUAL);
+        assert_eq!(first["clientLanguage"], "0");
+        assert_eq!(first["trackingSource"], "0");
+        let first_inner: Value = serde_json::from_str(first["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            first_inner,
+            json!({
+                "lastClientMsgId": 0,
+                "lastGlobalMsgId": 0,
+            })
+        );
+
+        let next = build_my_cloud_femc_payload(456_i64, 789_i64, MY_CLOUD_TRACKING_AUTO);
+        assert_eq!(next["clientLanguage"], "0");
+        assert_eq!(next["trackingSource"], "1");
+        let next_inner: Value = serde_json::from_str(next["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            next_inner,
+            json!({
+                "lastClientMsgId": 456,
+                "lastGlobalMsgId": 789,
+            })
+        );
+
+        let clamped = build_my_cloud_femc_payload(-5_i64, -10_i64, -2);
+        assert_eq!(clamped["trackingSource"], "0");
+        let clamped_inner: Value =
+            serde_json::from_str(clamped["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            clamped_inner,
+            json!({
+                "lastClientMsgId": 0,
+                "lastGlobalMsgId": 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_cloud_history_page_reads_last_global_msg_id_alias() {
+        let val = json!({
+            "error_code": 0,
+            "data": {
+                "hasMore": true,
+                "lastClientMsgId": "111",
+                "lastGlobalMsgId": "222",
+                "msg": [
+                    { "globalMsgId": "333", "cliMsgId": "444", "msg": "ghi chu" }
+                ]
+            }
+        });
+        let page = parse_cloud_history_page(&val);
+        assert_eq!(page.error_code, 0);
+        assert!(page.has_more);
+        assert_eq!(page.last_cli_msg_id, 111);
+        assert_eq!(page.last_global_msg_id, 222);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.msg_ids, vec!["333"]);
     }
 }

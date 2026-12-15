@@ -894,3 +894,631 @@ async fn mobile_groups_invite_user_to_groups_e2e() {
         );
     }
 }
+
+#[tokio::test]
+async fn mobile_get_group_info_normalizes_setting_grid_map_and_ids() {
+    use crate::mobile::id_map::{IdKind, IdMapStore};
+
+    let base_session = session_with_fake_socket_and_http(100, 1, None, &[]);
+    let (fake_http, _http_calls) = spawn_fake_mobile_http(
+        &base_session.zcid,
+        |path: &str, query: &BTreeMap<String, String>, _post: &Value| match path {
+            "/group/info" => {
+                let gid = query.get("group_id").map(String::as_str).unwrap_or("");
+                match gid {
+                    "1002" => (
+                        StatusCode::OK,
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "group": {
+                                    "groupId": "1002",
+                                    "name": "Nhom Normalized",
+                                    "creatorId": 201,
+                                    "admins": [{"id": "201"}, 202],
+                                    "currentMems": [{"uid": "201"}, {"userId": 202}, {"id": "203"}],
+                                    "pendingApprove": {"uids": ["203"]},
+                                    "isE2ee": 1,
+                                    "setting": "{\"lockSendMsg\":1,\"lockSetNickname\":1}",
+                                    "extraInfo": "{\"mentionAll\":2}",
+                                    "totalMembers": 3
+                                }
+                            }
+                        }),
+                    ),
+                    "1003" => (
+                        StatusCode::OK,
+                        json!({
+                            "error_code": 0,
+                            "data": {
+                                "group": {
+                                    "groupId": "1003",
+                                    "name": "Group 1003",
+                                    "admins": [{"id": "301"}],
+                                    "members": ["301", 302],
+                                    "setting": "{\"blockName\":1}"
+                                }
+                            }
+                        }),
+                    ),
+                    _ => (
+                        StatusCode::NOT_FOUND,
+                        json!({"error_code": -1, "error_message": format!("unexpected gid {gid}")}),
+                    ),
+                }
+            }
+            other => (
+                StatusCode::NOT_FOUND,
+                json!({"error_code": -1, "error_message": format!("unexpected path {other}")}),
+            ),
+        },
+    )
+    .await;
+
+    let http_base = format!("http://{}", fake_http.addr);
+    let mut session = session_with_fake_socket_and_http(100, 1, Some(&http_base), &["group_api"]);
+    session.socket_servers.clear();
+    let root = Fixture::new();
+    let id_map = IdMapStore::open(&root.0);
+    id_map
+        .upsert_manual(
+            IdKind::Group,
+            "8156436988918976359",
+            "1002",
+            None,
+            1_700_000_000.0,
+        )
+        .unwrap();
+    for (pc_uid, mob_uid) in [
+        ("8000000000000000201", "201"),
+        ("8000000000000000202", "202"),
+        ("8000000000000000203", "203"),
+    ] {
+        id_map
+            .upsert_manual(IdKind::User, pc_uid, mob_uid, None, 1_700_000_000.0)
+            .unwrap();
+    }
+    drop(id_map);
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1. thread_id with PC->Mobile mapping -> canonicalized + parsed setting + gridInfoMap
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_info",
+        &cookie,
+        r#"{"thread_id":"8156436988918976359"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["id"], "8156436988918976359");
+    assert_eq!(r["data"]["groupId"], "8156436988918976359");
+    assert_eq!(r["data"]["name"], "Nhom Normalized");
+    assert_eq!(r["data"]["isE2ee"], true);
+    assert_eq!(r["data"]["setting"]["lockSendMsg"], 1);
+    assert_eq!(r["data"]["setting"]["lockSetNickname"], 1);
+    assert_eq!(r["data"]["extraInfo"]["mentionAll"], 2);
+    assert_eq!(r["data"]["creatorId"], "8000000000000000201");
+    assert_eq!(
+        r["data"]["adminIds"],
+        json!(["8000000000000000201", "8000000000000000202"])
+    );
+    assert_eq!(
+        r["data"]["memberIds"],
+        json!([
+            "8000000000000000201",
+            "8000000000000000202",
+            "8000000000000000203"
+        ])
+    );
+    assert_eq!(
+        r["data"]["pendingApprove"]["uids"],
+        json!(["8000000000000000203"])
+    );
+    assert_eq!(
+        r["data"]["gridInfoMap"]["8156436988918976359"]["name"],
+        "Nhom Normalized"
+    );
+    assert_eq!(
+        r["data"]["gridInfoMap"]["8156436988918976359"]["adminIds"],
+        json!(["8000000000000000201", "8000000000000000202"])
+    );
+
+    // 2. groupId alias with PC->Mobile mapping
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_info",
+        &cookie,
+        r#"{"groupId":"8156436988918976359"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["groupId"], "8156436988918976359");
+    assert_eq!(
+        r["data"]["gridInfoMap"]["8156436988918976359"]["memberIds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 3. Unmapped mobile groupId -> keeps mobile IDs while normalizing admins/members/setting
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_info",
+        &cookie,
+        r#"{"groupId":"1003"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["id"], "1003");
+    assert_eq!(r["data"]["adminIds"], json!(["301"]));
+    assert_eq!(r["data"]["memberIds"], json!(["301", "302"]));
+    assert_eq!(r["data"]["setting"]["blockName"], 1);
+    assert_eq!(r["data"]["gridInfoMap"]["1003"]["name"], "Group 1003");
+}
+
+#[tokio::test]
+async fn mobile_group_management_permission_errors_and_leave_v2() {
+    let replies = vec![
+        // 1-7. Server permission errors across 7 group management actions
+        FakeSocketReply::Json(json!({"error_code": 17013, "error_message": "permission denied"})),
+        FakeSocketReply::Json(json!({"error_code": 18002, "error_message": "not owner"})),
+        FakeSocketReply::Json(json!({"error_code": 17013, "error_message": "permission denied"})),
+        FakeSocketReply::Json(json!({"error_code": 18002, "error_message": "permission denied"})),
+        FakeSocketReply::Json(json!({"error_code": 17013, "error_message": "permission denied"})),
+        FakeSocketReply::Json(json!({"error_code": 18002, "error_message": "not owner"})),
+        FakeSocketReply::Json(json!({"error_code": 17013, "error_message": "permission denied"})),
+        // 8. update_group_settings with lockSetNickname: true (1966/0, setting_id=9)
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {}})),
+        // 9. update_group_settings with both nickname and lockSetNickname (deduped to 1 call)
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {}})),
+        // 10. leave_group v2 (239/1) with silent + prevent_add + new_owner_id
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {}})),
+    ];
+
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events?account=100")
+                .header(axum::http::header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse.status().as_u16(), 200);
+    let mut sse_stream = sse.into_body().into_data_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(first_chunk.to_vec()).unwrap().contains("retry: 2000"));
+
+    for (action, payload, expected_code) in [
+        ("add_group_deputy", json!({"group_id": "700", "member_id": "201"}), 17013),
+        ("remove_group_deputy", json!({"group_id": "700", "member_id": "201"}), 18002),
+        ("change_group_owner", json!({"group_id": "700", "member_id": "201"}), 17013),
+        ("remove_user_from_group", json!({"group_id": "700", "member_id": "201"}), 18002),
+        ("update_group_settings", json!({"group_id": "700", "blockName": true}), 17013),
+        ("disperse_group", json!({"group_id": "700"}), 18002),
+        (
+            "review_pending_member_request",
+            json!({"group_id": "700", "member_ids": ["401"], "is_approve": true}),
+            17013,
+        ),
+    ] {
+        let (c, _, r) = send(
+            &app,
+            "POST",
+            &format!("/api/svc/{action}"),
+            &cookie,
+            payload.to_string(),
+        )
+        .await;
+        assert_eq!(c, 502, "{action}: {r}");
+        assert_eq!(r["code"], expected_code, "{action}: {r}");
+    }
+
+    // Negative new_owner_id must be rejected at input validation (no socket call)
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/leave_group",
+        &cookie,
+        r#"{"group_id":"902","new_owner_id":-1}"#,
+    )
+    .await;
+    assert_eq!(c, 400, "{r}");
+
+    // Session must NOT have been marked expired by 17013/18002 permission errors
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/update_group_settings",
+        &cookie,
+        r#"{"group_id":"700","lockSetNickname":true}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["updated"], json!({"lockSetNickname": 1}));
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/update_group_settings",
+        &cookie,
+        r#"{"group_id":"700","nickname":false,"lockSetNickname":true}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["updated"], json!({"nickname": 0}));
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/leave_group",
+        &cookie,
+        r#"{"group_id":"902","silent":true,"prevent_add":true,"new_owner_id":"201"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    let (mut ev, mut ev_data) = next_sse_event(&mut sse_stream).await;
+    for _ in 0..5 {
+        if ev == "thread_removed" {
+            break;
+        }
+        (ev, ev_data) = next_sse_event(&mut sse_stream).await;
+    }
+    assert_eq!(ev, "thread_removed");
+    assert_eq!(ev_data["thread_type"], "group");
+    assert_eq!(ev_data["thread_id"], "902");
+    assert_eq!(ev_data["reason"], "leave_group");
+
+    let (logout_code, _, logout_body) = send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+    assert_eq!(logout_code, 200, "{logout_body}");
+    tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected: Vec<(i16, i8, Vec<u8>)> = vec![
+        (CMD_GROUP_DEPUTY, SUBCMD_GROUP_DEPUTY, build_group_deputy_params(700, true, &[201])),
+        (CMD_GROUP_DEPUTY, SUBCMD_GROUP_DEPUTY, build_group_deputy_params(700, false, &[201])),
+        (CMD_CHANGE_GROUP_OWNER, SUBCMD_CHANGE_GROUP_OWNER, build_change_group_owner_params(700, 201)),
+        (CMD_REMOVE_USER_FROM_GROUP, SUBCMD_REMOVE_USER_FROM_GROUP, build_remove_user_from_group_params(700, &[201])),
+        (CMD_UPDATE_GROUP_SETTING, SUBCMD_UPDATE_GROUP_SETTING, build_update_group_setting_params(700, 1, true)),
+        (CMD_DISPERSE_GROUP, SUBCMD_DISPERSE_GROUP, build_disperse_group_params(700)),
+        (CMD_APPROVE_PENDING_MEMBER, SUBCMD_APPROVE_PENDING_MEMBER, build_review_pending_member_params(700, &[401], true)),
+        (CMD_UPDATE_GROUP_SETTING, SUBCMD_UPDATE_GROUP_SETTING, build_update_group_setting_params(700, 9, true)),
+        (CMD_UPDATE_GROUP_SETTING, SUBCMD_UPDATE_GROUP_SETTING, build_update_group_setting_params(700, 9, false)),
+        (CMD_LEAVE_GROUP_V2, SUBCMD_LEAVE_GROUP_V2, build_leave_group_v2_params(902, 201, true, true).unwrap()),
+    ];
+
+    let got = fake_sock.recorded.lock().unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (idx, (g, (e_cmd, e_sub, e_body))) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            (g.cmd, g.sub_cmd, g.body.as_slice()),
+            (*e_cmd, *e_sub, e_body.as_slice()),
+            "socket mismatch at index {idx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mobile_group_apk_list_keys_default_pending_and_members_canonicalize() {
+    use crate::mobile::id_map::{IdKind, IdMapStore};
+
+    let replies = vec![
+        // 1. get_pending_group_members (231/1) with APK keys lstRequestUser + loadMore
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "lstRequestUser": [{"uid": "203", "dpn": "Xin Vao", "avt": "https://a"}],
+                "loadMore": 1
+            }
+        })),
+        // 1b. get_pending_group_members (231/1) with PC cursor last_uid translated to mobile uid 203
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "lstRequestUser": [],
+                "loadMore": 0
+            }
+        })),
+        // 2. get_group_blocked_members (1962/0) with APK key blockMembers
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "blockMembers": [{"uid": "202", "dpn": "Bi Chan"}],
+                "hasMore": false
+            }
+        })),
+        // 3. get_group_invite_box_list (1963/0) with APK keys invites + isHasMore + owner_id
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "invites": [{"groupId": "1002", "name": "Moi Vao", "owner_id": 201}],
+                "isHasMore": 1
+            }
+        })),
+        // 4. get_group_members_info (394/1) with profiles map
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "profiles": {
+                    "201": {"uid": "201", "dpn": "Thanh Vien 201"}
+                }
+            }
+        })),
+    ];
+
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    let root = Fixture::new();
+    let id_map = IdMapStore::open(&root.0);
+    id_map
+        .upsert_manual(
+            IdKind::Group,
+            "8156436988918976359",
+            "1002",
+            None,
+            1_700_000_000.0,
+        )
+        .unwrap();
+    for (pc_uid, mob_uid) in [
+        ("8000000000000000201", "201"),
+        ("8000000000000000202", "202"),
+        ("8000000000000000203", "203"),
+    ] {
+        id_map
+            .upsert_manual(IdKind::User, pc_uid, mob_uid, None, 1_700_000_000.0)
+            .unwrap();
+    }
+    drop(id_map);
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1. get_pending_group_members default (no count/last_uid) -> sends (1002, 0, 0)
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_pending_group_members",
+        &cookie,
+        r#"{"group_id":"8156436988918976359"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["pending_members"][0]["userId"], "8000000000000000203");
+    assert_eq!(r["data"]["pending_members"][0]["displayName"], "Xin Vao");
+    assert_eq!(r["data"]["hasMore"], true);
+
+    // 1b. get_pending_group_members with PC cursor last_uid -> translates 8000000000000000203 to 203
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_pending_group_members",
+        &cookie,
+        r#"{"group_id":"8156436988918976359","page":1,"last_uid":"8000000000000000203"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["hasMore"], false);
+
+    // 2. get_group_blocked_members with APK blockMembers
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_blocked_members",
+        &cookie,
+        r#"{"group_id":"8156436988918976359"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["blocked_members"][0]["userId"], "8000000000000000202");
+    assert_eq!(r["data"]["blocked_members"][0]["displayName"], "Bi Chan");
+
+    // 3. get_group_invite_box_list with APK invites + isHasMore + owner_id
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_invite_box_list",
+        &cookie,
+        "{}",
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["invitations"][0]["groupId"], "1002");
+    assert_eq!(r["data"]["invitations"][0]["creatorId"], "201");
+    assert_eq!(r["data"]["hasMore"], true);
+
+    // 4. get_group_members_info canonicalizes profiles keys & members[*].userId
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_members_info",
+        &cookie,
+        r#"{"member_ids":["8000000000000000201"]}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(
+        r["data"]["profiles"]["8000000000000000201"]["displayName"],
+        "Thanh Vien 201"
+    );
+    assert_eq!(r["data"]["members"][0]["userId"], "8000000000000000201");
+
+    let (logout_code, _, logout_body) = send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+    assert_eq!(logout_code, 200, "{logout_body}");
+    tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected: Vec<(i16, i8, Vec<u8>)> = vec![
+        (
+            CMD_PENDING_GROUP_MEMBERS,
+            SUBCMD_PENDING_GROUP_MEMBERS,
+            build_pending_group_members_params(1002, 0, 0),
+        ),
+        (
+            CMD_PENDING_GROUP_MEMBERS,
+            SUBCMD_PENDING_GROUP_MEMBERS,
+            build_pending_group_members_params(1002, 1, 203),
+        ),
+        (
+            CMD_GROUP_FILTER_MEMBERS,
+            SUBCMD_GROUP_FILTER_MEMBERS,
+            build_group_blocked_members_params(1002, 0, 0),
+        ),
+        (
+            CMD_GROUP_INVITE_BOX_LIST,
+            SUBCMD_GROUP_INVITE_BOX_LIST,
+            build_group_invite_box_list_params(0, 0),
+        ),
+        (
+            CMD_BATCH_PROFILES,
+            SUBCMD_BATCH_PROFILES,
+            build_batch_profiles_socket_params(CLIENT_TYPE_IOS, CLIENT_VERSION_IOS, &[201]),
+        ),
+    ];
+
+    let got = fake_sock.recorded.lock().unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (idx, (g, (e_cmd, e_sub, e_body))) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            (g.cmd, g.sub_cmd, g.body.as_slice()),
+            (*e_cmd, *e_sub, e_body.as_slice()),
+            "socket mismatch at index {idx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mobile_groups_info_routes_failover_to_second_group_api_host() {
+    let base_session = session_with_fake_socket_and_http(100, 1, None, &[]);
+    let (fake1, calls1) = spawn_fake_mobile_http(
+        &base_session.zcid,
+        |path: &str, _query: &BTreeMap<String, String>, _post: &Value| match path {
+            "/group/info" => (StatusCode::BAD_GATEWAY, json!({ "error_code": -1 })),
+            other => (
+                StatusCode::NOT_FOUND,
+                json!({"error_code": -1, "error_message": format!("unexpected path {other}")}),
+            ),
+        },
+    )
+    .await;
+    let (fake2, calls2) = spawn_fake_mobile_http(
+        &base_session.zcid,
+        |path: &str, query: &BTreeMap<String, String>, _post: &Value| match path {
+            "/group/info" => {
+                assert!(query.contains_key("sig"), "missing sig on fake2 /group/info");
+                let gid = query.get("group_id").map(String::as_str).unwrap_or("");
+                (
+                    StatusCode::OK,
+                    json!({
+                        "error_code": 0,
+                        "data": {
+                            "group": {
+                                "groupId": gid,
+                                "name": format!("Group {gid}"),
+                                "totalMembers": 8,
+                                "isE2ee": 0,
+                                "setting": "{\"lockSendMsg\":1,\"joinAppr\":1}",
+                                "extraInfo": "{\"mentionAll\":2}"
+                            }
+                        }
+                    }),
+                )
+            }
+            other => (
+                StatusCode::NOT_FOUND,
+                json!({"error_code": -1, "error_message": format!("unexpected path {other}")}),
+            ),
+        },
+    )
+    .await;
+
+    let base1 = format!("http://{}", fake1.addr);
+    let base2 = format!("http://{}", fake2.addr);
+    let mut session = base_session;
+    session.socket_servers.clear();
+    session.group_api_host = base1.clone();
+    session.service_hosts.insert("group_api".into(), base1.clone());
+    session
+        .service_host_lists
+        .insert("group_api".into(), vec![base1, base2]);
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let assert_info_failover_calls = |label: &str| {
+        let c1 = calls1.lock().unwrap();
+        assert_eq!(c1.len(), 1, "{label}: expected 1 call on fake1");
+        assert_eq!(c1[0].path, "/group/info");
+        assert_eq!(
+            c1[0].query.get("group_id").map(String::as_str),
+            Some("1002")
+        );
+
+        let c2 = calls2.lock().unwrap();
+        assert_eq!(c2.len(), 1, "{label}: expected 1 call on fake2");
+        assert_eq!(c2[0].path, "/group/info");
+        assert_eq!(
+            c2[0].query.get("group_id").map(String::as_str),
+            Some("1002")
+        );
+    };
+
+    // 1. get_group_info_v2
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_info_v2",
+        &cookie,
+        r#"{"group_id":"1002"}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["name"], "Group 1002");
+    assert_eq!(r["data"]["gridInfoMap"]["1002"]["name"], "Group 1002");
+    assert_info_failover_calls("get_group_info_v2");
+
+    calls1.lock().unwrap().clear();
+    calls2.lock().unwrap().clear();
+
+    // 2. get_extra_group_info
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_extra_group_info",
+        &cookie,
+        r#"{"group_ids":["1002"]}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["gridInfoMap"]["1002"]["name"], "Group 1002");
+    assert_eq!(r["data"]["groups"][0]["name"], "Group 1002");
+    assert_info_failover_calls("get_extra_group_info");
+}

@@ -379,15 +379,88 @@ impl FileInbox {
     }
 
     fn directory(&self, create: bool) -> io::Result<CacheDir> {
-        let canonical = self.dir.canonicalize()?.join(&self.namespace);
-        if create && let Err(error) = DirBuilder::new().mode(0o700).create(&canonical)
-            && error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
-        if !fs::symlink_metadata(&canonical)?.is_dir() || canonical.canonicalize()? != canonical { return Err(unsafe_path()); }
-        let handle = File::open(&canonical)?;
-        if !handle.metadata()?.is_dir() || crate::fd_path::of_fd(handle.as_raw_fd())? != canonical { return Err(unsafe_path()); }
-        let descriptor = crate::fd_path::dir_base(handle.as_raw_fd(), &canonical);
-        Ok(CacheDir { handle, canonical, descriptor })
+        open_cache_dir(&self.dir, &self.namespace, create)
     }
+}
+
+fn open_cache_dir(base: &Path, namespace: &str, create: bool) -> io::Result<CacheDir> {
+    let canonical = base.canonicalize()?.join(namespace);
+    if create && let Err(error) = DirBuilder::new().mode(0o700).create(&canonical)
+        && error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
+    if !fs::symlink_metadata(&canonical)?.is_dir() || canonical.canonicalize()? != canonical { return Err(unsafe_path()); }
+    let handle = File::open(&canonical)?;
+    if !handle.metadata()?.is_dir() || crate::fd_path::of_fd(handle.as_raw_fd())? != canonical { return Err(unsafe_path()); }
+    let descriptor = crate::fd_path::dir_base(handle.as_raw_fd(), &canonical);
+    Ok(CacheDir { handle, canonical, descriptor })
+}
+
+pub(crate) fn attachment_cache_keys(kind: &str, thread: &str, ids: &[String], urls: &[String]) -> Vec<String> {
+    let mut seen_urls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut url_candidates: Vec<&str> = vec![""];
+    seen_urls.insert("");
+    for url in urls {
+        if !url.is_empty() && seen_urls.insert(url.as_str()) {
+            url_candidates.push(url.as_str());
+        }
+    }
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    for id in ids {
+        if id.is_empty() {
+            continue;
+        }
+        for u in &url_candidates {
+            let key = crate::auth::digest(&json!([kind, thread, id, u]).to_string());
+            if seen_keys.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+fn remove_cache_entry(dir: &CacheDir, name: &str, apply: bool) -> Option<u64> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
+    let path = dir.descriptor.join(name);
+    let expected = dir.canonical.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || path.canonicalize().ok()? != expected {
+        return None;
+    }
+    let size = meta.len();
+    if apply {
+        fs::remove_file(&path).ok()?;
+    }
+    Some(size)
+}
+
+pub(crate) fn remove_cached_keys_in_dir(dir: &Path, uid: &str, keys: &[String], apply: bool) -> (usize, u64) {
+    if uid.is_empty() || keys.is_empty() {
+        return (0, 0);
+    }
+    let namespace = format!("m7-downloads-{}", crate::auth::digest(uid));
+    let Ok(cache_dir) = open_cache_dir(dir, &namespace, false) else {
+        return (0, 0);
+    };
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(keys.len());
+    let mut files_deleted: usize = 0;
+    let mut freed_bytes: u64 = 0;
+    for key in keys {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        if let Some(size) = remove_cache_entry(&cache_dir, key, apply) {
+            files_deleted += 1;
+            freed_bytes += size;
+        }
+        if apply {
+            let _ = remove_cache_entry(&cache_dir, &format!("{key}.ready"), true);
+            let _ = remove_cache_entry(&cache_dir, &format!("{key}.error"), true);
+        }
+    }
+    (files_deleted, freed_bytes)
 }
 
 fn unsafe_path() -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, "duong dan tep khong an toan") }
@@ -780,5 +853,93 @@ mod tests {
             .await;
         assert!(matches!(err, Err(Error::Upstream(202))));
         assert_eq!(forever_hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn attachment_cache_keys_and_remove_cached_keys_in_dir_respect_scope_and_apply() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let inbox_other = FileInbox::new(
+            &root.0,
+            "other-own",
+            ZaloEndpoints::loopback("127.0.0.1:9".parse().unwrap()),
+            "zpw_sek=fake-cookie",
+            "fake-agent",
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+
+        let saved_payload = b"saved-payload";
+        let dl_payload = b"downloaded-pdf-bytes";
+        let keep_payload = b"keep-in-same-account";
+        let other_payload = b"other-account-payload";
+
+        inbox.save("user", "peer-1", "msg-save", "", saved_payload).unwrap();
+        inbox.save("user", "peer-1", "msg-keep", "", keep_payload).unwrap();
+
+        let att = Attachment::from_message(
+            "user",
+            "peer-1",
+            "msg-dl",
+            json!({"kind": "file", "file_url": "https://cdn.example/doc.pdf"}),
+        )
+        .unwrap();
+        let att_key = att.key();
+        let save_key = crate::auth::digest(&json!(["user", "peer-1", "msg-save", ""]).to_string());
+        let keep_key = crate::auth::digest(&json!(["user", "peer-1", "msg-keep", ""]).to_string());
+
+        let dir_own = inbox.directory(true).unwrap();
+        dir_own.write(&att_key, dl_payload).unwrap();
+        dir_own.write(&format!("{att_key}.ready"), b"1").unwrap();
+        dir_own.write(&format!("{att_key}.error"), b"transient").unwrap();
+
+        inbox_other.save("user", "peer-1", "msg-save", "", other_payload).unwrap();
+        let dir_other = inbox_other.directory(true).unwrap();
+        dir_other.write(&att_key, other_payload).unwrap();
+
+        let keys = attachment_cache_keys(
+            "user",
+            "peer-1",
+            &[
+                "".to_owned(),
+                "msg-save".to_owned(),
+                "msg-dl".to_owned(),
+                "msg-save".to_owned(),
+            ],
+            &[
+                "".to_owned(),
+                "https://cdn.example/doc.pdf".to_owned(),
+                "https://cdn.example/doc.pdf".to_owned(),
+            ],
+        );
+        assert!(keys.contains(&save_key));
+        assert!(keys.contains(&att_key));
+        let unique_keys: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique_keys.len(), keys.len());
+
+        let expected_bytes: u64 = (saved_payload.len() + dl_payload.len()) as u64;
+        assert_eq!(
+            remove_cached_keys_in_dir(&root.0, "fake-own", &keys, false),
+            (2, expected_bytes)
+        );
+        assert!(dir_own.descriptor.join(&save_key).exists());
+        assert!(dir_own.descriptor.join(format!("{save_key}.ready")).exists());
+        assert!(dir_own.descriptor.join(&att_key).exists());
+        assert!(dir_own.descriptor.join(format!("{att_key}.ready")).exists());
+        assert!(dir_own.descriptor.join(format!("{att_key}.error")).exists());
+
+        assert_eq!(
+            remove_cached_keys_in_dir(&root.0, "fake-own", &keys, true),
+            (2, expected_bytes)
+        );
+        assert!(!dir_own.descriptor.join(&save_key).exists());
+        assert!(!dir_own.descriptor.join(format!("{save_key}.ready")).exists());
+        assert!(!dir_own.descriptor.join(&att_key).exists());
+        assert!(!dir_own.descriptor.join(format!("{att_key}.ready")).exists());
+        assert!(!dir_own.descriptor.join(format!("{att_key}.error")).exists());
+
+        assert!(dir_own.descriptor.join(&keep_key).exists());
+        assert!(dir_own.descriptor.join(format!("{keep_key}.ready")).exists());
+        assert!(dir_other.descriptor.join(&save_key).exists());
+        assert!(dir_other.descriptor.join(&att_key).exists());
     }
 }

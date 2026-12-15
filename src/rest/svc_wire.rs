@@ -64,7 +64,14 @@ pub(super) static ENTRIES: LazyLock<BTreeMap<String, Entry>> = LazyLock::new(|| 
     serde_json::from_str(include_str!("svc_catalog.json")).expect("M9 service catalog")
 });
 
-pub(super) async fn run(chat: &Chat, action: &str, wire: &Wire, input: &Value, thread: &str, is_group: bool) -> Result<Value, Response> {
+pub(super) async fn run_with_client_id(
+    chat: &Chat,
+    action: &str,
+    wire: &Wire,
+    input: &Value,
+    thread: &str,
+    is_group: bool,
+) -> Result<(Value, Option<u64>), Response> {
     if wire.require_confirm
         && !matches!(input.get("confirm"), Some(Value::Bool(true)))
         && input["confirm"] != "true"
@@ -79,16 +86,25 @@ pub(super) async fn run(chat: &Chat, action: &str, wire: &Wire, input: &Value, t
             .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
         return svc_transport::request_empty_aes(chat, endpoint.0, &host, &endpoint.2, &BTreeMap::new())
             .await
+            .map(|data| (data, None))
             .map_err(send::upstream);
     }
     let template = if is_group { wire.group_params.as_ref().unwrap_or(&wire.params) } else { &wire.params };
     let body = if let Some(builder) = &wire.builder {
         builders::build(chat, builder, input, thread, is_group).await?
     } else if template.is_null() { json!({}) } else { evaluate(template, input, thread, chat.device())?.unwrap() };
+    let cid = body.get("clientId").and_then(Value::as_u64);
     let host = endpoint.1.resolve(chat).map_err(send::upstream)?
         .ok_or_else(|| super::unavailable(action, "unsupported", "Domain dịch vụ chưa có trong service map của phiên; cần đăng nhập lại để lấy map."))?;
     svc_transport::request(chat, endpoint.0, &host, &endpoint.2,
-        if wire.no_params { None } else { Some(&body) }, true, &BTreeMap::new()).await.map_err(send::upstream)
+        if wire.no_params { None } else { Some(&body) }, true, &BTreeMap::new())
+        .await
+        .map(|data| (data, cid))
+        .map_err(send::upstream)
+}
+
+pub(super) async fn run(chat: &Chat, action: &str, wire: &Wire, input: &Value, thread: &str, is_group: bool) -> Result<Value, Response> {
+    run_with_client_id(chat, action, wire, input, thread, is_group).await.map(|(v, _)| v)
 }
 
 // Maps rename wire keys, arrays describe a conversion, and scalars are literal.

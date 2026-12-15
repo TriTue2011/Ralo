@@ -21,10 +21,10 @@ use super::super::{
 use crate::mobile::{
     constants::{ERR_FEMC_INVALID_SESSION, ERR_SESSION_EXPIRED},
     login::MobileError,
+    personal::{http_get_signed_hosts, http_post_encrypted_hosts},
     session::{MobileDeviceIdentity, MobileSession},
     svc_common::{
-        check_inner_code, http_get_signed, http_get_signed_with_headers, http_post_encrypted,
-        unwrap_socket_value,
+        check_inner_code, http_get_signed_with_headers_hosts, unwrap_socket_value,
     },
 };
 
@@ -66,7 +66,19 @@ where
     };
 
     match exec(session_gen, session, body).await {
-        Ok(data) => Json(json!({ "ok": true, "action": action, "data": data })).into_response(),
+        Ok(mut data) => {
+            let mut envelope = json!({ "ok": true, "action": action });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(ralo) = obj.remove("__ralo_auto_delete") {
+                    envelope["ralo_auto_delete"] = ralo;
+                }
+                if let Some(msg) = obj.remove("__ralo_message") {
+                    envelope["message"] = msg;
+                }
+            }
+            envelope["data"] = data;
+            Json(envelope).into_response()
+        }
         Err(resp) => resp,
     }
 }
@@ -119,13 +131,13 @@ pub(in crate::rest) async fn mobile_error_response(
         .into_response()
 }
 
-pub(in crate::rest) async fn resolve_host(
+pub(in crate::rest) async fn resolve_hosts(
     app: &App,
     session_gen: u64,
-    res: Result<String, MobileError>,
-) -> Result<String, Response> {
+    res: Result<Vec<String>, MobileError>,
+) -> Result<Vec<String>, Response> {
     match res {
-        Ok(host) => Ok(host),
+        Ok(hosts) => Ok(hosts),
         Err(err) => Err(mobile_error_response(app, session_gen, err).await),
     }
 }
@@ -134,7 +146,7 @@ pub(super) async fn http_get(
     app: &App,
     session_gen: u64,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
 ) -> Result<Value, Response> {
@@ -142,7 +154,7 @@ pub(super) async fn http_get(
         Ok(c) => c,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
-    match http_get_signed(&client, session, base_url, path, extra_params).await {
+    match http_get_signed_hosts(&client, session, base_urls, path, extra_params).await {
         Ok(val) => Ok(val),
         Err(e) => Err(mobile_error_response(app, session_gen, e).await),
     }
@@ -152,7 +164,7 @@ pub(super) async fn http_get_with_headers(
     app: &App,
     session_gen: u64,
     session: &MobileSession,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     extra_params: &BTreeMap<String, String>,
     extra_headers: &[(&str, &str)],
@@ -161,10 +173,10 @@ pub(super) async fn http_get_with_headers(
         Ok(c) => c,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
-    match http_get_signed_with_headers(
+    match http_get_signed_with_headers_hosts(
         &client,
         session,
-        base_url,
+        base_urls,
         path,
         extra_params,
         extra_headers,
@@ -181,7 +193,7 @@ pub(super) async fn http_post(
     session_gen: u64,
     session: &MobileSession,
     device: Option<&MobileDeviceIdentity>,
-    base_url: &str,
+    base_urls: &[String],
     path: &str,
     inner_params: &Value,
 ) -> Result<Value, Response> {
@@ -189,7 +201,7 @@ pub(super) async fn http_post(
         Ok(c) => c,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
-    match http_post_encrypted(&client, session, device, base_url, path, inner_params).await {
+    match http_post_encrypted_hosts(&client, session, device, base_urls, path, inner_params).await {
         Ok(val) => Ok(val),
         Err(e) => Err(mobile_error_response(app, session_gen, e).await),
     }

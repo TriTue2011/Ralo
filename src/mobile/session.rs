@@ -275,6 +275,30 @@ impl fmt::Debug for SessionBoxToken {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CachedUploadTargets {
+    #[serde(default)]
+    pub list_urls: Vec<String>,
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
+    #[serde(default)]
+    pub fetched_at_ms: i64,
+    #[serde(default)]
+    pub expires_at_ms: i64,
+}
+
+impl CachedUploadTargets {
+    pub fn is_fresh(&self, now_ms: i64) -> bool {
+        !self.list_urls.is_empty() && self.expires_at_ms > now_ms
+    }
+
+    pub fn effective_chunk_size(&self, default_bytes: usize) -> usize {
+        self.chunk_size
+            .map(|s| s.clamp(256 * 1024, 8 * 1024 * 1024))
+            .unwrap_or(default_bytes)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MobileSession {
     pub uid: i64,
@@ -319,6 +343,8 @@ pub struct MobileSession {
     pub service_host_lists: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub service_map_synced_at_ms: i64,
+    #[serde(default)]
+    pub upload_target_cache: BTreeMap<String, CachedUploadTargets>,
     #[serde(default)]
     pub socket_servers: Vec<SocketServerEntry>,
     #[serde(default)]
@@ -477,6 +503,58 @@ pub fn sanitize_service_host_lists(
     clean
 }
 
+fn upload_target_dedup_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        let candidate = format!("https:{trimmed}");
+        return reqwest::Url::parse(&candidate)
+            .map(|u| {
+                let s = u.as_str();
+                s.strip_prefix("https:").unwrap_or(s).to_owned()
+            })
+            .unwrap_or_else(|_| trimmed.to_owned());
+    }
+    reqwest::Url::parse(trimmed)
+        .map(|u| u.as_str().to_owned())
+        .unwrap_or_else(|_| trimmed.to_owned())
+}
+
+fn sanitize_upload_target_urls(urls: Vec<String>) -> Vec<String> {
+    let mut deduped: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() || is_forbidden_web_host(&trimmed) {
+            continue;
+        }
+        let key = upload_target_dedup_key(&trimmed);
+        if seen_keys.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen_keys.push(key);
+        deduped.push(trimmed);
+    }
+    deduped
+}
+
+pub fn sanitize_upload_target_cache(
+    cache: BTreeMap<String, CachedUploadTargets>,
+) -> BTreeMap<String, CachedUploadTargets> {
+    let mut clean = BTreeMap::new();
+    for (k, mut entry) in cache {
+        let key = k.trim().to_owned();
+        if key.is_empty() {
+            continue;
+        }
+        entry.list_urls = sanitize_upload_target_urls(entry.list_urls);
+        if entry.list_urls.is_empty() {
+            continue;
+        }
+        clean.insert(key, entry);
+    }
+    clean
+}
+
 impl MobileSession {
     pub fn sanitize(&mut self) {
         self.friend_host = normalize_friend_host(&self.friend_host);
@@ -494,6 +572,8 @@ impl MobileSession {
                 }
             }
         }
+        let taken_upload_cache = std::mem::take(&mut self.upload_target_cache);
+        self.upload_target_cache = sanitize_upload_target_cache(taken_upload_cache);
         self.socket_servers
             .retain(|srv| !srv.host_name.trim().is_empty());
         if let Some(ref mut ks_id) = self.key_set_id {
@@ -583,7 +663,10 @@ impl MobileSession {
             if norm.is_empty() || is_forbidden_web_host(&norm) {
                 return;
             }
-            if !out.iter().any(|existing| existing == &norm) {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&norm))
+            {
                 out.push(norm);
             }
         };
@@ -615,39 +698,6 @@ impl MobileSession {
                 trimmed.to_owned()
             };
             push_unique(val);
-        }
-        out
-    }
-
-    /// Returns `[base_url, ...remaining hosts]` from any `service_host_lists` entry containing `base_url`.
-    pub fn fallback_hosts_for_base(&self, base_url: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let primary = base_url.trim().trim_end_matches('/').to_owned();
-        if primary.is_empty() || is_forbidden_web_host(&primary) {
-            return out;
-        }
-        let primary_lower = primary.to_ascii_lowercase();
-        out.push(primary);
-
-        for list in self.service_host_lists.values() {
-            let contains_primary = list
-                .iter()
-                .any(|u| u.trim().trim_end_matches('/').to_ascii_lowercase() == primary_lower);
-            if !contains_primary {
-                continue;
-            }
-            for u in list {
-                let norm = u.trim().trim_end_matches('/').to_owned();
-                if norm.is_empty() || is_forbidden_web_host(&norm) {
-                    continue;
-                }
-                if !out
-                    .iter()
-                    .any(|existing| existing.to_ascii_lowercase() == norm.to_ascii_lowercase())
-                {
-                    out.push(norm);
-                }
-            }
         }
         out
     }
@@ -740,6 +790,37 @@ impl MobileSession {
             || self.service_map_synced_at_ms <= 0
             || now_ms.saturating_sub(self.service_map_synced_at_ms)
                 >= DEFAULT_SERVICE_MAP_SYNC_TTL_MS
+    }
+
+    pub fn upload_target_cache_key(upload_feature: u8) -> String {
+        upload_feature.to_string()
+    }
+
+    pub fn get_upload_target_cache(&self, upload_feature: u8) -> Option<&CachedUploadTargets> {
+        self.upload_target_cache
+            .get(&Self::upload_target_cache_key(upload_feature))
+    }
+
+    pub fn set_upload_target_cache(&mut self, upload_feature: u8, mut entry: CachedUploadTargets) {
+        let key = Self::upload_target_cache_key(upload_feature);
+        entry.list_urls = sanitize_upload_target_urls(entry.list_urls);
+        if entry.list_urls.is_empty() {
+            self.upload_target_cache.remove(&key);
+        } else {
+            self.upload_target_cache.insert(key, entry);
+        }
+    }
+
+    pub fn apply_refreshed_key_set(&mut self, refreshed: &MobileSession) {
+        self.key_set_id = refreshed.key_set_id.clone();
+        self.key_set_value = refreshed.key_set_value.clone();
+        if let Some(aes_public_id) = refreshed.aes_public_id {
+            self.aes_public_id = Some(aes_public_id);
+        }
+        if let Some(aes_private_id) = refreshed.aes_private_id {
+            self.aes_private_id = Some(aes_private_id);
+        }
+        self.sanitize();
     }
 
     pub fn decoded_key_set_value(&self) -> Option<[u8; 32]> {
@@ -943,6 +1024,7 @@ mod tests {
             service_hosts,
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
+            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: Some("m8Qp2Vx9Lz4Rn7Tw".into()),
             key_set_value: Some(STANDARD.encode([0x55_u8; 32])),
@@ -1062,5 +1144,143 @@ mod tests {
         assert_eq!(back.hardware_model, "iPhone17,1");
         assert_eq!(back.platform_model, "iP16Pro_@26.3.1_@NJ");
         assert_eq!((back.width, back.height, back.scale.as_str()), (402, 874, "3.00"));
+    }
+
+    #[test]
+    fn upload_target_cache_persists_across_reload_filters_forbidden_and_loads_legacy_json() {
+        let root = Fixture::new();
+        let store = MobileSessionStore::new(&root.0);
+        let dev = MobileDeviceIdentity::generate_new().unwrap();
+        let mut sess = sample_session();
+        sess.set_upload_target_cache(
+            1,
+            CachedUploadTargets {
+                list_urls: vec![
+                    "https://s1-wpa.chat.zalo.me/forbidden".into(),
+                    "https://a-photo-stal-30.zdn.vn/upload".into(),
+                    "https://a-photo-stal-30.zdn.vn/upload".into(),
+                    "https://a-photo-stal-15.zdn.vn/upload".into(),
+                ],
+                chunk_size: Some(2 * 1024 * 1024),
+                fetched_at_ms: 1_700_000_000_000,
+                expires_at_ms: 1_700_086_400_000,
+            },
+        );
+
+        let state = MobileStateFile {
+            device: Some(dev),
+            session: Some(sess),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        store.save(&state).unwrap();
+
+        let reloaded = store.load().unwrap().session.unwrap();
+        let cached = reloaded.get_upload_target_cache(1).unwrap();
+        assert_eq!(
+            cached.list_urls,
+            vec![
+                "https://a-photo-stal-30.zdn.vn/upload".to_owned(),
+                "https://a-photo-stal-15.zdn.vn/upload".to_owned(),
+            ]
+        );
+        assert_eq!(cached.chunk_size, Some(2 * 1024 * 1024));
+        assert_eq!(cached.fetched_at_ms, 1_700_000_000_000);
+        assert_eq!(cached.expires_at_ms, 1_700_086_400_000);
+        assert!(cached.is_fresh(1_700_000_100_000));
+        assert!(!cached.is_fresh(1_700_086_400_000));
+
+        // File mobile_session.json đời cũ chưa có trường upload_target_cache vẫn giải mã được.
+        let mut legacy_val = serde_json::to_value(&state).unwrap();
+        legacy_val
+            .get_mut("session")
+            .and_then(|s| s.as_object_mut())
+            .unwrap()
+            .remove("upload_target_cache");
+        let legacy_state: MobileStateFile = serde_json::from_value(legacy_val).unwrap();
+        assert!(legacy_state.session.unwrap().upload_target_cache.is_empty());
+    }
+
+    #[test]
+    fn upload_target_cache_preserves_case_sensitive_paths_and_queries() {
+        let mut sess = sample_session();
+        sess.set_upload_target_cache(
+            1,
+            CachedUploadTargets {
+                list_urls: vec![
+                    "https://a-photo-stal-30.zdn.vn/A".into(),
+                    "HTTPS://A-PHOTO-STAL-30.ZDN.VN/A".into(),
+                    "https://a-photo-stal-30.zdn.vn/a".into(),
+                    "https://a-photo-stal-30.zdn.vn/upload?sig=AbC".into(),
+                    "https://a-photo-stal-30.zdn.vn/upload?sig=abc".into(),
+                ],
+                chunk_size: None,
+                fetched_at_ms: 1_700_000_000_000,
+                expires_at_ms: 1_700_086_400_000,
+            },
+        );
+        let cached = sess.get_upload_target_cache(1).unwrap();
+        assert_eq!(
+            cached.list_urls,
+            vec![
+                "https://a-photo-stal-30.zdn.vn/A".to_owned(),
+                "https://a-photo-stal-30.zdn.vn/a".to_owned(),
+                "https://a-photo-stal-30.zdn.vn/upload?sig=AbC".to_owned(),
+                "https://a-photo-stal-30.zdn.vn/upload?sig=abc".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolved_service_hosts_isolates_keys_dedups_case_insensitively_and_keeps_default_last() {
+        let mut sess = sample_session();
+        sess.service_hosts
+            .insert("svc_a".into(), "https://Shared.Host.example/".into());
+        sess.service_host_lists.insert(
+            "svc_a".into(),
+            vec![
+                "HTTPS://shared.host.example".into(),
+                "https://a-secondary.example/".into(),
+            ],
+        );
+        sess.service_host_lists.insert(
+            "svc_b".into(),
+            vec![
+                "https://shared.host.example".into(),
+                "https://b-only.example".into(),
+            ],
+        );
+
+        let a_hosts = sess.resolved_service_hosts(&["svc_a"], &["https://default-a.example/"]);
+        assert_eq!(
+            a_hosts,
+            vec![
+                "https://Shared.Host.example".to_owned(),
+                "https://a-secondary.example".to_owned(),
+                "https://default-a.example".to_owned(),
+            ]
+        );
+
+        let a_dedup_default = sess.resolved_service_hosts(
+            &["svc_a"],
+            &["HTTPS://A-SECONDARY.EXAMPLE", "https://default-a.example"],
+        );
+        assert_eq!(
+            a_dedup_default,
+            vec![
+                "https://Shared.Host.example".to_owned(),
+                "https://a-secondary.example".to_owned(),
+                "https://default-a.example".to_owned(),
+            ]
+        );
+
+        let b_hosts = sess.resolved_service_hosts(&["svc_b"], &["https://default-b.example"]);
+        assert_eq!(
+            b_hosts,
+            vec![
+                "https://shared.host.example".to_owned(),
+                "https://b-only.example".to_owned(),
+                "https://default-b.example".to_owned(),
+            ]
+        );
     }
 }

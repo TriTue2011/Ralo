@@ -1,16 +1,19 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
+use tower::ServiceExt as _;
 
 use super::{
     mobile_test_harness::{
@@ -384,6 +387,63 @@ async fn mobile_conv_http_and_local_actions_end_to_end() {
     assert_eq!(calls[5].body["q"], "Xin chao");
     assert_eq!(calls[5].body["target"], "en");
     assert_eq!(calls[5].body["source"], "vi");
+}
+
+#[tokio::test]
+async fn mobile_conv_translate_message_api_key_fails_over_on_connect_error() {
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let mut session = sample_mobile_session(100);
+    let capture = ConvHttpCapture {
+        zcid: session.zcid.clone(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let fake_server = FakeZalo::spawn(
+        Router::new()
+            .fallback(fake_conv_http_handler)
+            .with_state(capture.clone()),
+    )
+    .await;
+
+    let closed_base = format!("http://{closed_addr}");
+    let fake_base = format!("http://{}", fake_server.addr);
+    session
+        .service_hosts
+        .insert("google_translation".into(), closed_base.clone());
+    session.service_host_lists.insert(
+        "google_translation".into(),
+        vec![closed_base, fake_base],
+    );
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code, _, tr) = send(
+        &app,
+        "POST",
+        "/api/svc/translate_message",
+        &cookie,
+        r#"{"api_key":"fake-key","text":"Xin chao","src":"vi","des":"en"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{tr}");
+    assert_eq!(
+        tr["data"]["data"]["translations"][0]["translatedText"],
+        "Hello world"
+    );
+
+    let calls = capture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, "/language/translate/v2");
+    assert_eq!(
+        calls[0].query.get("key").map(String::as_str),
+        Some("fake-key")
+    );
 }
 
 #[tokio::test]
@@ -1861,5 +1921,212 @@ async fn mobile_conv_auto_delete_30_days_2061_convers_and_hidden_pin_normalizati
     assert_eq!(&recorded[2].body[16..24], &(2_592_000_000_i64).to_le_bytes());
 
     drop(recorded);
+    fake_sock.peer.abort();
+}
+
+async fn next_sse_event<S, B, E>(stream: &mut S, buf: &mut String, event_name: &str) -> Value
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Debug,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            while let Some(pos) = buf.find("\n\n") {
+                let block = buf[..pos].to_owned();
+                buf.drain(..pos + 2);
+                if block
+                    .lines()
+                    .any(|l| l.trim() == format!("event: {event_name}"))
+                {
+                    if let Some(data_line) = block.lines().find_map(|l| l.strip_prefix("data: ")) {
+                        return serde_json::from_str::<Value>(data_line).unwrap();
+                    }
+                }
+            }
+            let chunk = stream.next().await.unwrap().unwrap();
+            buf.push_str(&String::from_utf8_lossy(chunk.as_ref()));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for SSE event `{event_name}`"))
+}
+
+#[tokio::test]
+async fn mobile_conv_get_auto_delete_chat_clears_absent_threads_to_zero_and_emits_sse() {
+    const PC_GID: &str = "8156436988918976359";
+    const PC_UID: &str = "7156436988918976359";
+
+    let root = Fixture::new();
+    let id_map = IdMapStore::open(&root.0);
+    id_map
+        .upsert_manual(IdKind::Group, PC_GID, "901", None, 1_700_000_000.0)
+        .unwrap();
+    id_map
+        .upsert_manual(IdKind::User, PC_UID, "201", None, 1_700_000_000.0)
+        .unwrap();
+
+    {
+        let store = Store::open(&root.0, "100").unwrap();
+        store
+            .set_conversation_ttl("group", PC_GID, 86_400_000_i64, 1_730_538_000.0)
+            .unwrap();
+        store
+            .set_conversation_ttl("user", PC_UID, 604_800_000_i64, 1_730_538_000.0)
+            .unwrap();
+        store
+            .record(
+                "group",
+                PC_GID,
+                &json!({
+                    "id": "m_grp_1",
+                    "sender_id": PC_UID,
+                    "kind": "text",
+                    "text": "Tin nhom",
+                    "time": 1_730_538_000.0
+                }),
+            )
+            .unwrap();
+        store
+            .record(
+                "user",
+                PC_UID,
+                &json!({
+                    "id": "m_usr_1",
+                    "sender_id": PC_UID,
+                    "sender_name": "Ban 201",
+                    "kind": "text",
+                    "text": "Tin rieng",
+                    "time": 1_730_538_001.0
+                }),
+            )
+            .unwrap();
+    }
+
+    let replies = vec![
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "group": {},
+                "oneone": { "201": 604_800_000_i64 }
+            }
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "group": {},
+                "oneone": {}
+            }
+        })),
+    ];
+
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let sse = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/events?account=100")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut sse_stream = sse.into_body().into_data_stream();
+    let mut sse_buf = String::new();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(first_chunk.as_ref());
+    assert!(first_text.contains("retry: 2000"), "{first_text}");
+    sse_buf.push_str(&first_text);
+
+    // Lần 1: máy chủ chỉ còn giữ 1-1 "201", bỏ nhóm "901" -> nhóm reset về 0 và phát SSE.
+    let (code1, _, resp1) = send(
+        &app,
+        "POST",
+        "/api/svc/get_auto_delete_chat",
+        &cookie,
+        "{}",
+    )
+    .await;
+    assert_eq!(code1, 200, "get_auto_delete_chat #1 failed: {resp1}");
+    assert_eq!(resp1["ok"], true, "{resp1}");
+    assert_eq!(resp1["data"]["oneone"][PC_UID], 604_800_000_i64);
+
+    let store = Store::open(&root.0, "100").unwrap();
+    assert_eq!(store.get_conversation_ttl("group", PC_GID), Ok(Some(0)));
+    assert_eq!(
+        store.get_conversation_ttl("user", PC_UID),
+        Ok(Some(604_800_000))
+    );
+
+    let ev1 = next_sse_event(&mut sse_stream, &mut sse_buf, "auto_delete_ttl").await;
+    assert_eq!(ev1["thread_type"], "group", "{ev1}");
+    assert_eq!(ev1["thread_id"], PC_GID, "{ev1}");
+    assert_eq!(ev1["ttl"], 0, "{ev1}");
+
+    let (conv_code1, _, conv1) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(conv_code1, 200, "{conv1}");
+    let threads1 = conv1["threads"].as_array().unwrap();
+    let grp1 = threads1
+        .iter()
+        .find(|t| t["thread_type"] == "group" && t["thread_id"] == PC_GID)
+        .expect("missing group thread in /api/conversations");
+    assert!(grp1.get("auto_delete_ttl").is_none(), "{grp1}");
+    let usr1 = threads1
+        .iter()
+        .find(|t| t["thread_type"] == "user" && t["thread_id"] == PC_UID)
+        .expect("missing user thread in /api/conversations");
+    assert_eq!(usr1["auto_delete_ttl"], 604_800_000_i64, "{usr1}");
+
+    // Lần 2: cả "group" và "oneone" đều rỗng -> 1-1 cũng reset về 0 và phát SSE.
+    let (code2, _, resp2) = send(
+        &app,
+        "POST",
+        "/api/svc/get_auto_delete_chat",
+        &cookie,
+        "{}",
+    )
+    .await;
+    assert_eq!(code2, 200, "get_auto_delete_chat #2 failed: {resp2}");
+    assert_eq!(resp2["ok"], true, "{resp2}");
+
+    assert_eq!(store.get_conversation_ttl("group", PC_GID), Ok(Some(0)));
+    assert_eq!(store.get_conversation_ttl("user", PC_UID), Ok(Some(0)));
+
+    let ev2 = next_sse_event(&mut sse_stream, &mut sse_buf, "auto_delete_ttl").await;
+    assert_eq!(ev2["thread_type"], "user", "{ev2}");
+    assert_eq!(ev2["thread_id"], PC_UID, "{ev2}");
+    assert_eq!(ev2["ttl"], 0, "{ev2}");
+
+    let (conv_code2, _, conv2) = send(&app, "GET", "/api/conversations", &cookie, "").await;
+    assert_eq!(conv_code2, 200, "{conv2}");
+    let threads2 = conv2["threads"].as_array().unwrap();
+    let grp2 = threads2
+        .iter()
+        .find(|t| t["thread_type"] == "group" && t["thread_id"] == PC_GID)
+        .expect("missing group thread in /api/conversations after reset");
+    assert!(grp2.get("auto_delete_ttl").is_none(), "{grp2}");
+    let usr2 = threads2
+        .iter()
+        .find(|t| t["thread_type"] == "user" && t["thread_id"] == PC_UID)
+        .expect("missing user thread in /api/conversations after reset");
+    assert!(usr2.get("auto_delete_ttl").is_none(), "{usr2}");
+
+    let recorded = fake_sock.recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!((recorded[0].cmd, recorded[0].sub_cmd), (2061, 0));
+    assert_eq!((recorded[1].cmd, recorded[1].sub_cmd), (2061, 0));
+    drop(recorded);
+
     fake_sock.peer.abort();
 }

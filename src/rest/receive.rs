@@ -79,61 +79,6 @@ pub(super) async fn contacts(State(app):State<Arc<App>>,headers:HeaderMap,uri:Ur
         Err(ContactError::Upstream)=>error(StatusCode::BAD_GATEWAY,"khong_tai_duoc_danh_ba"),
     }
 }
-fn collect_group_member_names(
-    row: &Value,
-    book: &crate::zalo::contacts::ContactBook,
-) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(top_members) = row.get("top_members").and_then(Value::as_array) {
-        for m in top_members {
-            let name = m.get("name").and_then(Value::as_str).unwrap_or("").trim();
-            if !name.is_empty() {
-                names.push(name.to_owned());
-                continue;
-            }
-            let mid = m
-                .get("id")
-                .map(crate::zalo::cursor::text)
-                .unwrap_or_default();
-            let mid = mid.trim();
-            if !mid.is_empty()
-                && let Some(resolved) = book.name("user", mid)
-            {
-                names.push(resolved);
-            }
-        }
-    }
-    for key in ["members", "member_ids"] {
-        if let Some(arr) = row.get(key).and_then(Value::as_array) {
-            for m in arr {
-                let mid = if m.is_object() {
-                    if let Some(name) = m
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        names.push(name.to_owned());
-                        continue;
-                    }
-                    m.get("id")
-                        .map(crate::zalo::cursor::text)
-                        .unwrap_or_default()
-                } else {
-                    crate::zalo::cursor::text(m)
-                };
-                let mid = mid.trim();
-                if !mid.is_empty()
-                    && let Some(resolved) = book.name("user", mid)
-                {
-                    names.push(resolved);
-                }
-            }
-        }
-    }
-    names
-}
-
 async fn finalize_contacts_response(
     mut value:Value,
     ingress:&crate::ingress::Ingress,
@@ -156,11 +101,9 @@ async fn finalize_contacts_response(
             if !gid.is_empty()
                 && !crate::zalo::contacts::is_valid_display_name(cur_name, &gid)
             {
-                let member_names = collect_group_member_names(row, book);
-                row["name"] = json!(crate::zalo::contacts::fallback_group_name(
-                    &member_names,
-                    &gid,
-                ));
+                row["name"] = book
+                    .name("group", &gid)
+                    .map_or_else(|| json!(crate::zalo::contacts::UNNAMED_GROUP_NAME), |n| json!(n));
             }
         }
     }
@@ -650,7 +593,15 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let events=receive.ingress.events.clone();
     let is_cloud_thread = kind == "user" && book.is_send2me(&id);
     database(receive.ingress.store.clone(),move |store|{
-        let (mut messages,more)=store.history_with_options(&kind,&id,count,offset,None,include_expired)?;
+        let policy = store.zalo_ttl_expired_policy();
+        if policy == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind, std::slice::from_ref(&id), crate::auth::now());
+        }
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
+        let (mut messages,more)=store.history_with_visibility(&kind,&id,count,offset,None,vis)?;
         if !is_cloud_thread && mark_read {
             mark_read_and_publish(store,&events,&own,&kind,&id)?;
         }
@@ -677,7 +628,15 @@ pub(super) async fn updates(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let own=receive.chat.own();
     let events=receive.ingress.events.clone();
     database(receive.ingress.store.clone(),move |store|{
-        let (mut messages,_)=store.history_with_options(&kind,&id,1000,0,Some(after),include_expired)?;if !messages.is_empty() && mark_read {mark_read_and_publish(store,&events,&own,&kind,&id)?;}
+        let policy = store.zalo_ttl_expired_policy();
+        if policy == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind, std::slice::from_ref(&id), crate::auth::now());
+        }
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
+        let (mut messages,_)=store.history_with_visibility(&kind,&id,1000,0,Some(after),vis)?;if !messages.is_empty() && mark_read {mark_read_and_publish(store,&events,&own,&kind,&id)?;}
         enrich_messages(&book,&own,&kind,&mut messages,None,None,Some(events.clone()));
         Ok(json!({"has_new":!messages.is_empty(),"messages":messages,"thread_id":id,"type":kind,"server_time":crate::auth::now()}))
     }).await
@@ -704,7 +663,14 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
         send2me_id
     };
     let store = ingress.store.clone();
-    let rows=tokio::task::spawn_blocking(move ||store.threads_with_options(include_expired)).await;
+    let rows=tokio::task::spawn_blocking(move ||{
+        let policy = store.zalo_ttl_expired_policy();
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
+        store.threads_with_visibility(vis)
+    }).await;
     let Ok(Ok(mut rows))=rows else{return error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin");};
     if let Some(ref id_map) = id_map_opt {
         if id_map.last_reconciled_at() == 0.0 {
@@ -733,7 +699,7 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
     let canonical_groups = is_mobile.then(|| app.zalo.mobile.canonical_group_rows());
     let mut missing=Vec::new();
     let mut unmapped_pc_group_tids: Vec<String> = Vec::new();
-    let mut unnamed_mobile_group_tids: Vec<String> = Vec::new();
+    let mut unnamed_mobile_group_tids: Vec<(String, i64)> = Vec::new();
     for row in &mut rows {
         let kind=row["thread_type"].as_str().unwrap_or("").to_owned();
         let kind=kind.as_str();
@@ -887,9 +853,39 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
                 if !crate::zalo::contacts::is_valid_display_name(
                     row["name"].as_str().unwrap_or(""),
                     &tid,
-                ) && !unnamed_mobile_group_tids.contains(&tid)
-                {
-                    unnamed_mobile_group_tids.push(tid.clone());
+                ) {
+                    let confirmed_mobile_gid = if is_mobile_id(&tid) {
+                        Some(tid.clone())
+                    } else {
+                        id_map_opt
+                            .as_ref()
+                            .and_then(|m| m.to_mobile(IdKind::Group, &tid))
+                            .filter(|w| is_mobile_id(w))
+                    };
+                    if let Some(ref mob_gid) = confirmed_mobile_gid
+                        && let Some(mob_name) = book
+                            .name("group", mob_gid)
+                            .or_else(|| {
+                                canonical_groups
+                                    .as_ref()
+                                    .and_then(|m| m.get(mob_gid))
+                                    .and_then(|g| g.get("name"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .filter(|n| crate::zalo::contacts::is_valid_display_name(n, mob_gid))
+                    {
+                        row["name"] = json!(mob_name);
+                    } else if unnamed_mobile_group_tids.len() < 20 {
+                        if let Some(gid) = confirmed_mobile_gid
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .filter(|&n| n > 0)
+                            && !unnamed_mobile_group_tids.iter().any(|(_, g)| *g == gid)
+                        {
+                            unnamed_mobile_group_tids.push((tid.clone(), gid));
+                        }
+                    }
                 }
             }
         } else if !crate::zalo::contacts::is_valid_display_name(&cur,&tid) {
@@ -924,12 +920,7 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
         }
     }
     if is_mobile {
-        let mut sender_lookup_tids = unmapped_pc_group_tids;
-        for tid in unnamed_mobile_group_tids {
-            if !sender_lookup_tids.contains(&tid) {
-                sender_lookup_tids.push(tid);
-            }
-        }
+        let sender_lookup_tids = unmapped_pc_group_tids;
         let sender_map: HashMap<String, Vec<String>> = if !sender_lookup_tids.is_empty() {
             let store_senders = ingress.store.clone();
             let book_senders = book.clone();
@@ -968,14 +959,7 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
                 row["name"].as_str().unwrap_or(""),
                 &tid,
             ) {
-                let mut candidates = collect_group_member_names(row, book.as_ref());
-                if let Some(senders) = sender_map.get(&tid) {
-                    candidates.extend(senders.iter().cloned());
-                }
-                row["name"] = json!(crate::zalo::contacts::fallback_group_name(
-                    &candidates,
-                    &tid,
-                ));
+                row["name"] = json!(crate::zalo::contacts::UNNAMED_GROUP_NAME);
             }
         }
     }
@@ -998,6 +982,61 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
         } else {
             book.ensure_profiles(&missing);
         }
+    }
+    if is_mobile && !unnamed_mobile_group_tids.is_empty() {
+        let mobile = app.zalo.mobile.clone();
+        let events_bg = ingress.events.clone();
+        let own_bg = own.clone();
+        let book_bg = book.clone();
+        let before_known: Vec<(String, i64, Option<String>, Option<String>)> =
+            unnamed_mobile_group_tids
+                .into_iter()
+                .map(|(tid, gid)| {
+                    let gid_str = gid.to_string();
+                    let before_tid = book_bg.name("group", &tid);
+                    let before_gid = (gid_str != tid)
+                        .then(|| book_bg.name("group", &gid_str))
+                        .flatten();
+                    (tid, gid, before_tid, before_gid)
+                })
+                .collect();
+        tokio::spawn(async move {
+            let mut learned_any = false;
+            for (tid, gid, before_tid, before_gid) in before_known {
+                let gid_str = gid.to_string();
+                match mobile.get_group_info(gid).await {
+                    Ok(_) => {
+                        let mob_book = mobile.contact_book();
+                        if !Arc::ptr_eq(&book_bg, &mob_book) {
+                            if let Some(n) = mob_book.name("group", &tid) {
+                                book_bg.add_group(&tid, &n);
+                            } else if gid_str != tid
+                                && let Some(n) = mob_book.name("group", &gid_str)
+                            {
+                                book_bg.add_group(&gid_str, &n);
+                            }
+                        }
+                        let after_tid = book_bg.name("group", &tid);
+                        let after_gid = (gid_str != tid)
+                            .then(|| book_bg.name("group", &gid_str))
+                            .flatten();
+                        if (after_tid.is_some() && after_tid != before_tid)
+                            || (after_gid.is_some() && after_gid != before_gid)
+                        {
+                            learned_any = true;
+                        }
+                    }
+                    Err(crate::mobile::login::MobileError::SessionExpired { .. }) => break,
+                    Err(_) => {}
+                }
+            }
+            if learned_any {
+                events_bg.publish_for(
+                    &own_bg,
+                    json!({"type": "names", "at": crate::auth::now()}),
+                );
+            }
+        });
     }
     if !send2me_id.is_empty()
         && mode != "watch"
@@ -1394,6 +1433,91 @@ pub(super) async fn save_theme_sync(State(app):State<Arc<App>>,request:Request)-
         Err(code)=>error(StatusCode::INTERNAL_SERVER_ERROR,code),
     }
 }
+pub(super) async fn zalo_ttl_expired(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let ingress = match local_ingress(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "policy": ingress.store.zalo_ttl_expired_policy().as_str(),
+        })),
+    ).into_response()
+}
+pub(super) async fn zalo_ttl_expired_preview(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let ingress = match local_ingress(&app, &headers) { Ok(r) => r, Err(e) => return e };
+    let store = ingress.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let policy = store.zalo_ttl_expired_policy();
+        let report = store.preview_expired_zalo_ttl(crate::auth::now())?;
+        Ok::<_, crate::store::Error>((policy, report))
+    })
+    .await;
+    match result {
+        Ok(Ok((policy, report))) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "ok": true,
+                "policy": policy.as_str(),
+                "expired_messages": report.messages_deleted,
+                "expired_files": report.files_deleted,
+                "freed_bytes": report.freed_bytes,
+            })),
+        ).into_response(),
+        Ok(Err(_)) | Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
+    }
+}
+pub(super) async fn save_zalo_ttl_expired(State(app): State<Arc<App>>, request: Request) -> Response {
+    let ingress = match local_ingress(&app, request.headers()) { Ok(r) => r, Err(e) => return e };
+    let value = match body(request).await { Ok(v) => v, Err(e) => return e };
+    let Some(want) = value["policy"].as_str().and_then(crate::store::ZaloTtlExpiredPolicy::parse) else {
+        return error(StatusCode::BAD_REQUEST, "chinh_sach_tin_het_han_khong_hop_le");
+    };
+    let store = ingress.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _policy_guard = store.lock_ttl_policy();
+        let prev = store.zalo_ttl_expired_policy();
+        let saved = store.set_zalo_ttl_expired_policy(want).map_err(|code| (StatusCode::INTERNAL_SERVER_ERROR, code))?;
+        if saved == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let report = match store.purge_expired_zalo_ttl(crate::auth::now()) {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = store.set_zalo_ttl_expired_policy(prev);
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"));
+                }
+            };
+            Ok(json!({
+                "ok": true,
+                "policy": saved.as_str(),
+                "previous_policy": prev.as_str(),
+                "purged": {
+                    "messages_deleted": report.messages_deleted,
+                    "files_deleted": report.files_deleted,
+                    "freed_bytes": report.freed_bytes,
+                    "batches": report.batches,
+                },
+            }))
+        } else {
+            Ok(json!({
+                "ok": true,
+                "policy": saved.as_str(),
+                "previous_policy": prev.as_str(),
+                "purged": null,
+            }))
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(resp)) => {
+            ingress.events.publish_for(ingress.account(), json!({
+                "type": "zalo_ttl_expired_policy",
+                "policy": want.as_str(),
+            }));
+            ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(resp)).into_response()
+        }
+        Ok(Err((status, code))) => error(status, code),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"),
+    }
+}
 pub(super) async fn upload_wallpaper(State(app):State<Arc<App>>,request:Request)->Response {
     let ingress=match local_ingress(&app,request.headers()){Ok(r)=>r,Err(e)=>return e};
     let attachment=match super::attachment::read(request).await{Ok(a)=>a,Err(e)=>return e};
@@ -1677,6 +1801,11 @@ pub(super) async fn search_history(State(app): State<Arc<App>>, headers: HeaderM
     let id_map_opt = is_mobile.then(|| app.zalo.mobile.id_map());
     let store = ingress.store.clone();
     database(store, move |store| {
+        let policy = store.zalo_ttl_expired_policy();
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
         let (canonical_thread_id, (mut messages, total, scanned)) = if let Some(map) = id_map_opt.as_ref() {
             if let Some(tid) = thread_id.as_deref() {
                 let id_kind = if kind.as_deref() == Some("group") {
@@ -1686,14 +1815,14 @@ pub(super) async fn search_history(State(app): State<Arc<App>>, headers: HeaderM
                 };
                 let canonical = map.canonical_id(id_kind, tid);
                 let aliases = map.alias_ids(id_kind, tid);
-                let res = store.search_history_threads_with_options(&q, kind.as_deref(), Some(&aliases), count, offset, include_expired)?;
+                let res = store.search_history_threads_with_visibility(&q, kind.as_deref(), Some(&aliases), count, offset, vis)?;
                 (Some(canonical), res)
             } else {
-                let res = store.search_history_with_options(&q, kind.as_deref(), None, count, offset, include_expired)?;
+                let res = store.search_history_with_visibility(&q, kind.as_deref(), None, count, offset, vis)?;
                 (None, res)
             }
         } else {
-            let res = store.search_history_with_options(&q, kind.as_deref(), thread_id.as_deref(), count, offset, include_expired)?;
+            let res = store.search_history_with_visibility(&q, kind.as_deref(), thread_id.as_deref(), count, offset, vis)?;
             (thread_id.clone(), res)
         };
         if let Some(map) = id_map_opt.as_ref() {
@@ -1767,16 +1896,103 @@ pub(super) async fn search_history(State(app): State<Arc<App>>, headers: HeaderM
     .await
 }
 
+fn mobile_cloud_sync_error_response(err: crate::mobile::login::MobileError) -> Response {
+    match err {
+        crate::mobile::login::MobileError::SessionExpired { code, message } => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "chua_dang_nhap",
+                "code": code,
+                "message": "Phiên Điện thoại đã hết hạn, vui lòng đăng nhập lại",
+                "detail": &message,
+            })),
+        )
+            .into_response(),
+        crate::mobile::login::MobileError::SafetyGate(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "phien_dien_thoai_chua_san_sang",
+                "message": &msg,
+                "detail": &msg,
+            })),
+        )
+            .into_response(),
+        crate::mobile::login::MobileError::Timeout(msg) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "error": "qua_han_tai_cloud",
+                "message": "Hết thời gian chờ tải lịch sử Cloud từ máy chủ",
+                "detail": &msg,
+            })),
+        )
+            .into_response(),
+        crate::mobile::login::MobileError::Server { code, message } => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": "loi_may_chu_cloud",
+                "code": code,
+                "message": format!("Máy chủ Cloud trả lỗi ({code}): {message}"),
+                "detail": &message,
+            })),
+        )
+            .into_response(),
+        crate::mobile::login::MobileError::Crypto(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": "loi_giai_ma_cloud",
+                "message": "Không giải mã được dữ liệu lịch sử Cloud từ máy chủ",
+                "detail": &msg,
+            })),
+        )
+            .into_response(),
+        crate::mobile::login::MobileError::Transport(msg)
+        | crate::mobile::login::MobileError::InvalidArgument(msg)
+        | crate::mobile::login::MobileError::Storage(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": "loi_tai_lich_su_cloud",
+                "message": format!("Không tải được lịch sử Cloud từ máy chủ: {msg}"),
+                "detail": &msg,
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:bool)->Response {
     let ingress=match local_ingress(app,headers){Ok(v)=>v,Err(e)=>return e};
     let params=query(uri);
-    if params.get("sync").is_some_and(|s|s=="1" || s=="true") {return error(StatusCode::NOT_IMPLEMENTED,"chua_ho_tro_dien_thoai");}
+    let sync = params.get("sync").is_some_and(|s| s == "1" || s == "true");
     let kind=match thread_type(&params){Ok(k)=>k,Err(e)=>return e};
     let count=match params.get("count").filter(|s|!s.is_empty()).map_or(Ok(50),|s|s.parse::<usize>()){Ok(n) if (1..=1000).contains(&n)=>n,_=>return error(StatusCode::BAD_REQUEST,"count_khong_hop_le")};
     let offset=match params.get("offset").map_or(Ok(0),|s|s.parse::<usize>()){Ok(n) if n<=1000000=>n,_=>return error(StatusCode::BAD_REQUEST,"offset_khong_hop_le")};
     let after=if updates{Some(params.get("after").and_then(|s|s.parse::<f64>().ok()).filter(|n|n.is_finite()).unwrap_or(0.0))}else{None};
     let mark_read=params.get("mark_read").map_or(if updates{true}else{offset==0},|s|s.as_str()!="0"&&s.as_str()!="false");
     let include_expired = include_expired_param(&params);
+    let before_gmid_str = params
+        .get("before_global_msg_id")
+        .or_else(|| params.get("before"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let before_gmid_num = match before_gmid_str.as_deref() {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(v) if v > 0_i64 => Some(v),
+            _ => return error(StatusCode::BAD_REQUEST, "before_global_msg_id_khong_hop_le"),
+        },
+        None => None,
+    };
+    let before_cmi_num = params
+        .get("before_client_msg_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v >= 0_i64);
+    let max_pages = params
+        .get("max_pages")
+        .or_else(|| params.get("pages"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(1_usize, |n| n.clamp(1_usize, 5_usize));
+
     let book=app.zalo.local_contact_book();
     let own=ingress.own_uid().to_owned();
     let events=ingress.events.clone();
@@ -1786,9 +2002,147 @@ async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:b
     let id_kind = if kind == "group" { IdKind::Group } else { IdKind::User };
     let canonical = id_map.canonical_id(id_kind, &id);
     let aliases = id_map.alias_ids(id_kind, &id);
-    let is_cloud_thread=kind=="user"&&(book.is_send2me(&canonical)||aliases.iter().any(|a|book.is_send2me(a)));
+    let mobile_s2m = mobile
+        .as_ref()
+        .and_then(|m| m.session_snapshot())
+        .map(|s| s.send_to_me_id)
+        .filter(|&v| v > 0_i64)
+        .map(|v| v.to_string());
+    let any_s2m = app.zalo.send2me_id_any();
+    let any_s2m_canon = (!any_s2m.is_empty()).then(|| id_map.canonical_id(IdKind::User, &any_s2m));
+    let default_s2m = crate::mobile::constants::DEFAULT_SEND_TO_ME_ID.to_string();
+    let is_cloud_id = |cand: &str| -> bool {
+        !cand.is_empty()
+            && (book.is_send2me(cand)
+                || (!any_s2m.is_empty() && cand == any_s2m)
+                || any_s2m_canon.as_deref() == Some(cand)
+                || mobile_s2m.as_deref() == Some(cand)
+                || cand == default_s2m)
+    };
+    let is_cloud_thread = kind == "user"
+        && (is_cloud_id(&id) || is_cloud_id(&canonical) || aliases.iter().any(|a| is_cloud_id(a)));
+
+    if sync && (updates || !is_cloud_thread) {
+        return error(StatusCode::NOT_IMPLEMENTED, "chua_ho_tro_dien_thoai");
+    }
+
+    let mut cloud_summary: Option<crate::mobile::MobileCloudSyncSummary> = None;
+    if !updates && is_cloud_thread {
+        let store_q = ingress.store.clone();
+        let aliases_q = aliases.clone();
+        let before_q = before_gmid_str.clone();
+        let need_resolved_cmi = before_q.is_some() && before_cmi_num.is_none();
+        let need_oldest_cursor = sync && offset > 0_usize && before_gmid_num.is_none();
+        let (local_count, resolved_cmi, oldest_cursor) = tokio::task::spawn_blocking(move || {
+            let count_db = store_q.thread_message_count_many("user", &aliases_q).unwrap_or(0_u64);
+            let cmi = if need_resolved_cmi {
+                before_q
+                    .as_deref()
+                    .and_then(|g| store_q.client_msg_id_for_global_many("user", &aliases_q, g).ok().flatten())
+            } else {
+                None
+            };
+            let oldest = if need_oldest_cursor {
+                store_q.oldest_cloud_cursor_many("user", &aliases_q).ok().flatten()
+            } else {
+                None
+            };
+            (count_db, cmi, oldest)
+        })
+        .await
+        .unwrap_or((0_u64, None, None));
+
+        let session_active = mobile
+            .as_ref()
+            .is_some_and(|m| m.session_snapshot().is_some_and(|s| !s.is_expired()));
+        let should_sync = sync || (offset == 0_usize && local_count == 0_u64 && before_gmid_num.is_none() && session_active);
+        if should_sync {
+            let Some(mobile_rt) = mobile.as_ref() else {
+                if sync {
+                    return error(StatusCode::NOT_IMPLEMENTED, "chua_ho_tro_dien_thoai");
+                }
+                return error(StatusCode::SERVICE_UNAVAILABLE, "phien_dien_thoai_chua_san_sang");
+            };
+            let (cursor_gmid, cursor_cmi) = if before_gmid_num.is_some() {
+                (before_gmid_num, before_cmi_num.or(resolved_cmi))
+            } else if sync && offset > 0_usize {
+                match oldest_cursor {
+                    Some((c, g)) => (Some(g), (c > 0_i64).then_some(c)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let tracking_source = if sync {
+                crate::mobile::msg_ops::MY_CLOUD_TRACKING_MANUAL
+            } else {
+                crate::mobile::msg_ops::MY_CLOUD_TRACKING_AUTO
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                mobile_rt.sync_my_cloud_history(
+                    &ingress,
+                    &canonical,
+                    cursor_gmid,
+                    cursor_cmi,
+                    max_pages,
+                    tracking_source,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(summary)) => {
+                    cloud_summary = Some(summary);
+                }
+                Ok(Err(err)) => {
+                    if sync {
+                        return mobile_cloud_sync_error_response(err);
+                    }
+                    cloud_summary = Some(crate::mobile::MobileCloudSyncSummary {
+                        has_more: true,
+                        error: Some(err.to_string()),
+                        ..Default::default()
+                    });
+                }
+                Err(_) => {
+                    if sync {
+                        return mobile_cloud_sync_error_response(
+                            crate::mobile::login::MobileError::Timeout("timeout".into()),
+                        );
+                    }
+                    cloud_summary = Some(crate::mobile::MobileCloudSyncSummary {
+                        has_more: true,
+                        error: Some("Hết thời gian chờ tải lịch sử Cloud từ máy chủ".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    let before_anchor = before_gmid_str.clone();
     database(ingress.store.clone(),move |store|{
-        let (mut messages,more)=store.history_many_with_options(&kind,&aliases,if updates{1000}else{count},offset,after,include_expired)?;
+        let policy = store.zalo_ttl_expired_policy();
+        if policy == crate::store::ZaloTtlExpiredPolicy::Delete {
+            let _ = store.purge_expired_zalo_ttl_in_threads_if_enabled(&kind, &aliases, crate::auth::now());
+        }
+        let vis = crate::store::ExpiredVisibility {
+            include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
+            include_ralo_deleted: include_expired,
+        };
+        let allow_expired = vis.include_server_ttl;
+        let effective_offset = if !updates && offset == 0_usize {
+            if let Some(ref anchor) = before_anchor {
+                store
+                    .history_offset_after_global_many(&kind, &aliases, anchor, allow_expired)?
+                    .unwrap_or(0_usize)
+            } else {
+                offset
+            }
+        } else {
+            offset
+        };
+        let (mut messages,more)=store.history_many_with_visibility(&kind,&aliases,if updates{1000}else{count},effective_offset,after,vis)?;
         if (!updates || !messages.is_empty()) && !is_cloud_thread && mark_read {
             mark_read_many_and_publish(store,&events,&own,&kind,&canonical,&aliases)?;
         }
@@ -1796,7 +2150,7 @@ async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:b
             m["thread_id"] = json!(canonical);
         }
         enrich_messages(&book,&own,&kind,&mut messages,mobile.as_ref(),Some(&id_map),Some(events.clone()));
-        Ok(json!({
+        let mut out = json!({
             "returned":messages.len(),
             "has_new":!messages.is_empty(),
             "messages":messages,
@@ -1805,9 +2159,24 @@ async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:b
             "type":kind,
             "source":"db",
             "requested":count,
-            "next_offset":if !updates && more { Some(offset + count) } else { None },
+            "next_offset":if !updates && more { Some(effective_offset + count) } else { None },
             "server_time":crate::auth::now(),
-        }))
+        });
+        if let Some(summary) = cloud_summary {
+            out["cloud_synced"] = json!(summary.added);
+            out["synced_count"] = json!(summary.added);
+            out["cloud_has_more"] = json!(summary.has_more);
+            if let Some(last_id) = summary.last_msg_id {
+                out["cloud_last_msg_id"] = json!(last_id);
+            }
+            if let Some(last_cid) = summary.last_cli_msg_id {
+                out["cloud_last_client_msg_id"] = json!(last_cid);
+            }
+            if let Some(err) = summary.error {
+                out["cloud_error"] = json!(err);
+            }
+        }
+        Ok(out)
     }).await
 }
 
@@ -2003,5 +2372,41 @@ mod tests {
             m3["system_event"]["target_ids"],
             json!(["7000000000000000999"])
         );
+    }
+
+    #[tokio::test]
+    async fn finalize_contacts_response_uses_unnamed_group_name_instead_of_member_names() {
+        let root = crate::test_support::Fixture::new();
+        let store = Arc::new(Store::open(&root.0, "own-1").unwrap());
+        let hub = Arc::new(crate::events::EventHub::default());
+        let hooks = crate::webhooks::Webhooks::open(&root.0, &json!({}));
+        let ingress = crate::ingress::Ingress::new(store, hub, hooks, "own-1".into());
+        let book = crate::zalo::contacts::ContactBook::default();
+        let id_map = Arc::new(IdMapStore::open(&root.0));
+
+        let resp = finalize_contacts_response(
+            json!({
+                "friends": { "rows": [] },
+                "groups": {
+                    "rows": [{
+                        "id": "90001",
+                        "name": "",
+                        "top_members": [{ "id": "2001", "name": "Nguyễn Thử" }]
+                    }]
+                }
+            }),
+            &ingress,
+            &book,
+            String::new(),
+            Some(&id_map),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let rows = parsed["groups"]["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["name"], crate::zalo::contacts::UNNAMED_GROUP_NAME);
+        assert_ne!(rows[0]["name"], "Nguyễn Thử");
     }
 }

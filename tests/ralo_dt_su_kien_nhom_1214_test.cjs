@@ -303,7 +303,7 @@ function createMobileAppVm(options = {}) {
     "mainpane", "pane-empty", "pane-chat", "chat-back", "chat-av", "chat-name", "chat-sub",
     "btn-call", "btn-video", "btn-info", "btn-report", "chat-notice", "msgs", "selbar", "composer",
     "file-in", "img-in", "btn-more", "btn-img", "btn-attach", "btn-sticker", "btn-rec",
-    "btn-thread-svc", "btn-font", "msg-in", "btn-emoji", "btn-send", "btn-like", "emoji", "stickers",
+    "btn-thread-svc", "btn-font", "msg-in", "btn-emoji", "btn-send", "btn-like", "emoji", "stickers", "mentions",
     "pane-contacts", "contacts-title", "contacts-page", "pane-calls", "calls-sub", "calls-page",
     "pane-watch", "watch-sub", "watch-page", "pane-services", "svc-title", "svc-sub", "svc-page",
     "pane-feed", "feed-sub", "feed-page", "pane-notifications", "notif-sub", "notif-page",
@@ -315,7 +315,7 @@ function createMobileAppVm(options = {}) {
     if (id.startsWith("pane-")) node.className = "pane";
     byId.set(id, node);
   }
-  byId.get("msg-in").setAttribute("data-placeholder", "Nhập tin nhắn…");
+  byId.get("msg-in").setAttribute("data-placeholder", options.msgPlaceholder || "Nhập tin nhắn…");
   byId.get("toast").hidden = true;
   byId.get("dot-calls").hidden = true;
   byId.get("dot-notifications").hidden = true;
@@ -827,9 +827,9 @@ test("6. Hợp đồng CSS cho khổ 348px chữ 18,8px + màn rộng + Safari 1
   assert.match(appCss, /\.sysmsg \.sysact\s*\{/);
 
   // Responsive cho khổ 348px (html[data-bp="phone"] và @media (max-width: 30rem))
-  assert.match(appCss, /html\[data-bp="phone"\] \.sysmsg\s*\{[^}]*max-width:\s*100%;[^}]*padding:\s*0\.3125rem 0\.75rem;/);
+  assert.match(appCss, /html\[data-bp="phone"\] \.sysmsg:not\(\.call-card\):not\(\.sys-pill\)\s*\{[^}]*max-width:\s*100%;[^}]*padding:\s*0\.3125rem 0\.75rem;/);
   assert.match(appCss, /html\[data-bp="phone"\] \.sys-divider\s*\{[^}]*padding:\s*0\.125rem 0\.25rem;/);
-  assert.match(appCss, /@media \(max-width: 30rem\)\s*\{[\s\S]*\.sysmsg\s*\{\s*max-width:\s*100%;\s*padding:\s*0\.3125rem 0\.75rem;\s*\}[\s\S]*\.sys-divider\s*\{\s*padding:\s*0\.125rem 0\.25rem;\s*\}/);
+  assert.match(appCss, /@media \(max-width: 30rem\)\s*\{[\s\S]*\.sysmsg:not\(\.call-card\):not\(\.sys-pill\)\s*\{\s*max-width:\s*100%;\s*padding:\s*0\.3125rem 0\.75rem;\s*\}[\s\S]*\.sys-divider\s*\{\s*padding:\s*0\.125rem 0\.25rem;\s*\}/);
 
   // Safari 15: các block CSS .syswrap / .sys-divider / .sysmsg mới (kể cả html[data-bp="phone"]) không dùng :has( hay color-mix(
   const sysCssBlocks = appCss.match(/(?:html\[data-bp="phone"\]\s*)?\.(?:syswrap|sys-divider|sysmsg)[^{]*\{[^}]*\}/g) || [];
@@ -852,4 +852,104 @@ test("6. Hợp đồng CSS cho khổ 348px chữ 18,8px + màn rộng + Safari 1
   for (const forbidden of [".at(", "Object.hasOwn(", "structuredClone(", ".findLast(", ".toSorted(", "crypto.randomUUID("]) {
     assert.equal(addedJsSlice.includes(forbidden), false, "không dùng API không tương thích Safari 15: " + forbidden);
   }
+});
+
+test("7. parseAutoDeleteTtlForRow trả về 0 khi vắng mặt trong container hợp lệ, null khi rỗng/lỗi; openThread xoá auto_delete_ttl cũ và đặt lại placeholder 'Tin nhắn'", async () => {
+  const vmEnv = createMobileAppVm({
+    msgPlaceholder: "Tin nhắn",
+    fetchHandler: async (cleanUrl) => {
+      if (cleanUrl === "/api/svc/get_auto_delete_chat") {
+        return { data: { group: {}, oneone: {} } };
+      }
+      if (cleanUrl === "/api/messages") {
+        return { messages: [], has_more: false };
+      }
+      return undefined;
+    },
+  });
+  const { hooks, byId } = vmEnv;
+  const grpRow = { id: "901", type: "group", name: "Nhóm Tắt Tự Xoá", auto_delete_ttl: 86400000 };
+  const dmRow = { id: "202", type: "user", name: "Bạn 202", auto_delete_ttl: 604800000 };
+  hooks.S.conv["group|901"] = { thread_type: "group", thread_id: "901", name: "Nhóm Tắt Tự Xoá", auto_delete_ttl: 86400000 };
+
+  // Vắng mặt trong container hợp lệ -> 0
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ data: { group: {}, oneone: {} } }, grpRow, "group"), 0);
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ data: { group: {}, oneone: {} } }, dmRow, "user"), 0);
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ data: { convers: [] } }, grpRow, "group"), 0);
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ data: { convers: [] } }, dmRow, "user"), 0);
+
+  // Rỗng hoặc phản hồi lỗi không có container -> null
+  assert.equal(hooks.parseAutoDeleteTtlForRow({}, grpRow, "group"), null);
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ error: "network_error" }, grpRow, "group"), null);
+  assert.equal(hooks.parseAutoDeleteTtlForRow({ ok: true, data: { ok: true } }, grpRow, "group"), null);
+
+  // openThread ban đầu hiện "Tin nhắn tự xóa" do auto_delete_ttl cũ, sau khi get_auto_delete_chat trả { group: {}, oneone: {} } -> reset về 0 & "Tin nhắn"
+  const msgIn = byId.get("msg-in");
+  hooks.openThread(grpRow);
+  assert.equal(msgIn.getAttribute("data-placeholder"), "Tin nhắn tự xóa");
+
+  await flush(20);
+  assert.equal(grpRow.auto_delete_ttl, 0);
+  assert.equal(hooks.S.conv["group|901"].auto_delete_ttl, 0);
+  assert.equal(hooks.S.cur.auto_delete_ttl, 0);
+  assert.equal(msgIn.getAttribute("data-placeholder"), "Tin nhắn");
+  assert.equal(msgIn.classList.contains("is-ttl-mode"), false);
+});
+
+test("8. 'Bạn ngừng Tin nhắn tự xóa.' được phân loại turnedOff=true, là thông báo TTL, và tin gửi sau không có ttl không hiện badge .msg-ttl", () => {
+  const { hooks, byId } = createMobileAppVm({ msgPlaceholder: "Tin nhắn" });
+  const group = { id: "901", type: "group", name: "Nhóm Ngừng Tự Xoá" };
+  hooks.S.cur = group;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const stopNotice = hooks.normMsg({
+    id: "sys-ttl-stop-1",
+    time: nowSec - 30,
+    kind: "system",
+    text: "Bạn ngừng Tin nhắn tự xóa.",
+  }, group);
+
+  const cls = hooks.classifySysMsg(stopNotice);
+  assert.equal(cls.kind, "ttl");
+  assert.equal(cls.turnedOff, true);
+  assert.equal(cls.showDivider, false);
+  assert.equal(hooks.isAutoDeleteNoticeMsg(stopNotice), true);
+  assert.equal(hooks.isTtlSettingNoticeMsg(stopNotice), true);
+
+  for (const [id, text] of [
+    ["sys-ttl-stop-2", "Bạn ngừng Tin nhắn tự xoá."],
+    ["sys-ttl-stop-3", "Bạn huỷ tự xoá."],
+  ]) {
+    const notice = hooks.normMsg({
+      id,
+      time: nowSec - 25,
+      kind: "system",
+      text,
+    }, group);
+    const noticeCls = hooks.classifySysMsg(notice);
+    assert.equal(noticeCls.kind, "ttl");
+    assert.equal(noticeCls.turnedOff, true);
+    assert.equal(noticeCls.showDivider, false);
+    assert.equal(hooks.isAutoDeleteNoticeMsg(notice), true);
+    assert.equal(hooks.isTtlSettingNoticeMsg(notice), true);
+  }
+
+  const nextSentMsg = hooks.normMsg({
+    id: "m-after-stop-1",
+    sender_id: "100",
+    time: nowSec - 10,
+    kind: "text",
+    text: "Tin nhắn bình thường sau khi ngừng",
+  }, group);
+
+  hooks.S.msgs = [stopNotice, nextSentMsg];
+  hooks.syncComposerPlaceholder(group);
+  assert.equal(byId.get("msg-in").getAttribute("data-placeholder"), "Tin nhắn");
+
+  hooks.renderMsgs();
+  const msgsEl = byId.get("msgs");
+  assert.equal(msgsEl.querySelectorAll(".msg-ttl").length, 0);
+  const sysNodes = msgsEl.querySelectorAll(".sysmsg");
+  assert.equal(sysNodes.length, 1);
+  assert.ok(sysNodes[0].textContent.includes("Bạn ngừng Tin nhắn tự xóa."));
 });

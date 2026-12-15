@@ -31,14 +31,14 @@ use crate::mobile::{
         CMD_FIND_USER_PHONE, CMD_FRIEND_RECOMMENDS, CMD_SETTING_APP,
         SUBCMD_FIND_USER_PHONE, SUBCMD_FRIEND_RECOMMENDS, SUBCMD_SETTING_APP,
         build_find_user_phone_params, build_friend_recommends_params,
-        build_update_app_setting_params, check_inner_code, http_get_signed, http_post_encrypted,
-        normalize_block_list, normalize_friend_recommends,
-        normalize_my_profile, normalize_phone_lookup, normalize_profile_obj, resolve_alias_host,
-        resolve_friend_host, resolve_tapi_host, unwrap_socket_value,
+        build_update_app_setting_params, check_inner_code, http_get_signed_hosts,
+        http_post_encrypted_hosts, normalize_block_list, normalize_friend_recommends,
+        normalize_my_profile, normalize_phone_lookup, normalize_profile_obj, resolve_alias_hosts,
+        resolve_friend_hosts, resolve_tapi_hosts, unwrap_socket_value,
     },
     profile_friends::*,
     session::MobileSession,
-    upload::{ChatUploadKind, upload_chat_media},
+    upload::{ChatUploadKind, upload_chat_media_caching},
 };
 
 /// 69 hành động bổ sung chạy qua phiên Điện thoại (khớp bảng capability `account_mode.rs`).
@@ -314,16 +314,11 @@ async fn handle_upload_attachment(
     } else {
         tid
     };
-    let session = app
-        .zalo
-        .mobile
-        .ensure_service_map_ready(session_gen, session.clone())
-        .await;
 
     let client = mobile_http_client(app, session_gen).await?;
-    let uploaded = match upload_chat_media(
+    let uploaded = match upload_chat_media_caching(
         &client,
-        &session,
+        session,
         &file.data,
         &clean_name,
         dest_id,
@@ -332,10 +327,11 @@ async fn handle_upload_attachment(
         w,
         h,
         None,
+        Some((&app.zalo.mobile, session_gen)),
     )
     .await
     {
-        Ok(u) => u,
+        Ok(outcome) => outcome.value,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
 
@@ -389,16 +385,11 @@ async fn handle_upload_product_photo(
     } else {
         session.uid
     };
-    let session = app
-        .zalo
-        .mobile
-        .ensure_service_map_ready(session_gen, session.clone())
-        .await;
 
     let client = mobile_http_client(app, session_gen).await?;
-    let uploaded = match upload_chat_media(
+    let uploaded = match upload_chat_media_caching(
         &client,
-        &session,
+        session,
         &file.data,
         &clean_name,
         dest_id,
@@ -407,10 +398,11 @@ async fn handle_upload_product_photo(
         w,
         h,
         None,
+        Some((&app.zalo.mobile, session_gen)),
     )
     .await
     {
-        Ok(u) => u,
+        Ok(outcome) => outcome.value,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
 
@@ -1013,7 +1005,7 @@ async fn execute(
         // Extended Profile, Avatar, Bio, Language & QR
         // -------------------------------------------------------------------
         "fetch_account_info" => {
-            let host = resolve_host_sync(app, session_gen, resolve_tapi_host(&session))?;
+            let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(&session))?;
             let client = mobile_http_client(app, session_gen).await?;
             let mut params = BTreeMap::new();
             params.insert("id".to_owned(), session.uid.to_string());
@@ -1023,7 +1015,7 @@ async fn execute(
             let raw = http_res(
                 app,
                 session_gen,
-                http_get_signed(&client, &session, &host, "/api/contact/getProfile?", &params).await,
+                http_get_signed_hosts(&client, &session, &hosts, "/api/contact/getProfile?", &params).await,
             )
             .await?;
             let data = normalize_my_profile(&raw, session.uid);
@@ -1046,14 +1038,14 @@ async fn execute(
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("badge")));
             if wants_badge {
-                let host = resolve_host_sync(app, session_gen, resolve_profile_user_platform_host(&session))?;
+                let hosts = resolve_hosts_sync(app, session_gen, resolve_profile_user_platform_hosts(&session))?;
                 let client = mobile_http_client(app, session_gen).await?;
                 let device = app.zalo.mobile.login_snapshot().device;
                 let inner = build_ext_profile_badge_inner(&[target_uid]);
                 http_res(
                     app,
                     session_gen,
-                    http_post_encrypted(&client, &session, device.as_ref(), &host, "/api/v1/ext-profile", &inner).await,
+                    http_post_encrypted_hosts(&client, &session, device.as_ref(), &hosts, "/api/v1/ext-profile", &inner).await,
                 )
                 .await
             } else {
@@ -1111,7 +1103,7 @@ async fn execute(
         }
         "get_full_avatar" => {
             let uid = parse_positive_i64(body, &["friendId", "friend_id", "user_id", "uid"])?;
-            let host = resolve_host_sync(app, session_gen, resolve_tapi_host(&session))?;
+            let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(&session))?;
             let client = mobile_http_client(app, session_gen).await?;
             let mut params = BTreeMap::new();
             params.insert("id".to_owned(), uid.to_string());
@@ -1121,7 +1113,7 @@ async fn execute(
             let raw = http_res(
                 app,
                 session_gen,
-                http_get_signed(&client, &session, &host, "/api/contact/getProfile?", &params).await,
+                http_get_signed_hosts(&client, &session, &hosts, "/api/contact/getProfile?", &params).await,
             )
             .await?;
             let full_avt = extract_full_avatar_url(&raw);
@@ -1140,14 +1132,14 @@ async fn execute(
         // -------------------------------------------------------------------
         "get_alias_list_v2" => {
             let page = parse_page_param(body, "page", 1, usize::MAX)?;
-            let host = resolve_host_sync(app, session_gen, resolve_alias_host(&session))?;
+            let hosts = resolve_hosts_sync(app, session_gen, resolve_alias_hosts(&session))?;
             let client = mobile_http_client(app, session_gen).await?;
             let mut params = BTreeMap::new();
             params.insert("page".to_owned(), page.to_string());
             let raw = http_res(
                 app,
                 session_gen,
-                http_get_signed(&client, &session, &host, "/api/list-v2", &params).await,
+                http_get_signed_hosts(&client, &session, &hosts, "/api/list-v2", &params).await,
             )
             .await?;
             Ok(normalize_alias_list_v2(&raw))
@@ -1155,7 +1147,7 @@ async fn execute(
         "get_block_friends" => {
             let page = parse_page_param(body, "page", 1, usize::MAX)?;
             let count = parse_page_param(body, "count", 50, 200)?;
-            let host = resolve_host_sync(app, session_gen, resolve_friend_host(&session))?;
+            let hosts = resolve_hosts_sync(app, session_gen, resolve_friend_hosts(&session))?;
             let client = mobile_http_client(app, session_gen).await?;
             let mut params = BTreeMap::new();
             params.insert("actiontime".to_owned(), "1".to_owned());
@@ -1163,7 +1155,7 @@ async fn execute(
             let raw = http_res(
                 app,
                 session_gen,
-                http_get_signed(&client, &session, &host, "/api/friend/getblocklist?", &params).await,
+                http_get_signed_hosts(&client, &session, &hosts, "/api/friend/getblocklist?", &params).await,
             )
             .await?;
             Ok(normalize_block_list(&raw, page, count))
@@ -1230,13 +1222,13 @@ async fn execute(
         "get_phonebook_v2" => {
             let page = parse_page_zero_based(body, "page", 0)?;
             let uid_from = optional_positive_i64(body, &["uid_from", "uidFrom"])?;
-            let host = resolve_host_sync(app, session_gen, resolve_tapi_host(&session))?;
+            let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(&session))?;
             let client = mobile_http_client(app, session_gen).await?;
             let params = build_phonebook_v2_params(page, uid_from);
             http_res(
                 app,
                 session_gen,
-                http_get_signed(&client, &session, &host, "/api/contact/getCurrentPhonebook", &params).await,
+                http_get_signed_hosts(&client, &session, &hosts, "/api/contact/getCurrentPhonebook", &params).await,
             )
             .await
         }
@@ -1751,11 +1743,11 @@ async fn mobile_http_client(app: &App, session_gen: u64) -> Result<reqwest::Clie
     }
 }
 
-fn resolve_host_sync(
+fn resolve_hosts_sync(
     app: &App,
     session_gen: u64,
-    res: Result<String, MobileError>,
-) -> Result<String, Response> {
+    res: Result<Vec<String>, MobileError>,
+) -> Result<Vec<String>, Response> {
     let _ = (app, session_gen);
     res.map_err(|e| (e.status_code(), Json(json!({ "error": e.to_string(), "code": e.code() }))).into_response())
 }

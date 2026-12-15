@@ -72,17 +72,31 @@ pub(super) async fn build(chat: &Chat, builder: &str, input: &Value, thread: &st
         "group_settings" => {
             let mut changes=Vec::new();
             for key in SETTINGS {
-                if input.get(key).is_none_or(|v|v.is_null()||v==""){continue;}
-                let n=integer(input,key,0)?;
+                let Some(val)=input.get(key).filter(|v|!v.is_null()&&*v!="") else {continue;};
+                let n=if key!="banDuration" && let Some(b)=val.as_bool() {
+                    i64::from(b)
+                } else {
+                    integer(input,key,0)?
+                };
                 if n<0||(key!="banDuration"&&n>1){return Err(bad("cai dat nhom phai la 0|1 hoac banDuration khong am"));}
                 changes.push((key,n));
             }
             if changes.is_empty(){return Err(bad("can it nhat mot cai dat nhom"));}
             let data=chat.request(true,crate::zalo::chat::GROUP,"/api/group/getmg",json!({"grids":[thread],"avatar_size":160,"member_avatar_size":160,"mpage":1,"mcount":50,"imei":imei})).await.map_err(send::upstream)?;
             let map=data.get("gridInfoMap").unwrap_or(&data);let info=map.get(thread).unwrap_or(map);
-            let current=info["setting"].as_object().ok_or_else(||bad("khong doc duoc cai dat nhom"))?;
+            let setting_parsed=info.get("setting").and_then(|v|v.as_str()).and_then(|s|serde_json::from_str::<Value>(s).ok());
+            let current=info["setting"].as_object().or_else(||setting_parsed.as_ref().and_then(Value::as_object)).ok_or_else(||bad("khong doc duoc cai dat nhom"))?;
             let mut out=json!({"grid":thread,"imei":imei});
-            for key in SETTINGS {out[key]=json!(integer(&json!(current),key,0)?);}
+            for key in SETTINGS {
+                let existing = if key != "banDuration"
+                    && let Some(b) = current.get(key).and_then(Value::as_bool)
+                {
+                    i64::from(b)
+                } else {
+                    integer(&json!(current), key, 0)?
+                };
+                out[key] = json!(existing);
+            }
             for (key,n) in changes{out[key]=json!(n);}out
         }
         "reminder_create"|"reminder_edit" => {

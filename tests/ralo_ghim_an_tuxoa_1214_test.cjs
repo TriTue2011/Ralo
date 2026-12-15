@@ -242,6 +242,17 @@ function createMockDom(opts = {}) {
         return out;
       },
       get firstChild() { return children[0] || null; },
+      get childNodes() { return children; },
+      cloneNode(deep) {
+        const c = makeEl(el.id, tag);
+        c.className = el.className;
+        for (const [k, v] of Object.entries(attrs)) if (k !== "class" && k !== "id") c.setAttribute(k, v);
+        if (deep) {
+          if (text) c.textContent = text;
+          for (const ch of children) c.appendChild(ch && typeof ch.cloneNode === "function" ? ch.cloneNode(true) : ch);
+        }
+        return c;
+      },
       get textContent() { return text || children.map((c) => (c && c.textContent) || "").join(""); },
       set textContent(v) { text = String(v ?? ""); children.length = 0; },
       get innerHTML() { return ""; },
@@ -346,7 +357,15 @@ function createMockDom(opts = {}) {
     createElement: (tag) => makeEl("", tag),
     createDocumentFragment: () => makeEl("", "#fragment"),
     createElementNS: (_ns, tag) => makeEl("", tag),
-    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? "") }),
+    createTextNode: (t) => {
+      const s = String(t ?? "");
+      return {
+        nodeType: 3,
+        nodeValue: s,
+        textContent: s,
+        cloneNode() { return document.createTextNode(this.nodeValue); },
+      };
+    },
     addEventListener(t, fn) { (docListeners.get(t) || docListeners.set(t, []).get(t)).push(fn); },
     removeEventListener(t, fn) { if (docListeners.has(t)) docListeners.set(t, docListeners.get(t).filter((f) => f !== fn)); },
     dispatchDocEvent(t, ev = {}) {
@@ -678,6 +697,36 @@ describe("Feature 1: Ghim tin từ menu tin + Thanh ghim (Nhóm & 1-1)", () => {
       assert.equal(/ghim|pin/i.test(id) || /ghim|pin/i.test(label), false, `SET_GROUPS must not contain pin setting (${id}: ${label})`);
     }
   });
+
+  it("msgPinPayload checks video (44) and file (46) before isLink (38) when content.href is present", async () => {
+    const env = loadApp();
+    await flush();
+    const { hook } = env;
+
+    const videoPayload = hook.msgPinPayload({
+      id: "mv1",
+      kind: "video",
+      text: "Clip du lịch",
+      raw: { msgId: "mv1", cliMsgId: "cv1", content: { href: "https://cdn.example/video.mp4" } },
+    });
+    assert.equal(videoPayload.msg_type, 44);
+
+    const filePayload = hook.msgPinPayload({
+      id: "mf1",
+      kind: "file",
+      file_name: "bao-cao.pdf",
+      raw: { msgId: "mf1", cliMsgId: "cf1", content: { href: "https://cdn.example/bao-cao.pdf" } },
+    });
+    assert.equal(filePayload.msg_type, 46);
+
+    const linkPayload = hook.msgPinPayload({
+      id: "ml1",
+      kind: "link",
+      text: "https://example.com",
+      raw: { msgId: "ml1", cliMsgId: "cl1", content: { href: "https://example.com" } },
+    });
+    assert.equal(linkPayload.msg_type, 38);
+  });
 });
 
 describe("Feature 2: Ẩn trò chuyện kèm mã PIN + Tìm kiếm bằng mã PIN", () => {
@@ -928,6 +977,491 @@ describe("Feature 2: Ẩn trò chuyện kèm mã PIN + Tìm kiếm bằng mã PI
     assert.equal(hook.S.hiddenPinHash, "");
     assert.equal(hook.S.hiddenThreads.size, 0);
   });
+
+  it("loadConversations waits for current account hidden state before first render when /api/conversations resolves before /api/svc/get_hidden_conversations", async () => {
+    let resolveHidden;
+    const hiddenPromise = new Promise((r) => { resolveHidden = r; });
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/conversations")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              threads: [
+                { thread_id: "u_hid", thread_type: "user", name: "Bí Mật", last_text: "Tin nhạy cảm", last_ts: 200, count: 3 },
+                { thread_id: "u_vis", thread_type: "user", name: "Công Khai", last_text: "Tin bình thường", last_ts: 100, count: 2 },
+              ],
+            }),
+          };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations")) {
+          return { ok: true, status: 200, json: async () => hiddenPromise };
+        }
+        if (url.includes("/api/pins")) return { ok: true, status: 200, json: async () => ({ pins: [] }) };
+        if (url.includes("/api/svc/get_mute")) return { ok: true, status: 200, json: async () => ({ chatEntries: [], groupChatEntries: [] }) };
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    const seenTexts = [];
+    const listEl = getEl("list");
+    const origReplace = listEl.replaceChildren.bind(listEl);
+    listEl.replaceChildren = (...args) => {
+      origReplace(...args);
+      seenTexts.push(collectText(listEl));
+    };
+
+    hook.S.uid = "acc_wait";
+    hook.S.status = { login: true, uid: "acc_wait" };
+    hook.S.tab = "chats";
+
+    const loadP = hook.loadConversations();
+    await flush(15);
+
+    assert.equal(hook.S.convReady, false, "S.convReady must remain false until hidden state resolves");
+    assert.doesNotMatch(collectText(listEl), /Bí Mật/);
+    assert.doesNotMatch(collectText(listEl), /Tin nhạy cảm/);
+
+    resolveHidden({
+      has_pin: true,
+      pin_hash: hook.md5Hex("1234"),
+      threads: [{ thread_id: "u_hid", thread_type: "user" }],
+    });
+    await loadP;
+    await flush(15);
+
+    assert.equal(hook.S.convReady, true);
+    const finalText = collectText(listEl);
+    assert.match(finalText, /Công Khai/);
+    assert.doesNotMatch(finalText, /Bí Mật/);
+    assert.doesNotMatch(finalText, /Tin nhạy cảm/);
+    for (const snap of seenTexts) {
+      assert.doesNotMatch(snap, /Bí Mật/);
+      assert.doesNotMatch(snap, /Tin nhạy cảm/);
+    }
+  });
+
+  it("loadHiddenState ignores stale out-of-order response after account switch", async () => {
+    let resolveA;
+    let resolveB;
+    const pA = new Promise((r) => { resolveA = r; });
+    const pB = new Promise((r) => { resolveB = r; });
+    let callIdx = 0;
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/svc/get_hidden_conversations")) {
+          callIdx++;
+          const p = callIdx === 1 ? pA : pB;
+          return { ok: true, status: 200, json: async () => p };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook } = env;
+
+    hook.S.uid = "acc_a";
+    const loadA = hook.loadHiddenState(true);
+    hook.S.uid = "acc_b";
+    const loadB = hook.loadHiddenState(true);
+
+    resolveB({
+      has_pin: true,
+      pin_hash: hook.md5Hex("2222"),
+      threads: [{ thread_id: "b_hid", thread_type: "user" }],
+    });
+    await loadB;
+
+    assert.equal(hook.S.hiddenThreads.has(hook.hiddenKey("user", "b_hid")), true);
+    assert.equal(hook.S.hiddenPinHash, hook.md5Hex("2222"));
+
+    resolveA({
+      has_pin: true,
+      pin_hash: hook.md5Hex("1111"),
+      threads: [{ thread_id: "a_hid", thread_type: "user" }],
+    });
+    await loadA;
+
+    assert.equal(hook.S.hiddenThreads.has(hook.hiddenKey("user", "b_hid")), true);
+    assert.equal(hook.S.hiddenThreads.has(hook.hiddenKey("user", "a_hid")), false);
+    assert.equal(hook.S.hiddenPinHash, hook.md5Hex("2222"));
+  });
+
+  it("loadConversations fail-closed when both /api/svc/get_hidden_conversations and /api/hidden return 503, then recovers on 200", async () => {
+    let hiddenHealthy = false;
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/conversations")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              threads: [
+                { thread_id: "u_hid", thread_type: "user", name: "Bí Mật 503", last_text: "Tin mật 503", last_ts: 200, count: 2 },
+                { thread_id: "u_vis", thread_type: "user", name: "Bình Thường", last_text: "Tin bình thường", last_ts: 100, count: 1 },
+              ],
+            }),
+          };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations") || url.includes("/api/hidden")) {
+          if (!hiddenHealthy) {
+            return { ok: false, status: 503, json: async () => ({ error: "upstream_503" }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              has_pin: true,
+              pin_hash: "81dc9bdb52d04dc20036dbd8313ed055",
+              threads: [{ thread_id: "u_hid", thread_type: "user" }],
+            }),
+          };
+        }
+        if (url.includes("/api/pins")) return { ok: true, status: 200, json: async () => ({ pins: [] }) };
+        if (url.includes("/api/svc/get_mute")) return { ok: true, status: 200, json: async () => ({ chatEntries: [], groupChatEntries: [] }) };
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    hook.S.uid = "acc_err1";
+    hook.S.status = { login: true, uid: "acc_err1" };
+    hook.S.tab = "chats";
+
+    await hook.loadConversations();
+    await flush(15);
+
+    assert.equal(hook.S.convReady, false, "S.convReady must remain false when hidden state failed with 503");
+    const listEl = getEl("list");
+    assert.doesNotMatch(collectText(listEl), /Bí Mật 503/);
+    assert.doesNotMatch(collectText(listEl), /Tin mật 503/);
+
+    hiddenHealthy = true;
+    await hook.loadConversations();
+    await flush(15);
+
+    assert.equal(hook.S.convReady, true, "S.convReady must become true after hidden API recovers");
+    const recoveredText = collectText(listEl);
+    assert.match(recoveredText, /Bình Thường/);
+    assert.doesNotMatch(recoveredText, /Bí Mật 503/);
+    assert.doesNotMatch(recoveredText, /Tin mật 503/);
+  });
+
+  it("boot clears previous account S.conv and #list immediately on UID switch before new conversations/hidden state resolve", async () => {
+    let statusUid = "";
+    let resolveConvB;
+    let resolveHiddenB;
+    const convBPromise = new Promise((r) => { resolveConvB = r; });
+    const hiddenBPromise = new Promise((r) => { resolveHiddenB = r; });
+
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.startsWith("/api/app/status")) {
+          return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        }
+        if (url.startsWith("/api/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => (statusUid ? { login: true, uid: statusUid } : { login: false, uid: "" }),
+          };
+        }
+        if (url.includes("/api/conversations")) {
+          if (statusUid === "acc_b") {
+            return { ok: true, status: 200, json: async () => convBPromise };
+          }
+          return { ok: true, status: 200, json: async () => ({ threads: [] }) };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations") || url.includes("/api/hidden")) {
+          if (statusUid === "acc_b") {
+            return { ok: true, status: 200, json: async () => hiddenBPromise };
+          }
+          return { ok: true, status: 200, json: async () => ({ has_pin: false, threads: [] }) };
+        }
+        return undefined;
+      },
+    });
+    await flush(30);
+    const { hook, getEl } = env;
+
+    hook.S.uid = "acc_a";
+    hook.S.status = { login: true, uid: "acc_a" };
+    hook.S.tab = "chats";
+    hook.S.conv = {
+      "user|u_hid_a": { thread_id: "u_hid_a", thread_type: "user", name: "Tên Ẩn A", last_text: "Tin mật A", last_ts: 100, count: 1 },
+    };
+    hook.S.convReady = true;
+    hook.S.hiddenThreads = new Set([hook.hiddenKey("user", "u_hid_a")]);
+
+    statusUid = "acc_b";
+    const bootP = hook.boot();
+    await flush(15);
+
+    assert.equal(Object.keys(hook.S.conv).length, 0, "S.conv must be cleared immediately when switching to acc_b");
+    assert.equal(hook.S.convReady, false, "S.convReady must be reset to false immediately on UID switch");
+    const listEl = getEl("list");
+    assert.doesNotMatch(collectText(listEl), /Tên Ẩn A/);
+    assert.doesNotMatch(collectText(listEl), /Tin mật A/);
+
+    hook.renderList();
+    assert.doesNotMatch(collectText(listEl), /Tên Ẩn A/);
+    assert.doesNotMatch(collectText(listEl), /Tin mật A/);
+
+    resolveHiddenB({ has_pin: false, threads: [] });
+    resolveConvB({
+      threads: [
+        { thread_id: "u_b1", thread_type: "user", name: "Bạn B", last_text: "Tin của B", last_ts: 200, count: 1 },
+      ],
+    });
+    await bootP;
+    await flush(15);
+
+    assert.equal(hook.S.convReady, true);
+    assert.match(collectText(listEl), /Bạn B/);
+    assert.doesNotMatch(collectText(listEl), /Tên Ẩn A/);
+  });
+
+  it("Issue 1: loadHiddenState/loadConversations stays fail-closed when primary returns 200 {ok:true,data:{}} without array and fallback returns 503, then accepts empty array []", async () => {
+    let mode = "empty_obj";
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/conversations")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              threads: [
+                { thread_id: "u_hid", thread_type: "user", name: "Ẩn 200 Rỗng", last_text: "Tin mật 200 empty", last_ts: 200, count: 2 },
+                { thread_id: "u_vis", thread_type: "user", name: "Công Khai 1", last_text: "Tin thường 1", last_ts: 100, count: 1 },
+              ],
+            }),
+          };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations")) {
+          if (mode === "empty_obj") return { ok: true, status: 200, json: async () => ({ ok: true, data: {} }) };
+          if (mode === "synced_false") return { ok: true, status: 200, json: async () => ({ ok: true, synced: false, threads: [] }) };
+          return { ok: true, status: 200, json: async () => ({ ok: true, threads: [] }) };
+        }
+        if (url.includes("/api/hidden")) {
+          if (mode === "empty_obj" || mode === "synced_false") {
+            return { ok: false, status: 503, json: async () => ({ error: "upstream_503" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, threads: [] }) };
+        }
+        if (url.includes("/api/pins")) return { ok: true, status: 200, json: async () => ({ pins: [] }) };
+        if (url.includes("/api/svc/get_mute")) return { ok: true, status: 200, json: async () => ({ chatEntries: [], groupChatEntries: [] }) };
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    hook.S.uid = "acc_issue1";
+    hook.S.status = { login: true, uid: "acc_issue1" };
+    hook.S.tab = "chats";
+
+    await hook.loadConversations();
+    await flush(15);
+
+    assert.equal(hook.S.convReady, false, "S.convReady must stay false when primary returns {ok:true,data:{}} without array and fallback returns 503");
+    const listEl = getEl("list");
+    assert.doesNotMatch(collectText(listEl), /Ẩn 200 Rỗng/);
+    assert.doesNotMatch(collectText(listEl), /Tin mật 200 empty/);
+
+    mode = "synced_false";
+    await hook.loadConversations();
+    await flush(15);
+    assert.equal(hook.S.convReady, false, "S.convReady must stay false when response has synced:false");
+
+    mode = "empty_array";
+    await hook.loadConversations();
+    await flush(15);
+    assert.equal(hook.S.convReady, true, "S.convReady must become true when API returns an explicit empty array []");
+    assert.match(collectText(listEl), /Công Khai 1/);
+  });
+
+  it("Issue 3: onMessageEvent defers SSE incoming messages & notifications while hidden state is unavailable (503), then replays after hidden list loads", async () => {
+    let hiddenHealthy = false;
+    const notifications = [];
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/conversations")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              threads: [
+                { thread_id: "u_vis", thread_type: "user", name: "Bạn Công Khai", last_text: "Chào", last_ts: 100, count: 1 },
+              ],
+            }),
+          };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations") || url.includes("/api/hidden")) {
+          if (!hiddenHealthy) return { ok: false, status: 503, json: async () => ({ error: "upstream_503" }) };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              has_pin: true,
+              pin_hash: "81dc9bdb52d04dc20036dbd8313ed055",
+              threads: [{ thread_id: "u_hid", thread_type: "user" }],
+            }),
+          };
+        }
+        if (url.includes("/api/pins")) return { ok: true, status: 200, json: async () => ({ pins: [] }) };
+        if (url.includes("/api/svc/get_mute")) return { ok: true, status: 200, json: async () => ({ chatEntries: [], groupChatEntries: [] }) };
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl, sandbox, document } = env;
+    sandbox.localStorage = { getItem: (k) => (k === "zalo-notify" ? "1" : null), setItem() {}, removeItem() {} };
+    sandbox.Notification = class FakeNotification {
+      constructor(title, opts) { notifications.push({ title, opts }); }
+    };
+    sandbox.Notification.permission = "granted";
+    document.hidden = true;
+
+    hook.S.uid = "acc_issue3";
+    hook.S.status = { login: true, uid: "acc_issue3" };
+    hook.S.tab = "chats";
+
+    await hook.loadConversations();
+    await flush(15);
+    assert.equal(hook.S.convReady, false);
+
+    hook.onMessageEvent({
+      thread_type: "user",
+      thread_id: "u_hid",
+      msg: { id: "m_hid_sse", sender_id: "u_hid", sender_name: "Bí Mật SSE", text: "Tin mật SSE 503", time: 300 },
+    });
+    hook.onMessageEvent({
+      thread_type: "user",
+      thread_id: "u_vis2",
+      msg: { id: "m_vis_sse", sender_id: "u_vis2", sender_name: "Khách Mới", text: "Tin thường SSE", time: 310 },
+    });
+
+    const listEl = getEl("list");
+    assert.equal(hook.S.conv["user|u_hid"], undefined, "hidden thread must not be added to S.conv before hidden state loads");
+    assert.equal(hook.S.conv["user|u_vis2"], undefined, "SSE events must be deferred until hidden state loads");
+    assert.doesNotMatch(collectText(listEl), /Bí Mật SSE/);
+    assert.doesNotMatch(collectText(listEl), /Tin mật SSE 503/);
+    assert.equal(notifications.length, 0, "must not fire Notification before hidden state is verified");
+
+    hiddenHealthy = true;
+    await hook.loadConversations();
+    await flush(15);
+
+    assert.equal(hook.S.convReady, true);
+    const listText = collectText(listEl);
+    assert.doesNotMatch(listText, /Bí Mật SSE/);
+    assert.doesNotMatch(listText, /Tin mật SSE 503/);
+    assert.match(listText, /Khách Mới/);
+    assert.match(listText, /Tin thường SSE/);
+    assert.equal(notifications.some((n) => /Tin mật SSE 503|Bí Mật SSE/.test(n.title + " " + n.opts.body)), false, "must never notify for hidden thread");
+    assert.equal(notifications.some((n) => /Tin thường SSE/.test(n.opts.body)), true, "deferred visible thread notification should fire after hidden state loads");
+  });
+
+  it("Issue 4: boot closes open chat, clears #msgs/#chat-name/#info, and stops/invalidates account A SSE immediately on switch to B", async () => {
+    let statusUid = "acc_a";
+    let resolveConvB;
+    let resolveHiddenB;
+    const convBPromise = new Promise((r) => { resolveConvB = r; });
+    const hiddenBPromise = new Promise((r) => { resolveHiddenB = r; });
+    const sseInstances = [];
+
+    const env = loadApp({
+      ZaloSse: {
+        createSseRecovery(cfg) {
+          const inst = {
+            url: cfg.url,
+            listeners: cfg.listeners,
+            stopped: false,
+            start() {},
+            stop() { this.stopped = true; },
+            resume() {},
+          };
+          sseInstances.push(inst);
+          return inst;
+        },
+        bindResumeEvents() {},
+      },
+      fetch: async (url) => {
+        if (url.startsWith("/api/app/status")) {
+          return { ok: true, status: 200, json: async () => ({ logged_in: true, desktop: "" }) };
+        }
+        if (url.startsWith("/api/status")) {
+          return { ok: true, status: 200, json: async () => ({ login: true, uid: statusUid }) };
+        }
+        if (url.includes("/api/conversations")) {
+          if (statusUid === "acc_b") return { ok: true, status: 200, json: async () => convBPromise };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ threads: [{ thread_id: "u_a1", thread_type: "user", name: "Bạn Của A", last_text: "Tin cũ A", last_ts: 100, count: 1 }] }),
+          };
+        }
+        if (url.includes("/api/svc/get_hidden_conversations") || url.includes("/api/hidden")) {
+          if (statusUid === "acc_b") return { ok: true, status: 200, json: async () => hiddenBPromise };
+          return { ok: true, status: 200, json: async () => ({ has_pin: false, threads: [{ thread_id: "u_a_hid", thread_type: "user" }] }) };
+        }
+        if (url.includes("/api/pins")) return { ok: true, status: 200, json: async () => ({ pins: [] }) };
+        if (url.includes("/api/svc/get_mute")) return { ok: true, status: 200, json: async () => ({ chatEntries: [], groupChatEntries: [] }) };
+        return undefined;
+      },
+    });
+    await flush(30);
+    const { hook, getEl, document } = env;
+
+    assert.equal(hook.S.uid, "acc_a");
+    assert.equal(sseInstances.length >= 1, true);
+    const sseA = sseInstances[sseInstances.length - 1];
+    assert.match(sseA.url, /account=acc_a/);
+
+    hook.S.cur = { id: "u_a1", type: "user", name: "Bạn Của A" };
+    hook.S.msgs = [{ _id: "ma1", id: "ma1", kind: "text", text: "Nội dung riêng tư của A", sender_id: "u_a1", _t: 100 }];
+    getEl("msgs").replaceChildren(document.createTextNode("Nội dung riêng tư của A"));
+    getEl("chat-name").textContent = "Bạn Của A";
+    getEl("chat-sub").textContent = "Đang hoạt động";
+    getEl("info").replaceChildren(document.createTextNode("Thông tin của A"));
+    getEl("app").dataset.pane = "chat";
+    hook.S.info = true;
+
+    statusUid = "acc_b";
+    const bootBP = hook.boot();
+    await flush(15);
+
+    assert.equal(hook.S.cur, null, "S.cur must be cleared immediately on UID switch");
+    assert.equal(hook.S.msgs.length, 0, "S.msgs must be cleared immediately on UID switch");
+    assert.equal(getEl("msgs").children.length, 0, "#msgs must be cleared immediately on UID switch");
+    assert.equal(collectText(getEl("msgs")), "", "#msgs text must be empty immediately on UID switch");
+    assert.equal(getEl("chat-name").textContent, "", "#chat-name must be cleared immediately");
+    assert.equal(getEl("chat-sub").textContent, "", "#chat-sub must be cleared immediately");
+    assert.equal(getEl("info").children.length, 0, "#info must be cleared immediately");
+    assert.equal(getEl("app").dataset.pane, "list", "#app.dataset.pane must switch back to list");
+    assert.equal(sseA.stopped, true, "Account A SSE must be stopped immediately on UID switch");
+
+    sseA.listeners.message({
+      data: JSON.stringify({
+        thread_type: "user",
+        thread_id: "u_a_hid",
+        msg: { id: "ma_hid_1", sender_id: "u_a_hid", sender_name: "Ẩn Của A", text: "Tin ẩn của A lọt sang B", time: 500 },
+      }),
+    });
+    assert.equal(hook.S.conv["user|u_a_hid"], undefined, "A's stale SSE listener must NOT add A's hidden thread to B");
+
+    resolveHiddenB({ has_pin: false, threads: [] });
+    resolveConvB({ threads: [{ thread_id: "u_b1", thread_type: "user", name: "Bạn Của B", last_text: "Chào B", last_ts: 600, count: 1 }] });
+    await bootBP;
+    await flush(15);
+
+    const listText = collectText(getEl("list"));
+    assert.match(listText, /Bạn Của B/);
+    assert.doesNotMatch(listText, /Ẩn Của A/);
+    assert.doesNotMatch(listText, /Tin ẩn của A lọt sang B/);
+    assert.equal(hook.S.conv["user|u_a_hid"], undefined);
+  });
 });
 
 describe("Feature 3: Tự xoá của Ralo đặt thời gian bất kỳ + Dải TIN NHẮN TỰ XÓA", () => {
@@ -1132,6 +1666,221 @@ describe("Feature 3: Tự xoá của Ralo đặt thời gian bất kỳ + Dải 
     assert.equal(getEl("ttl-pop").hidden, true);
     changeBtn.click();
     assert.equal(getEl("ttl-pop").hidden, false, "clicking 'Thay đổi' should open #ttl-pop");
+  });
+
+  it("sendRaw treats da_gui_nhung_chua_dat_duoc_lich (HTTP 503, sent:true) as sent without resend, and sticker/quote attach ralo_tu_xoa_sau & ralo_che_do", async () => {
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/thread/u1/send")) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({
+              ok: false,
+              sent: true,
+              status: "da_gui_nhung_chua_dat_duoc_lich",
+              error: "da_gui_nhung_chua_dat_duoc_lich",
+              warning: "Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: disk full",
+              message: { id: "m-sent-1", sender_id: "me1", text: "Tin đã gửi", time: 1700000000 },
+            }),
+          };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl, fetchCalls } = env;
+    hook.S.uid = "me1";
+    hook.S.cur = { id: "u1", type: "user", name: "An" };
+
+    const ok = await hook.sendRaw("Tin đã gửi");
+    assert.equal(ok, true, "sendRaw must return true when sent:true even on 503 schedule error");
+    assert.ok(hook.S.msgs.some((m) => m.id === "m-sent-1" || m._id === "m-sent-1"), "sent message must be rendered into S.msgs");
+    assert.match(getEl("chat-notice").textContent, /Đã gửi tin, nhưng chưa đặt được lịch/);
+    assert.match(getEl("toast").textContent, /Đã gửi tin, nhưng chưa đặt được lịch/);
+
+    hook.S.composerRaloTtl = { sau: "45s", che_do: "phia_toi" };
+    fetchCalls.length = 0;
+    await hook.api("/api/svc/send_sticker", "POST", { thread_id: "u1", type: "user", sticker_id: 1, cate_id: 1, sticker_type: 1 });
+    await hook.api("/api/svc/quote_message", "POST", { thread_id: "u1", type: "user", text: "trích dẫn" });
+    const stickerCall = fetchCalls.find((c) => c.url.includes("/api/svc/send_sticker"));
+    const quoteCall = fetchCalls.find((c) => c.url.includes("/api/svc/quote_message"));
+    assert.ok(stickerCall);
+    assert.equal(stickerCall.body.ralo_tu_xoa_sau, "45s");
+    assert.equal(stickerCall.body.ralo_che_do, "phia_toi");
+    assert.ok(quoteCall);
+    assert.equal(quoteCall.body.ralo_tu_xoa_sau, "45s");
+    assert.equal(quoteCall.body.ralo_che_do, "phia_toi");
+  });
+
+  it("SSE auto_delete_ttl handles sub-day TTL (3600000ms) and ttl=0 reset accurately", async () => {
+    let sseListeners = null;
+    const env = loadApp({
+      ZaloSse: {
+        createSseRecovery(cfg) {
+          sseListeners = cfg.listeners;
+          return { start() {}, stop() {}, resume() {} };
+        },
+        bindResumeEvents() {},
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    hook.S.uid = "me1";
+    hook.S.status = { login: true, uid: "me1" };
+    hook.S.cur = { id: "u_sse", type: "user", name: "SSE User" };
+    hook.S.conv = { "user|u_sse": { thread_id: "u_sse", thread_type: "user", name: "SSE User" } };
+    hook.connectSse();
+    assert.ok(sseListeners && typeof sseListeners.auto_delete_ttl === "function");
+
+    sseListeners.auto_delete_ttl({ data: JSON.stringify({ thread_id: "u_sse", thread_type: "user", ttl: 3600000 }) });
+    assert.equal(hook.S.cur.auto_delete_ttl, 3600000);
+    assert.equal(hook.S.zaloTtlByThread["user|u_sse"], 1);
+    assert.equal(getEl("msg-in").getAttribute("data-placeholder"), "Tin nhắn tự xóa");
+    assert.equal(getEl("msg-in").classList.contains("is-ttl-mode"), true);
+    assert.equal(hook.isThreadAutoDeleteActive(hook.S.cur), true);
+
+    sseListeners.auto_delete_ttl({ data: JSON.stringify({ thread_id: "u_sse", thread_type: "user", ttl: 0 }) });
+    assert.equal(hook.S.cur.auto_delete_ttl, 0);
+    assert.equal(hook.S.zaloTtlByThread["user|u_sse"], 0);
+    assert.notEqual(getEl("msg-in").getAttribute("data-placeholder"), "Tin nhắn tự xóa");
+    assert.equal(getEl("msg-in").classList.contains("is-ttl-mode"), false);
+    assert.equal(hook.isThreadAutoDeleteActive(hook.S.cur), false);
+  });
+
+  it("sendText on partial multi-part failure with ralo_auto_delete_error shows both send error and schedule warning and restores only remaining text", async () => {
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/thread/u1/send")) {
+          return {
+            ok: false,
+            status: 502,
+            json: async () => ({
+              error: "zalo_http_status=503",
+              partial: true,
+              sent: [{ id: "m1", text: "Đoạn 1", time: 1700000000 }],
+              sent_parts: 1,
+              parts: 2,
+              remaining: "Đoạn 2 chưa gửi",
+              ralo_auto_delete_status: "failed",
+              ralo_auto_delete_error: "disk full",
+            }),
+          };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl, document } = env;
+    hook.S.uid = "me1";
+    hook.S.cur = { id: "u1", type: "user", name: "An" };
+    const msgIn = getEl("msg-in");
+    msgIn.replaceChildren(document.createTextNode("Đoạn 1\nĐoạn 2 chưa gửi"));
+
+    await hook.sendText();
+
+    const noticeText = getEl("chat-notice").textContent;
+    const toastText = getEl("toast").textContent;
+    assert.match(noticeText, /zalo_http_status=503/);
+    assert.match(noticeText, /Chưa đặt được lịch tự xoá Ralo/);
+    assert.match(noticeText, /disk full/);
+    assert.match(toastText, /zalo_http_status=503/);
+    assert.match(toastText, /Chưa đặt được lịch tự xoá Ralo/);
+    assert.match(toastText, /disk full/);
+    assert.equal(msgIn.textContent, "Đoạn 2 chưa gửi");
+    assert.doesNotMatch(msgIn.textContent, /Đoạn 1/);
+  });
+
+  it("sendFiles keeps missing-schedule warning from separate caption when sendfile succeeds and /send returns 503 sent:true", async () => {
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/thread/u1/sendfile")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              message: { id: "f1", kind: "file", file_name: "doc.pdf", time: 1700000000 },
+            }),
+          };
+        }
+        if (url.includes("/api/thread/u1/send")) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({
+              ok: false,
+              sent: true,
+              status: "da_gui_nhung_chua_dat_duoc_lich",
+              error: "da_gui_nhung_chua_dat_duoc_lich",
+              ralo_auto_delete_error: "disk full",
+              warning: "Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: disk full",
+            }),
+          };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    hook.S.uid = "me1";
+    hook.S.cur = { id: "u1", type: "user", name: "An" };
+    const pdfFile = { name: "doc.pdf", type: "application/pdf", size: 128 };
+
+    const res = await hook.sendFiles([pdfFile], "Chú thích PDF");
+
+    assert.equal(res.ok, 1);
+    assert.equal(res.captionSent, true);
+    const noticeEl = getEl("chat-notice");
+    const toastEl = getEl("toast");
+    assert.ok(noticeEl.textContent.trim().length > 0, "#chat-notice must not be cleared");
+    assert.match(noticeEl.textContent, /Đã gửi 1 tệp\./);
+    assert.match(noticeEl.textContent, /Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: disk full/);
+    assert.match(toastEl.textContent, /Đã gửi 1 tệp\./);
+    assert.match(toastEl.textContent, /Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: disk full/);
+  });
+
+  it("Issue 6: sendSticker treats HTTP 503 with sent:true, storage_status:'failed', ralo_auto_delete_status:'scheduled' as sent with server warning instead of retry error", async () => {
+    let autoDeleteFetchCount = 0;
+    const env = loadApp({
+      fetch: async (url) => {
+        if (url.includes("/api/svc/send_sticker")) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({
+              ok: false,
+              sent: true,
+              storage_status: "failed",
+              ralo_auto_delete_status: "scheduled",
+              ralo_auto_delete: { id: 77, seconds: 60 },
+              warning: "Đã gửi nhãn dán và đã đặt lịch tự xoá Ralo, nhưng chưa lưu được vào kho: disk full",
+            }),
+          };
+        }
+        if (url.includes("/api/auto-delete")) {
+          autoDeleteFetchCount++;
+          return { ok: true, status: 200, json: async () => ({ jobs: [], rule: null }) };
+        }
+        return undefined;
+      },
+    });
+    await flush();
+    const { hook, getEl } = env;
+    hook.S.uid = "me1";
+    hook.S.cur = { id: "u1", type: "user", name: "An" };
+
+    await hook.sendSticker({ id: 101, cate_id: 2, type: 1, text: "Hi" });
+    await flush(10);
+
+    const noticeText = getEl("chat-notice").textContent;
+    const toastText = getEl("toast").textContent;
+    assert.doesNotMatch(noticeText, /Lỗi gửi nhãn dán/);
+    assert.doesNotMatch(toastText, /Lỗi gửi nhãn dán/);
+    assert.doesNotMatch(toastText, /thử gửi lại/i);
+    assert.match(noticeText, /Đã gửi nhãn dán và đã đặt lịch tự xoá Ralo, nhưng chưa lưu được vào kho: disk full/);
+    assert.match(toastText, /Đã gửi nhãn dán và đã đặt lịch tự xoá Ralo, nhưng chưa lưu được vào kho: disk full/);
+    assert.ok(autoDeleteFetchCount >= 1, "must refresh thread auto-delete when ralo_auto_delete is returned");
   });
 });
 
