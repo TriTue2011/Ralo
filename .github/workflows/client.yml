@@ -43,11 +43,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Dựng APK (ký bằng khoá debug để cài thử; bản phát hành cần khoá riêng)
+      - name: Dựng APK (có secret RALO_KS_B64/RALO_KS_PASS ⇒ bản release ký khoá riêng, cài thẳng; không có ⇒ bản debug)
         working-directory: clients/android
-        run: gradle assembleDebug --no-daemon
+        env:
+          RALO_KS_B64: ${{ secrets.RALO_KS_B64 }}
+          RALO_KS_PASS: ${{ secrets.RALO_KS_PASS }}
+        run: |
+          mkdir -p out
+          if [ -n "$RALO_KS_B64" ] && [ -n "$RALO_KS_PASS" ]; then
+            printf '%s' "$RALO_KS_B64" | base64 -d > ralo-release.jks
+            printf 'storeFile=ralo-release.jks\nstorePassword=%s\nkeyAlias=ralo\nkeyPassword=%s\n' "$RALO_KS_PASS" "$RALO_KS_PASS" > keystore.properties
+            gradle assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/*.apk out/ralo-client-android.apk
+            rm -f ralo-release.jks keystore.properties
+          else
+            gradle assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/*.apk out/ralo-client-android-debug.apk
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ralo-client-android
-          path: clients/android/app/build/outputs/apk/debug/*.apk
+          path: clients/android/out/*.apk
           retention-days: 14
