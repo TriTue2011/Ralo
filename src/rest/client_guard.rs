@@ -352,8 +352,11 @@ mod tests {
             "/api/settings/devices",
             "/api/ai/sources",
         ] {
-            let (code, _, _) = send_ua(&app, "GET", path, &cookie, browser_ua, "").await;
-            assert_eq!(code, 200, "browser GET {path}");
+            // Chỉ kiểm bộ chặn client KHÔNG chặn trình duyệt. Handler có thể tự đòi thêm điều kiện
+            // (ha_devices đòi đã đăng nhập Zalo ⇒ 401 trong fixture), việc đó không thuộc client_guard.
+            let (code, _, resp) = send_ua(&app, "GET", path, &cookie, browser_ua, "").await;
+            assert_ne!(resp, json!({"error": "client_khong_duoc_phep"}), "browser GET {path}");
+            assert!(code == 200 || code == 401, "browser GET {path}: {code} {resp}");
         }
 
         let (code, _, status) = send_ua(&app, "GET", "/api/app/status", &cookie, client_ua, "").await;

@@ -1,6 +1,8 @@
 //! Chỉ mục theo chủ đề, thẻ sản phẩm và mục lục kho phục vụ truy xuất KB kích thước lớn.
 use std::collections::{HashMap, HashSet};
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::store::fold_search_text;
 
 use super::kb::{
@@ -490,11 +492,17 @@ pub fn parse_doc_index_entry(
     let mut url: Option<String> = None;
     let mut breadcrumb_line: Option<String> = None;
 
-    for line in raw_text.lines().take(40_usize) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Nguồn:") {
-            continue;
-        }
+    let mut lines = raw_text
+        .lines()
+        .take(40_usize)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Nguồn:"))
+        .peekable();
+    let starts_with_heading = lines.peek().is_some_and(|line| line.starts_with("# "));
+    if starts_with_heading {
+        lines.next();
+    }
+    for trimmed in lines {
         if trimmed.starts_with("# ") {
             break;
         }
@@ -528,10 +536,14 @@ pub fn parse_doc_index_entry(
             if !val.is_empty() && inline_price_line.is_none() {
                 inline_price_line = Some(val.to_owned());
             }
-        } else if breadcrumb_line.is_none()
+        } else if !starts_with_heading
+            && breadcrumb_line.is_none()
             && (trimmed.contains('\u{203A}') || trimmed.contains(" > "))
         {
             breadcrumb_line = Some(trimmed.to_owned());
+        } else if starts_with_heading && !trimmed.starts_with("- ") {
+            // Với Markdown mở đầu bằng tiêu đề, chỉ đọc khối metadata ngay sau tiêu đề.
+            break;
         }
     }
 
@@ -1616,7 +1628,8 @@ pub fn retrieve_indexed(
             ensure_source_header,
         ));
     }
-    let q_tokens = tokenize_topic(query);
+    let normalized_query: String = query.nfc().collect();
+    let q_tokens = tokenize_topic(&normalized_query);
     if q_tokens.is_empty() {
         return None;
     }
@@ -1719,6 +1732,24 @@ pub fn retrieve_indexed(
 
     if filtered.is_empty() {
         let mut local = retrieve_from_local_chunks(category, query, &ctx, ensure_source_header);
+        if is_short_vague_query && q_tokens.iter().any(|(folded, raw)| folded != raw) {
+            // Điểm dò đoạn văn bỏ dấu. Cần ít nhất một từ thực sự khớp để bỏ qua mục lục.
+            local.retain(|chunk| {
+                let Some(text) = chunks_by_doc
+                    .get(&(category.id.clone(), chunk.doc_id.clone()))
+                    .and_then(|chunks| chunks.get(chunk.chunk_index))
+                else {
+                    return false;
+                };
+                let text: String = text.nfc().collect();
+                tokenize_topic(&text).iter().any(|(folded, raw)| {
+                    chunk.matched_keywords.contains(folded)
+                        && q_tokens.iter().any(|(qf, qr)| {
+                            folded == qf && (raw == qr || qr == qf || raw == folded)
+                        })
+                })
+            });
+        }
         if !local.is_empty() {
             sort_local_chunks(&mut local);
             let top_local = local[0_usize].score;
@@ -2233,6 +2264,11 @@ Kinh Bắc Smarthome › Cảm biến an ninh
         assert!(e3.card_text.is_none());
         assert_eq!(e3.price_vnd, None);
 
+        let guide = "# Hướng dẫn lắp đặt\nBước 1 > Bước 2\n\n- Tên: Ví dụ\n- Mã: VD-1";
+        let guide_entry = parse_doc_index_entry(&doc3, guide, &[]);
+        assert!(guide_entry.breadcrumb.is_empty());
+        assert!(guide_entry.card_text.is_none());
+
         assert_eq!(parse_price_vnd("150,000 - 350,000 VND"), Some(150_000_u64));
         assert_eq!(parse_price_vnd("709000.00"), Some(709_000_u64));
         assert_eq!(parse_price_vnd("199.00 USD"), None);
@@ -2426,6 +2462,10 @@ Kinh Bắc Smarthome › Cảm biến an ninh
         let r_short_miss = retrieve_indexed(&index, &cat, "tư vấn", &docs, &chunks_by_doc, true)
             .expect("short non-numeric unmatched query should return catalog");
         assert!(r_short_miss.catalog_only);
+        let r_decomposed_miss =
+            retrieve_indexed(&index, &cat, "tư va\u{0302}\u{0301}n", &docs, &chunks_by_doc, true)
+                .expect("the same query in decomposed Unicode should return catalog");
+        assert!(r_decomposed_miss.catalog_only);
 
         let r_cat_q1 =
             retrieve_indexed(&index, &cat, "có những thiết bị gì", &docs, &chunks_by_doc, true)
@@ -2457,6 +2497,17 @@ Kinh Bắc Smarthome › Cảm biến an ninh
             true,
         );
         assert!(r_unrelated.is_none());
+
+        let body_match = "Tư va\u{0302}\u{0301}n miễn phí.";
+        chunks_by_doc
+            .get_mut(&(cat.id.clone(), docs[0].id.clone()))
+            .unwrap()
+            .push(body_match.to_owned());
+        let r_short_match = retrieve_indexed(&index, &cat, "tư vấn", &docs, &chunks_by_doc, true)
+            .expect("short query with a matching body chunk should return that chunk");
+        assert!(!r_short_match.catalog_only);
+        assert_eq!(r_short_match.chunks.len(), 1);
+        assert!(r_short_match.chunks[0].text.contains(body_match));
     }
 
     #[test]
