@@ -15,7 +15,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Cập nhật Rust ổn định (cần 1.90+)
+        run: rustup update stable --no-self-update
       - name: Dựng ralo-client-win
         working-directory: clients/windows
         run: cargo build --release
