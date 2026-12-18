@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     net::SocketAddr,
     sync::{
@@ -27,9 +28,10 @@ use crate::{
             parse_grounding_check_json,
         },
         kb::{
-            AdapterRetrieveOutcome, CHUNK_MAX_CHARS, Category, CategorySourceInput,
+            AdapterRetrieveOutcome, CHUNK_MAX_CHARS, Category, CategorySourceInput, DocMeta,
             KbSourceAdapter, KbSourceConfig, KbSourceKind, KbStore, MAX_DOC_BYTES,
-            RetrieveContext, RetrievedChunk, split_chunks,
+            OnlineCategoryState, OnlinePageCache, OnlineSyncStatus, RetrieveContext,
+            RetrievedChunk, split_chunks,
         },
         mcp,
     },
@@ -39,6 +41,7 @@ use crate::{
     zalo::http::ZaloEndpoints,
 };
 use super::{
+    router_and_app_with_endpoints,
     router_with_endpoints,
     tests::{login_ok, send},
 };
@@ -1295,12 +1298,22 @@ async fn kb_pluggable_connectors_ssrf_secrets_stub_and_custom_adapter() {
         );
     }
 
-    // 6) Stub connectors return grounded == false with reason == "nguon_can_p2b"
-    for cid in [&cat_mcp_http.id, &cat_drive.id, &cat_online.id] {
+    // 6) Stub connectors (mcp & drive) return grounded == false with reason == "nguon_can_p2b";
+    // online adapter is ready and returns "khong_co_du_lieu_phu_hop" when empty.
+    for cid in [&cat_mcp_http.id, &cat_drive.id] {
         let res = kb.retrieve("bao gia dich vu", &[cid.clone()], false, 0.25_f64);
         assert!(!res.grounded);
         assert_eq!(res.reason, "nguon_can_p2b");
     }
+    assert_eq!(kb.adapter_status(KbSourceKind::Online), (true, ""));
+    let online_empty_res = kb.retrieve(
+        "bao gia dich vu",
+        &[cat_online.id.clone()],
+        false,
+        0.25_f64,
+    );
+    assert!(!online_empty_res.grounded);
+    assert_eq!(online_empty_res.reason, "khong_co_du_lieu_phu_hop");
 
     // 7) AutoReplyService::process_incoming with mcp-only scope blocks auto-send and never calls AI
     let ai_calls = Arc::new(AtomicUsize::new(0_usize));
@@ -1455,7 +1468,8 @@ async fn rest_kb_connectors_ssrf_secret_masking_and_upload_guard() {
     assert_eq!(b_create["category"]["source_type"], "online");
     assert_eq!(b_create["category"]["has_auth"], true);
     assert_eq!(b_create["category"]["auth_hint"], "…7890");
-    assert_eq!(b_create["category"]["adapter_ready"], false);
+    assert_eq!(b_create["category"]["adapter_ready"], true);
+    assert!(b_create["category"]["online_status"].is_object());
     assert!(!b_create.to_string().contains("tok-kb-secret-7890"));
     let online_id = b_create["category"]["id"].as_str().unwrap().to_owned();
 
@@ -3289,4 +3303,204 @@ async fn rest_chi_noi_dung_save_and_test_endpoint() {
         b_fail["kiem_can_cu"]["cau_khong_can_cu"],
         json!(["Miễn phí giao hàng toàn quốc"])
     );
+}
+
+#[tokio::test]
+async fn rest_kb_online_sync_and_preview_endpoints() {
+    let root = Fixture::new();
+    let fake_zalo = FakeZalo::spawn(Router::new()).await;
+    let (app, app_state) = router_and_app_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_APP_PIN", "fake-pin")])
+            .unwrap(),
+        ZaloEndpoints::loopback(fake_zalo.addr),
+    );
+    let cookie = login_ok(&app).await;
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/privacy/unlock",
+            &cookie,
+            r#"{"pin":"fake-pin"}"#
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1) Create an upload category and an online category
+    let (c_up_cat, _, b_up_cat) = send(
+        &app,
+        "POST",
+        "/api/ai/kb/categories",
+        &cookie,
+        json!({
+            "label": "Tai lieu upload",
+            "cong_khai": true,
+            "source_type": "upload",
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_up_cat, 200);
+    let upload_id = b_up_cat["category"]["id"].as_str().unwrap().to_owned();
+
+    let (c_on_cat, _, b_on_cat) = send(
+        &app,
+        "POST",
+        "/api/ai/kb/categories",
+        &cookie,
+        json!({
+            "label": "Kho online",
+            "cong_khai": true,
+            "source_type": "online",
+            "source_config": {
+                "online_url": "https://kb.example.com/help",
+                "online_auth_type": "none",
+                "online_refresh_time": "04:30"
+            },
+            "confirm": "mat-khau-gia-de-thu"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c_on_cat, 200);
+    assert_eq!(b_on_cat["category"]["adapter_ready"], true);
+    assert!(b_on_cat["category"]["online_status"].is_object());
+    let online_id = b_on_cat["category"]["id"].as_str().unwrap().to_owned();
+
+    // 2) POST .../sync on upload category -> 400 nguon_khong_ho_tro_dong_bo
+    let (c_sync_up, _, b_sync_up) = send(
+        &app,
+        "POST",
+        &format!("/api/ai/kb/categories/{upload_id}/sync"),
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_sync_up, b_sync_up),
+        (400, json!({"error": "nguon_khong_ho_tro_dong_bo"}))
+    );
+
+    // 3) POST .../sync on missing category -> 404 khong_tim_thay
+    let (c_sync_missing, _, b_sync_missing) = send(
+        &app,
+        "POST",
+        "/api/ai/kb/categories/missing-id/sync",
+        &cookie,
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_sync_missing, b_sync_missing),
+        (404, json!({"error": "khong_tim_thay"}))
+    );
+
+    // 4) POST .../sync on online category without auth -> 401; without confirm -> 403 can_xac_nhan_lai
+    let (c_noauth, _, b_noauth) = send(
+        &app,
+        "POST",
+        &format!("/api/ai/kb/categories/{online_id}/sync"),
+        "",
+        json!({"confirm": "mat-khau-gia-de-thu"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (c_noauth, b_noauth),
+        (401, json!({"error": "chua_dang_nhap_app"}))
+    );
+
+    let (c_noconf, _, b_noconf) = send(
+        &app,
+        "POST",
+        &format!("/api/ai/kb/categories/{online_id}/sync"),
+        &cookie,
+        "{}",
+    )
+    .await;
+    assert_eq!(
+        (c_noconf, b_noconf),
+        (403, json!({"error": "can_xac_nhan_lai"}))
+    );
+
+    // 5) GET .../docs?preview=1&limit=3 on empty online category -> 200 {"docs": []}
+    let (c_prev_empty, _, b_prev_empty) = send(
+        &app,
+        "GET",
+        &format!("/api/ai/kb/categories/{online_id}/docs?preview=1&limit=3"),
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!((c_prev_empty, b_prev_empty), (200, json!({ "docs": [] })));
+
+    // 6) Commit 4 online docs via KbStore and verify preview=1&limit=3 returns at most 3 docs with preview
+    let mut docs: Vec<DocMeta> = Vec::new();
+    let mut texts: HashMap<String, String> = HashMap::new();
+    let mut pages = std::collections::BTreeMap::new();
+    for idx in 1_usize..=4_usize {
+        let doc_id = format!("url-000000000000000{idx}");
+        let url = format!("https://kb.example.com/help/p{idx}");
+        let text = format!("Nguồn: {url}\n\n# Muc {idx}\nNoi dung trang {idx}.");
+        docs.push(DocMeta {
+            id: doc_id.clone(),
+            category_id: online_id.clone(),
+            filename: format!("kb-example-com-help-p{idx}.md"),
+            title: format!("Muc {idx}"),
+            size_bytes: text.len(),
+            chunk_count: 1_usize,
+            uploaded_at: 1_734_250_000_u64,
+            source_url: url.clone(),
+        });
+        pages.insert(
+            url.clone(),
+            OnlinePageCache {
+                url,
+                doc_id: doc_id.clone(),
+                etag: String::new(),
+                last_modified: String::new(),
+                updated_at: 1_734_250_000_u64,
+            },
+        );
+        texts.insert(doc_id, text);
+    }
+    let next_state = OnlineCategoryState {
+        status: OnlineSyncStatus {
+            syncing: false,
+            last_sync_at: 1_734_250_000_u64,
+            last_scheduled_date: String::new(),
+            page_count: 4_usize,
+            unchanged_count: 0_usize,
+            removed_count: 0_usize,
+            error_count: 0_usize,
+            recent_errors: Vec::new(),
+            discovery_mode: "sitemap".to_owned(),
+        },
+        pages,
+    };
+    app_state
+        .zalo
+        .autoreply
+        .kb()
+        .commit_online_sync(&online_id, docs, texts, Vec::new(), next_state)
+        .unwrap();
+
+    let (c_prev, _, b_prev) = send(
+        &app,
+        "GET",
+        &format!("/api/ai/kb/categories/{online_id}/docs?preview=1&limit=3"),
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(c_prev, 200);
+    let prev_docs = b_prev["docs"].as_array().unwrap();
+    assert_eq!(prev_docs.len(), 3_usize);
+    for (idx, item) in prev_docs.iter().enumerate() {
+        let p_str = item["preview"].as_str().unwrap();
+        assert!(p_str.contains("Nguồn: https://kb.example.com/help/"));
+        assert!(p_str.contains(&format!("# Muc {}", idx + 1_usize)));
+    }
 }

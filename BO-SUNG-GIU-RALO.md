@@ -1,0 +1,3 @@
+
+## BẮT BUỘC (chủ máy 14/12 23:00): KHÔNG làm hỏng phần Ralo có thêm so với Zalo
+Sửa cho giống app/APK nhưng mọi tính năng riêng của Ralo phải còn nguyên và chạy đúng: tự xoá của Ralo (thời gian bất kỳ), tự trả lời AI/autoreply, webhook/HA (notify, nhận cuộc gọi tự động answer_source=api, camera HA), lưu tin vĩnh viễn/kho tin, tìm kiếm, nhãn, nhật ký cuộc gọi, công cụ đăng bài, nhiều tài khoản, PC/Web song song. Trước khi xoá/đổi một nút, route hay hàm: grep nơi dùng; nếu là phần riêng Ralo thì GIỮ và đặt vào giao diện kiểu APK (menu, trang thông tin), không bỏ. KET-QUA.md phải có mục «Phần riêng Ralo đã giữ» liệt kê cái đã kiểm.

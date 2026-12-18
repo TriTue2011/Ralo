@@ -600,11 +600,13 @@
     }), el("span", {}, opts.both.label || "Đổi hình nền cho cả hai bên")) : null;
     var bothNote = (opts.both && bothDisabled && bothReason) ? el("p", { class: "wp-both-note", id: "wp-both-note" }, bothReason) : null;
     var dlg = el("div", { class: "fwd-dlg", id: "wp-dlg", role: "dialog", "aria-modal": "true", "aria-label": opts.title || "Hình nền" },
-      el("div", { class: "fwd-box wp-box" }, head, preview, tablist, body, bothRow, bothNote, msg,
+      el("div", { class: "fwd-box wp-box" }, head, preview, tablist, body,
+        // 16/12 chủ máy: chân hộp (đổi cả hai bên + thông báo + nút) dính cố định ở đáy, không trôi theo lưới.
+        el("div", { class: "wp-foot" }, bothRow, bothNote, msg,
         el("div", { class: "wp-actions" },
           el("button", { type: "button", class: "btn", id: "wp-clear", onclick: function () { commit(null); } }, opts.inheritLabel || "Bỏ hình nền"),
           el("button", { type: "button", class: "btn", id: "wp-cancel", onclick: close }, "Huỷ"),
-          el("button", { type: "button", class: "btn primary", id: "wp-save", onclick: submitDraft }, "Lưu"))));
+          el("button", { type: "button", class: "btn primary", id: "wp-save", onclick: submitDraft }, "Lưu")))))
     dlg.__close = close;
     document.body.append(dlg); document.addEventListener("keydown", onKey, true);
     drawTabs(); drawBody(); paint();

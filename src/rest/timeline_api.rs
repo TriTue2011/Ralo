@@ -48,8 +48,8 @@ use crate::mobile::{
         parse_sticker_cates, parse_sticker_items, parse_timeline_feed,
     },
     upload::{
-        MAX_TIMELINE_PHOTO_BYTES, MAX_TIMELINE_VIDEO_BYTES, upload_timeline_photo_caching,
-        upload_timeline_video_caching,
+        MAX_TIMELINE_PHOTO_BYTES, MAX_TIMELINE_VIDEO_BYTES, upload_timeline_photo,
+        upload_timeline_video,
     },
 };
 
@@ -1277,8 +1277,8 @@ pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -
                     return mobile_error_response(e);
                 }
                 let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
-                let id = match upload_timeline_photo_caching(&client, &session, &bytes, w, h, None, Some((&app.zalo.mobile, session_gen))).await {
-                    Ok(outcome) => outcome.value,
+                let id = match upload_timeline_photo(&client, &session, &bytes, w, h, None, Some((&app.zalo.mobile, session_gen))).await {
+                    Ok(id) => id,
                     Err(MobileError::SessionExpired { code, message }) => {
                         app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
                         return mobile_error_response(MobileError::SessionExpired { code, message });
@@ -1319,16 +1319,10 @@ pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -
                         return mobile_error_response(e);
                     }
                     let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
-                    let mut session = session;
                     let mut uploaded = Vec::with_capacity(measured.len());
                     for (bytes, w, h) in measured {
-                        let pid = match upload_timeline_photo_caching(&client, &session, &bytes, w, h, None, Some((&app.zalo.mobile, session_gen))).await {
-                            Ok(outcome) => {
-                                if let Some((feature, entry)) = outcome.updated_cache {
-                                    session.set_upload_target_cache(feature, entry);
-                                }
-                                outcome.value
-                            }
+                        let pid = match upload_timeline_photo(&client, &session, &bytes, w, h, None, Some((&app.zalo.mobile, session_gen))).await {
+                            Ok(pid) => pid,
                             Err(MobileError::SessionExpired { code, message }) => {
                                 app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
                                 return mobile_error_response(MobileError::SessionExpired { code, message });
@@ -1391,8 +1385,8 @@ pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -
                         return mobile_error_response(e);
                     }
                     let client = match app.zalo.mobile.http_client() { Ok(c) => c, Err(e) => return mobile_error_response(e) };
-                    let vid = match upload_timeline_video_caching(&client, &session, &bytes, &ext, w as u32, h as u32, None, Some((&app.zalo.mobile, session_gen))).await {
-                        Ok(outcome) => outcome.value,
+                    let vid = match upload_timeline_video(&client, &session, &bytes, &ext, w as u32, h as u32, None, Some((&app.zalo.mobile, session_gen))).await {
+                        Ok(vid) => vid,
                         Err(MobileError::SessionExpired { code, message }) => {
                             app.zalo.mobile.mark_session_expired_for_gen(session_gen, code, &message).await;
                             return mobile_error_response(MobileError::SessionExpired { code, message });
@@ -1501,8 +1495,8 @@ pub(super) async fn create_photo_post(State(app): State<Arc<App>>, request: Requ
         Ok(c) => c,
         Err(err) => return mobile_error_response(err),
     };
-    let photo_id = match upload_timeline_photo_caching(&client, &session, &part.data, width, height, None, Some((&app.zalo.mobile, session_gen))).await {
-        Ok(outcome) => outcome.value,
+    let photo_id = match upload_timeline_photo(&client, &session, &part.data, width, height, None, Some((&app.zalo.mobile, session_gen))).await {
+        Ok(id) => id,
         Err(MobileError::SessionExpired { code, message }) => {
             app.zalo
                 .mobile
@@ -3738,7 +3732,6 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
-            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,

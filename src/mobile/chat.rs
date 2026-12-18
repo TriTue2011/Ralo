@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crypto::{ChatElementFrame, aes_cbc_decrypt, aes_cbc_encrypt, md5_hex};
 use transport::BinaryCommand;
-use upload::{ChatUploadKind, UploadWithCache, UploadedChatMedia, upload_chat_media_caching};
+use upload::{ChatUploadKind, UploadedChatMedia, upload_chat_media};
 
 pub const CMD_LAST_SEEN_REACTION_PUSH: i16 = 137;
 
@@ -3781,10 +3781,10 @@ impl MobileRuntime {
     async fn handle_upload_result(
         &self,
         start_gen: u64,
-        res: Result<UploadWithCache<UploadedChatMedia>, MobileError>,
+        res: Result<UploadedChatMedia, MobileError>,
     ) -> Result<UploadedChatMedia, MobileError> {
         match res {
-            Ok(outcome) => Ok(outcome.value),
+            Ok(uploaded) => Ok(uploaded),
             Err(MobileError::SessionExpired { code, message }) => {
                 self.mark_session_expired_for_gen(start_gen, code, &message)
                     .await;
@@ -3841,7 +3841,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media_caching(
+                upload_chat_media(
                     &client,
                     &session,
                     data,
@@ -4004,7 +4004,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media_caching(
+                upload_chat_media(
                     &client,
                     &session,
                     data,
@@ -4113,7 +4113,7 @@ impl MobileRuntime {
         let uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media_caching(
+                upload_chat_media(
                     &client,
                     &session,
                     data,
@@ -4316,7 +4316,7 @@ impl MobileRuntime {
         let mut uploaded = self
             .handle_upload_result(
                 start_gen,
-                upload_chat_media_caching(
+                upload_chat_media(
                     &client,
                     &session,
                     data,
@@ -4347,7 +4347,7 @@ impl MobileRuntime {
             match self
                 .handle_upload_result(
                     start_gen,
-                    upload_chat_media_caching(
+                    upload_chat_media(
                         &client,
                         &session,
                         tb,
@@ -4622,7 +4622,7 @@ impl MobileRuntime {
             let uploaded = self
                 .handle_upload_result(
                     start_gen,
-                    upload_chat_media_caching(
+                    upload_chat_media(
                         &client,
                         &session,
                         data,

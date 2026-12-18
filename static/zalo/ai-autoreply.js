@@ -4,7 +4,21 @@
   "use strict";
 
   const hasOwn = (obj, k) => Boolean(obj && Object.prototype.hasOwnProperty.call(obj, k));
+  const ONLINE_ERROR_MAP = {
+    dang_dong_bo: "Kho online đang đồng bộ, vui lòng đợi.",
+    nguon_khong_ho_tro_dong_bo: "Nguồn này không hỗ trợ đồng bộ trực tuyến.",
+    can_javascript: "Trang cần JavaScript, chưa đọc được.",
+    chua_ho_tro_pdf: "Chưa hỗ trợ đọc tệp PDF.",
+    ai_than_qua_lon: "Trang vượt quá giới hạn dung lượng 5 MB.",
+    ai_het_gio: "Tải trang quá thời gian chờ.",
+    ai_chuyen_huong_bi_chan: "Chuyển hướng tới địa chỉ không hợp lệ hoặc nội bộ bị chặn.",
+  };
+
   function formatErrorText(v) {
+    const raw = String(v == null ? "" : v).trim();
+    if (raw && hasOwn(ONLINE_ERROR_MAP, raw)) {
+      return ONLINE_ERROR_MAP[raw];
+    }
     if (typeof window !== "undefined" && window.RaloErrors && typeof window.RaloErrors.text === "function") {
       return window.RaloErrors.text(v);
     }
@@ -727,11 +741,11 @@
     },
     online: {
       type: "online",
-      label: "Kho online · P2b",
-      badge: "Kho online · P2b",
-      optionLabel: "Kho online HTTP/WebDAV (P2b)",
-      pillClass: "pill muted",
-      p2b: true,
+      label: "Kho online",
+      badge: "Kho online",
+      optionLabel: "Kho online (Web / Tài liệu)",
+      pillClass: "pill",
+      p2b: false,
     },
   };
 
@@ -831,7 +845,14 @@
   };
   KB_SOURCE_ADAPTERS.mcp = makeP2bPlaceholderAdapter("mcp");
   KB_SOURCE_ADAPTERS.drive = makeP2bPlaceholderAdapter("drive");
-  KB_SOURCE_ADAPTERS.online = makeP2bPlaceholderAdapter("online");
+  KB_SOURCE_ADAPTERS.online = {
+    type: "online",
+    ready: true,
+    retrieve: function (ctxArg) {
+      const a = ctxArg || {};
+      return retrieveFromUploadCategory(a.category, a.docsMap, a.queryTokens, a.queryFolded);
+    },
+  };
 
   function registerSourceAdapter(sourceType, adapter) {
     if (typeof sourceType !== "string" || !sourceType.trim()) {
@@ -1420,6 +1441,10 @@
       if (c.online_auth_type === "header" && !String(c.online_auth_header || "").trim()) {
         return "Vui lòng nhập tên HTTP header xác thực.";
       }
+      const rt = String(c.online_refresh_time || "").trim();
+      if (rt && !/^([01]\d|2[0-3]):[0-5]\d$/.test(rt)) {
+        return "Giờ tự làm mới phải theo định dạng HH:MM (vd: 03:00).";
+      }
     }
     return "";
   }
@@ -1445,6 +1470,7 @@
         ? rawCfg.online_auth_type
         : "none",
       online_auth_header: String(rawCfg.online_auth_header || ""),
+      online_refresh_time: String(rawCfg.online_refresh_time || ""),
     };
     let draftAuthToken = "";
     let draftClearAuth = false;
@@ -1465,6 +1491,7 @@
       if (refs.online_url) draft.online_url = String(refs.online_url.value || "");
       if (refs.online_auth_type) draft.online_auth_type = String(refs.online_auth_type.value || "none");
       if (refs.online_auth_header) draft.online_auth_header = String(refs.online_auth_header.value || "");
+      if (refs.online_refresh_time) draft.online_refresh_time = String(refs.online_refresh_time.value || "");
       if (refs.auth_token) draftAuthToken = String(refs.auth_token.value || "");
       if (refs.clear_auth) draftClearAuth = Boolean(refs.clear_auth.checked);
     }
@@ -1643,6 +1670,18 @@
           refs.auth_token = authIn;
           nodes.push(makeField("Token / Secret", authIn, authId));
         }
+
+        const refreshId = isCreate ? "ai-kb-online-refresh-time" : undefined;
+        const refreshIn = h("input", {
+          id: refreshId,
+          type: "text",
+          "data-kb-field": "online_refresh_time",
+          value: draft.online_refresh_time,
+          placeholder: "03:00",
+        });
+        refreshIn.value = draft.online_refresh_time;
+        refs.online_refresh_time = refreshIn;
+        nodes.push(makeField("Giờ tự làm mới mỗi 24 giờ (HH:MM)", refreshIn, refreshId));
       }
 
       if (!isCreate && hasAuth && (sourceType === "mcp" || sourceType === "online")) {
@@ -1678,6 +1717,10 @@
           cfg.online_auth_type = draft.online_auth_type || "none";
           if (cfg.online_auth_type === "header") {
             cfg.online_auth_header = draft.online_auth_header.trim();
+          }
+          const refreshTime = draft.online_refresh_time.trim();
+          if (refreshTime) {
+            cfg.online_refresh_time = refreshTime;
           }
         }
         return {
@@ -1746,6 +1789,9 @@
         });
 
     if (!targetEl) return null;
+    if (typeof targetEl._aiKbOnlinePollStop === "function") {
+      targetEl._aiKbOnlinePollStop();
+    }
     putNodes(ctx, targetEl, h("p", { class: "inote" }, "Đang tải cấu hình tự trả lời…"));
 
     const state = {
@@ -1757,19 +1803,23 @@
     };
     let uploadBusy = false;
 
-    async function loadDocsForCategory(catId, fallbackCat) {
-      if (fallbackCat && normalizeSourceType(fallbackCat.source_type) !== "upload") {
-        state.docsByCat[catId] = [];
-        return;
+    async function fetchCategoryDocs(catId, fallbackCat) {
+      const st = fallbackCat ? normalizeSourceType(fallbackCat.source_type) : "upload";
+      if (st !== "upload" && st !== "online") {
+        return [];
       }
+      const qs = st === "online" ? "?preview=1&limit=3" : "";
       try {
-        const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(catId) + "/docs");
-        state.docsByCat[catId] = (res && Array.isArray(res.docs))
-          ? res.docs
-          : ((fallbackCat && Array.isArray(fallbackCat.docs)) ? fallbackCat.docs : []);
+        const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(catId) + "/docs" + qs);
+        if (res && Array.isArray(res.docs)) return res.docs;
+        return st === "upload" && fallbackCat && Array.isArray(fallbackCat.docs) ? fallbackCat.docs : [];
       } catch (_e) {
-        state.docsByCat[catId] = (fallbackCat && Array.isArray(fallbackCat.docs)) ? fallbackCat.docs : [];
+        return st === "upload" && fallbackCat && Array.isArray(fallbackCat.docs) ? fallbackCat.docs : [];
       }
+    }
+
+    async function loadDocsForCategory(catId, fallbackCat) {
+      state.docsByCat[catId] = await fetchCategoryDocs(catId, fallbackCat);
     }
 
     async function reloadCategoriesAndDocs() {
@@ -1781,18 +1831,7 @@
       const nextDocs = Object.create(null);
       await Promise.all(state.categories.map(async (cat) => {
         if (!cat || !cat.id) return;
-        if (normalizeSourceType(cat.source_type) !== "upload") {
-          nextDocs[cat.id] = [];
-          return;
-        }
-        try {
-          const res = await ctx.api("/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/docs");
-          nextDocs[cat.id] = (res && Array.isArray(res.docs))
-            ? res.docs
-            : (Array.isArray(cat.docs) ? cat.docs : []);
-        } catch (_e) {
-          nextDocs[cat.id] = Array.isArray(cat.docs) ? cat.docs : [];
-        }
+        nextDocs[cat.id] = await fetchCategoryDocs(cat.id, cat);
       }));
       state.docsByCat = nextDocs;
     }
@@ -3340,7 +3379,7 @@
     h("option", { value: "upload", selected: true }, "Upload cục bộ (.txt / .md)"),
     h("option", { value: "mcp" }, "MCP server (P2b)"),
     h("option", { value: "drive" }, "Google Drive (P2b)"),
-    h("option", { value: "online" }, "Kho online HTTP/WebDAV (P2b)"));
+    h("option", { value: "online" }, "Kho online (Web / Tài liệu)"));
     catSourceTypeSel.value = "upload";
 
     const sourceFieldsWrap = h("div", { id: "ai-kb-source-fields", class: "ai-kb-source-fields" });
@@ -3435,6 +3474,73 @@
 
     const kbListWrap = h("div", { id: "ai-kb-cat-list", class: "ai-src-list" });
 
+    let onlinePollTimer = null;
+    let onlinePollIterations = 0;
+    let onlinePollActive = false;
+    let onlinePollWasConnected = Boolean(targetEl.isConnected);
+
+    function stopOnlinePoll() {
+      onlinePollActive = false;
+      if (onlinePollTimer !== null) {
+        clearTimeout(onlinePollTimer);
+        onlinePollTimer = null;
+      }
+      onlinePollIterations = 0;
+    }
+    targetEl._aiKbOnlinePollStop = stopOnlinePoll;
+
+    function isPollTargetAlive() {
+      if (targetEl.isConnected) onlinePollWasConnected = true;
+      return onlinePollActive && targetEl._aiKbOnlinePollStop === stopOnlinePoll && (!onlinePollWasConnected || targetEl.isConnected);
+    }
+
+    function hasAnySyncingOnline() {
+      for (let i = 0; i < state.categories.length; i++) {
+        const c = state.categories[i];
+        if (c && normalizeSourceType(c.source_type) === "online" && c.online_status && c.online_status.syncing) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function scheduleOnlinePoll() {
+      if (onlinePollTimer !== null) return;
+      if (onlinePollIterations >= 120) {
+        stopOnlinePoll();
+        return;
+      }
+      if (targetEl.isConnected) onlinePollWasConnected = true;
+      onlinePollActive = true;
+      onlinePollTimer = setTimeout(async () => {
+        onlinePollTimer = null;
+        if (!isPollTargetAlive()) {
+          stopOnlinePoll();
+          return;
+        }
+        onlinePollIterations += 1;
+        try {
+          await reloadCategoriesAndDocs();
+          if (!isPollTargetAlive()) {
+            stopOnlinePoll();
+            return;
+          }
+          renderKbList();
+          if (hasAnySyncingOnline() && onlinePollIterations < 120) {
+            scheduleOnlinePoll();
+          } else {
+            stopOnlinePoll();
+          }
+        } catch (_err) {
+          if (isPollTargetAlive() && onlinePollIterations < 120) {
+            scheduleOnlinePoll();
+          } else {
+            stopOnlinePoll();
+          }
+        }
+      }, 3000);
+    }
+
     function buildSourceSummaryNode(cat, sourceType) {
       const cfg = (cat && cat.source_config && typeof cat.source_config === "object") ? cat.source_config : {};
       const kvRows = [];
@@ -3460,26 +3566,96 @@
       if (cat && cat.has_auth) {
         addKv("Xác thực đã lưu", "Đã lưu khoá (" + (cat.auth_hint || "…") + ")");
       }
+      if (sourceType === "online") {
+        addKv("Tự làm mới", (cfg.online_refresh_time || "03:00") + " mỗi 24 giờ");
+        const st = (cat && cat.online_status && typeof cat.online_status === "object") ? cat.online_status : {};
+        const previewDocs = (cat && cat.id && Array.isArray(state.docsByCat[cat.id]))
+          ? state.docsByCat[cat.id].slice(0, 3)
+          : [];
+        const docCount = cat && cat.doc_count != null ? cat.doc_count : previewDocs.length;
+        const pageCount = st.page_count != null ? st.page_count : docCount;
+        const errorCount = Number(st.error_count || 0);
+        const statusText = st.syncing
+          ? "Đang đồng bộ…"
+          : (st.last_sync_at ? "Đồng bộ cuối: " + formatLogTime(st.last_sync_at) : "Chưa đồng bộ");
+        const statusPillClass = st.syncing
+          ? "pill wip"
+          : (errorCount > 0 ? "pill warn" : (st.last_sync_at ? "pill ok" : "pill"));
+        const statusNode = h("div", { class: "ai-kb-online-status" },
+          h("span", { class: statusPillClass }, statusText),
+          h("span", { class: "inote" }, pageCount + " trang · " + errorCount + " lỗi"));
+
+        let errorsNode = null;
+        if (Array.isArray(st.recent_errors) && st.recent_errors.length > 0) {
+          const errSlice = st.recent_errors.slice(0, 5);
+          errorsNode = h("div", { class: "ai-kb-online-errors" },
+            h("p", { class: "inote" }, "Lỗi gần đây (" + errSlice.length + "):"),
+            errSlice.map((err) => {
+              const eObj = (err && typeof err === "object") ? err : { message: String(err || "") };
+              const errMsg = formatErrorText(eObj.message || eObj.error || eObj.code || "");
+              return h("div", { class: "ai-kb-online-error-row" },
+                eObj.url ? h("span", { class: "ai-kb-online-error-url" }, String(eObj.url)) : null,
+                h("span", { class: "ai-kb-online-error-msg" }, errMsg || "Lỗi không rõ"));
+            }));
+        }
+
+        const validPreviewDocs = previewDocs.filter((doc) => Boolean(doc && typeof doc === "object"));
+        const previewItems = validPreviewDocs.length > 0
+          ? validPreviewDocs.map((doc) => {
+              const docName = doc.filename || doc.name || doc.id || "—";
+              const docSize = doc.size_bytes != null ? doc.size_bytes : doc.size;
+              const metaText = formatBytes(docSize) + (doc.chunk_count != null ? (" · " + doc.chunk_count + " đoạn") : "");
+              return h("div", { class: "ai-kb-preview-item" },
+                h("div", { class: "ai-kb-preview-head" },
+                  h("span", { class: "ai-kb-doc-name" }, docName),
+                  h("span", { class: "inote" }, metaText)),
+                doc.source_url ? h("div", { class: "ai-kb-preview-url" }, String(doc.source_url)) : null,
+                h("pre", { class: "ai-kb-preview-md" }, doc.preview || ""));
+            })
+          : [h("p", { class: "inote" }, "Chưa có tài liệu đồng bộ. Bấm «Đồng bộ ngay» để tải nội dung.")];
+
+        const previewsNode = h("div", { class: "ai-kb-online-previews" },
+          h("div", { class: "ai-kb-preview-title" }, "Xem trước tài liệu markdown (tối đa 3):"),
+          previewItems);
+
+        return h("div", { class: "ai-kb-source-summary" },
+          kvRows,
+          statusNode,
+          errorsNode,
+          previewsNode);
+      }
       return h("div", { class: "ai-kb-source-summary" },
         kvRows,
         h("p", { class: "inote" }, "Nguồn này cần P2b để truy hồi trực tiếp (P2a chỉ lưu cấu hình & chặn tự gửi)."));
     }
 
     function renderKbList() {
-      if (!state.categories.length) {
+      const validCategories = Array.isArray(state.categories)
+        ? state.categories.filter((cat) => Boolean(cat && typeof cat === "object"))
+        : [];
+      if (!validCategories.length) {
         putNodes(ctx, kbListWrap, h("p", { class: "inote" }, "Chưa có phạm trù dữ liệu nào."));
         return;
       }
 
-      const cards = state.categories.map((cat) => {
+      const cards = validCategories.map((cat) => {
         const sourceType = normalizeSourceType(cat.source_type);
         const srcDef = hasOwn(KB_SOURCE_DEFS, sourceType) ? KB_SOURCE_DEFS[sourceType] : null;
         const isUpload = sourceType === "upload";
+        const isOnline = sourceType === "online";
         const docs = isUpload && Array.isArray(state.docsByCat[cat.id]) ? state.docsByCat[cat.id] : [];
         const docCount = cat.doc_count != null ? cat.doc_count : docs.length;
         const totalBytes = cat.total_bytes != null
           ? cat.total_bytes
           : docs.reduce((acc, d) => acc + Number((d.size_bytes != null ? d.size_bytes : d.size) || 0), 0);
+        const onlineSt = (isOnline && cat.online_status && typeof cat.online_status === "object") ? cat.online_status : {};
+        const onlineDocs = isOnline && Array.isArray(state.docsByCat[cat.id]) ? state.docsByCat[cat.id] : [];
+        const onlinePageCount = onlineSt.page_count != null
+          ? onlineSt.page_count
+          : (cat.doc_count != null ? cat.doc_count : onlineDocs.length);
+        const onlineSyncing = Boolean(onlineSt.syncing);
+        const onlineLastSyncAt = onlineSt.last_sync_at || "";
+        const onlineErrorCount = Number(onlineSt.error_count || 0);
 
         const catTitle = cat.label || cat.name || cat.id;
 
@@ -3746,6 +3922,65 @@
               }
             },
           }, "Cấu hình nguồn");
+          if (isOnline) {
+            const syncBtn = h("button", {
+              type: "button",
+              class: "btn primary sm ai-kb-sync-btn",
+              "data-kb-sync": cat.id,
+              disabled: onlineSyncing,
+              onclick: async () => {
+                syncBtn.disabled = true;
+                let keepDisabled = onlineSyncing;
+                try {
+                  const res = await runConfirm(
+                    "/api/ai/kb/categories/" + encodeURIComponent(cat.id) + "/sync",
+                    "POST",
+                    {},
+                    "Xác nhận đồng bộ kho online " + catTitle
+                  );
+                  if (!res) return;
+                  if (res.error) {
+                    if (ctx.toast) ctx.toast("Đồng bộ lỗi: " + formatErrorText(res.error), 4500);
+                    try {
+                      await reloadCategoriesAndDocs();
+                      renderKbList();
+                    } catch (_reloadErr) {}
+                    return;
+                  }
+                  const resSt = (res.status && typeof res.status === "object") ? res.status : {};
+                  const syncedPages = resSt.page_count != null ? resSt.page_count : res.page_count;
+                  const syncedErrs = Number(resSt.error_count != null ? resSt.error_count : (res.error_count || 0));
+                  const isSyncing = Boolean(res.syncing || resSt.syncing);
+                  if (isSyncing) {
+                    keepDisabled = true;
+                    onlinePollIterations = 0;
+                    scheduleOnlinePoll();
+                  } else {
+                    keepDisabled = false;
+                  }
+                  try {
+                    await reloadCategoriesAndDocs();
+                    renderKbList();
+                  } catch (_reloadErr) {}
+                  if (ctx.toast) {
+                    if (isSyncing) {
+                      ctx.toast("Đang đồng bộ kho online " + catTitle + "…");
+                    } else if (syncedPages != null) {
+                      ctx.toast("Đã đồng bộ " + catTitle + ": " + syncedPages + " trang" + (syncedErrs > 0 ? (" · " + syncedErrs + " lỗi") : ""));
+                    } else {
+                      ctx.toast("Đã đồng bộ kho online " + catTitle);
+                    }
+                  }
+                } catch (err) {
+                  if (ctx.toast) ctx.toast("Đồng bộ lỗi: " + String((err && err.message) || err || "Lỗi không rõ"), 4500);
+                } finally {
+                  syncBtn.disabled = keepDisabled;
+                }
+              },
+            }, onlineSyncing ? "Đang đồng bộ…" : "Đồng bộ ngay");
+            actionBtns.push(syncBtn);
+          }
+
           actionBtns.push(editSourceBtn);
 
           bodyNodes = [
@@ -3762,13 +3997,24 @@
           bodyNodes);
         return compactRow(root, "kb:" + cat.id, catTitle, srcDef ? srcDef.label : sourceType,
           () => cat.cong_khai ? "Công khai" : "Nội bộ",
-          () => isUpload ? docCount + " tài liệu · " + formatBytes(totalBytes) : (cat.description || "Kết nối ngoài (P2b)"));
+          () => {
+            if (isUpload) return docCount + " tài liệu · " + formatBytes(totalBytes);
+            if (isOnline) {
+              return onlinePageCount + " trang · " +
+                (onlineSyncing ? "Đang đồng bộ…" : (onlineLastSyncAt ? "Đồng bộ: " + formatLogTime(onlineLastSyncAt) : "Chưa đồng bộ")) +
+                (onlineErrorCount > 0 ? " · " + onlineErrorCount + " lỗi" : "");
+            }
+            return cat.description || "Kết nối ngoài (P2b)";
+          });
       });
 
       putNodes(ctx, kbListWrap, cards);
     }
 
     renderKbList();
+    if (hasAnySyncingOnline()) {
+      scheduleOnlinePoll();
+    }
     const catAddBtn = h("button", {
       id: "ai-kb-add", type: "button", class: "btn sm", "aria-expanded": "false",
       onclick: () => {

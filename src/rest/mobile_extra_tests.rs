@@ -1084,6 +1084,7 @@ async fn mobile_extra_http_actions_end_to_end() {
             "/cloudmedia/queue/mb/submitMediaExtInfo",
             "/api/settings/getListZaloSettings",
             "/cdn/bank-list.json",
+            "/upload-config",
             "/upload-raw",
         ]
     );
@@ -1149,12 +1150,13 @@ async fn mobile_extra_http_actions_end_to_end() {
     assert!(calls[25].3["model"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(calls[25].3["encryptParams"], true);
 
-    // upload_attachment caches upload_feature=0 -> upload_product_photo reuses cache (1 GET, 2 POST)
+    // Mỗi lần tải lên hỏi cấu hình MỚI (không dùng lại đích của tệp trước): 2 lần × (1 GET upload-config + 1 POST upload-raw)
     assert_eq!(calls[18].0, "GET");
     assert_eq!(calls[19].0, "POST");
-    assert_eq!(calls[27].0, "POST");
+    assert_eq!(calls[27].0, "GET");
+    assert_eq!(calls[28].0, "POST");
     assert_eq!(calls[19].3["raw_len"], json!(png.len()));
-    assert_eq!(calls[27].3["raw_len"], json!(png.len()));
+    assert_eq!(calls[28].3["raw_len"], json!(png.len()));
 
     drop(calls);
 
@@ -2980,16 +2982,16 @@ async fn mobile_extra_get_list_bank_apk_payload_and_malformed_errors() {
 }
 
 #[tokio::test]
-async fn upload_attachment_fresh_cache_skips_service_map_and_config_fetch() {
+async fn upload_attachment_fetches_fresh_upload_config_every_time() {
     #[derive(Clone)]
-    struct UploadCacheState {
+    struct UploadConfigState {
         base_url: Arc<Mutex<String>>,
         service_map_hits: Arc<AtomicUsize>,
         config_hits: Arc<AtomicUsize>,
         upload_hits: Arc<AtomicUsize>,
     }
 
-    let state = UploadCacheState {
+    let state = UploadConfigState {
         base_url: Arc::new(Mutex::new(String::new())),
         service_map_hits: Arc::new(AtomicUsize::new(0)),
         config_hits: Arc::new(AtomicUsize::new(0)),
@@ -2998,7 +3000,7 @@ async fn upload_attachment_fresh_cache_skips_service_map_and_config_fetch() {
 
     let fake = FakeZalo::spawn(
         Router::new()
-            .fallback(|State(st): State<UploadCacheState>, req: Request| async move {
+            .fallback(|State(st): State<UploadConfigState>, req: Request| async move {
                 let path = req.uri().path().to_owned();
                 let base_url = st.base_url.lock().unwrap().clone();
                 match path.as_str() {
@@ -3018,23 +3020,24 @@ async fn upload_attachment_fresh_cache_skips_service_map_and_config_fetch() {
                     }
                     "/upload-config" => {
                         assert_eq!(req.method().as_str(), "GET");
-                        st.config_hits.fetch_add(1, Ordering::SeqCst);
+                        let seq = st.config_hits.fetch_add(1, Ordering::SeqCst) + 1;
                         Json(json!({
                             "error_code": 0,
                             "data": {
-                                "listUrls": [format!("{base_url}/upload-raw")]
+                                "listUrls": [format!("{base_url}/upload-raw/{seq}")]
                             }
                         }))
                         .into_response()
                     }
-                    "/upload-raw" => {
+                    p if p.starts_with("/upload-raw/") => {
                         assert_eq!(req.method().as_str(), "POST");
                         st.upload_hits.fetch_add(1, Ordering::SeqCst);
+                        let seq = p.trim_start_matches("/upload-raw/");
                         Json(json!({
                             "error_code": 0,
                             "data": {
-                                "normalUrl": format!("{base_url}/cdn/cached.png"),
-                                "thumbUrl": format!("{base_url}/cdn/cached_thumb.png")
+                                "normalUrl": format!("{base_url}/cdn/file_{seq}.png"),
+                                "thumbUrl": format!("{base_url}/cdn/thumb_{seq}.png")
                             }
                         }))
                         .into_response()
@@ -3063,16 +3066,6 @@ async fn upload_attachment_fresh_cache_skips_service_map_and_config_fetch() {
     assert!(!session.service_host_lists.contains_key("upload_config"));
     assert!(session.needs_service_map_sync(now_ms));
 
-    session.set_upload_target_cache(
-        0,
-        crate::mobile::session::CachedUploadTargets {
-            list_urls: vec![format!("{base}/upload-raw")],
-            chunk_size: None,
-            fetched_at_ms: now_ms - 1_000,
-            expires_at_ms: now_ms + 3_600_000,
-        },
-    );
-
     let root = Fixture::new();
     seed_mobile_account(&root, session);
     let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
@@ -3082,64 +3075,38 @@ async fn upload_attachment_fresh_cache_skips_service_map_and_config_fetch() {
     png.extend(640_u32.to_be_bytes());
     png.extend(360_u32.to_be_bytes());
 
-    let (code, body) = upload_request(
+    let (code1, body1) = upload_request(
         &app,
         &cookie,
         "/api/svc/upload_attachment",
         &[("thread_id", "200"), ("type", "user")],
-        Some(("pic.png", "image/png", &png)),
+        Some(("pic1.png", "image/png", &png)),
     )
     .await;
 
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(body["ok"], true);
-    let items = body["data"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["normalUrl"], format!("{base}/cdn/cached.png"));
-    assert_eq!(state.upload_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(state.service_map_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(state.config_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(code1, 200, "{body1}");
+    assert_eq!(body1["ok"], true);
+    let items1 = body1["data"].as_array().unwrap();
+    assert_eq!(items1.len(), 1);
+    assert_eq!(items1[0]["normalUrl"], format!("{base}/cdn/file_1.png"));
 
-    // Ca đối chứng trên cùng fixture: cache hết hạn phải đồng bộ bảng (`uploadConfig.api_url`),
-    // gọi GET /upload-config và POST lên listUrls mới (không dùng /stale-upload).
-    let mut expired_session = sample_mobile_session(114);
-    expired_session.service_map_synced_at_ms = 0;
-    expired_session
-        .service_hosts
-        .insert("register_talk_m_s".into(), base.clone());
-    assert!(!expired_session.service_hosts.contains_key("upload_config"));
-    assert!(!expired_session.service_host_lists.contains_key("upload_config"));
-    assert!(expired_session.needs_service_map_sync(now_ms));
-    expired_session.set_upload_target_cache(
-        0,
-        crate::mobile::session::CachedUploadTargets {
-            list_urls: vec![format!("{base}/stale-upload")],
-            chunk_size: None,
-            fetched_at_ms: now_ms - 7_200_000,
-            expires_at_ms: now_ms - 1_000,
-        },
-    );
-
-    let expired_root = Fixture::new();
-    seed_mobile_account(&expired_root, expired_session);
-    let expired_app = router(expired_root.config(&[("ZALO_PC_WS", "0")]).unwrap());
-    let expired_cookie = login_ok(&expired_app).await;
-
-    let (exp_code, exp_body) = upload_request(
-        &expired_app,
-        &expired_cookie,
+    let (code2, body2) = upload_request(
+        &app,
+        &cookie,
         "/api/svc/upload_attachment",
         &[("thread_id", "200"), ("type", "user")],
-        Some(("pic.png", "image/png", &png)),
+        Some(("pic2.png", "image/png", &png)),
     )
     .await;
 
-    assert_eq!(exp_code, 200, "{exp_body}");
-    assert_eq!(exp_body["ok"], true);
-    let exp_items = exp_body["data"].as_array().unwrap();
-    assert_eq!(exp_items.len(), 1);
-    assert_eq!(exp_items[0]["normalUrl"], format!("{base}/cdn/cached.png"));
+    assert_eq!(code2, 200, "{body2}");
+    assert_eq!(body2["ok"], true);
+    let items2 = body2["data"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["normalUrl"], format!("{base}/cdn/file_2.png"));
+    assert_ne!(items2[0]["normalUrl"], items1[0]["normalUrl"]);
+
     assert_eq!(state.service_map_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(state.config_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(state.config_hits.load(Ordering::SeqCst), 2);
     assert_eq!(state.upload_hits.load(Ordering::SeqCst), 2);
 }

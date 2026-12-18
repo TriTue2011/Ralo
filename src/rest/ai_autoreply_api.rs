@@ -423,6 +423,7 @@ fn category_json(kb: &KbStore, c: &Category) -> Value {
         "auth_hint": auth_hint,
         "adapter_ready": adapter_ready,
         "adapter_note": adapter_note,
+        "online_status": if c.source_type == KbSourceKind::Online { json!(kb.online_status(&c.id).unwrap_or_default()) } else { Value::Null },
         "created_at": c.created_at,
         "updated_at": c.updated_at,
         "doc_count": doc_count,
@@ -646,16 +647,142 @@ pub(super) async fn list_docs(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Path(cat_id): Path<String>,
+    uri: Uri,
 ) -> Response {
     if !authenticated(&app, &headers) {
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
+    let q = super::receive::query(&uri);
+    let want_preview = q
+        .get("preview")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3_usize)
+        .clamp(1_usize, 20_usize);
     let svc = app.zalo.autoreply.clone();
-    match tokio::task::spawn_blocking(move || svc.kb().list_docs(&cat_id)).await {
-        Ok(Ok(docs)) => ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "docs": docs }))).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let kb = svc.kb();
+        let mut docs = kb.list_docs(&cat_id)?;
+        if !want_preview {
+            return Ok::<_, &'static str>(json!({ "docs": docs }));
+        }
+        docs.truncate(limit);
+        let preview_docs: Vec<Value> = docs
+            .into_iter()
+            .map(|d| {
+                let preview = kb
+                    .read_doc_preview(&cat_id, &d.id, 400_usize)
+                    .unwrap_or_default();
+                let mut val = serde_json::to_value(&d).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("preview".to_owned(), Value::String(preview));
+                }
+                val
+            })
+            .collect();
+        Ok(json!({ "docs": preview_docs }))
+    })
+    .await
+    {
+        Ok(Ok(payload)) => ([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response(),
         Ok(Err(code @ "khong_tim_thay")) => error(StatusCode::NOT_FOUND, code),
         Ok(Err(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+    }
+}
+
+pub(super) async fn sync_online_category(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(cat_id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match super::ai_api::read_json_object(request, true).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::ai_api::verify_confirm(&app, peer.ip(), body.get("confirm")).await {
+        return e;
+    }
+
+    let kb = app.zalo.autoreply.kb().clone();
+    let Some(cat) = kb.get_category(&cat_id) else {
+        return error(StatusCode::NOT_FOUND, "khong_tim_thay");
+    };
+    if cat.source_type != KbSourceKind::Online {
+        return error(StatusCode::BAD_REQUEST, "nguon_khong_ho_tro_dong_bo");
+    }
+
+    let ralo_port = app.zalo.ai.ralo_port();
+    if let Err(code) = crate::net_guard::validate_online_url(
+        cat.source_config.online_url.trim(),
+        ralo_port,
+        false,
+    ) {
+        return error(StatusCode::BAD_REQUEST, code);
+    }
+    if kb.online_status(&cat_id).is_some_and(|s| s.syncing) {
+        return error(StatusCode::CONFLICT, "dang_dong_bo");
+    }
+
+    let (tx, rx) =
+        tokio::sync::oneshot::channel::<Result<crate::ai::kb::OnlineSyncStatus, &'static str>>();
+    let kb_c = Arc::clone(&kb);
+    let cat_id_c = cat_id.clone();
+    tokio::spawn(async move {
+        let res = crate::ai::online_sync::sync_online_category(
+            kb_c,
+            &cat_id_c,
+            ralo_port,
+            crate::ai::online_sync::OnlineSyncOptions::production(),
+        )
+        .await;
+        let _ = tx.send(res);
+    });
+
+    match tokio::time::timeout(std::time::Duration::from_secs(15_u64), rx).await {
+        Ok(Ok(Ok(status))) => {
+            let updated_cat = kb.get_category(&cat_id);
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "syncing": false,
+                    "status": status,
+                    "category": updated_cat.as_ref().map(|c| category_json(&kb, c)),
+                })),
+            )
+                .into_response()
+        }
+        Ok(Ok(Err(code))) => match code {
+            "dang_dong_bo" => error(StatusCode::CONFLICT, code),
+            "khong_tim_thay" => error(StatusCode::NOT_FOUND, code),
+            "ai_dich_bi_chan" | "ai_url_khong_hop_le" | "nguon_khong_ho_tro_dong_bo" => {
+                error(StatusCode::BAD_REQUEST, code)
+            }
+            _ => (StatusCode::BAD_GATEWAY, Json(json!({ "error": code }))).into_response(),
+        },
+        Ok(Err(_)) => error(StatusCode::INTERNAL_SERVER_ERROR, "loi_noi_bo"),
+        Err(_elapsed) => {
+            let latest_cat = kb.get_category(&cat_id);
+            let status = kb.online_status(&cat_id).unwrap_or_default();
+            let syncing = status.syncing;
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "syncing": syncing,
+                    "status": status,
+                    "category": category_json(&kb, latest_cat.as_ref().unwrap_or(&cat)),
+                })),
+            )
+                .into_response()
+        }
     }
 }
 

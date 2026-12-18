@@ -205,7 +205,8 @@ async fn voice_rest_envelope_ttl_and_local_storage(){
     let (server,state)=fake_media(None,true,false).await;let root=Fixture::new();let session=session(json!({"poll_ctl_urls":[format!("http://{}/ctrl",server.addr)]}));
     write_private_atomic(&root.0.join("session.json"),&serde_json::to_vec(&session).unwrap()).unwrap();let app=router_with_endpoints(root.config(&[("ZALO_PC_WS","0")]).unwrap(),ZaloEndpoints::loopback(server.addr));let cookie=login_ok(&app).await;
     let result=tokio::time::timeout(Duration::from_secs(4),upload_request(&app,&cookie,"/api/thread/fake-peer/sendvoice",&[],Some(("fake.aac","audio/aac",&aac)))).await.unwrap();
-    assert_eq!(result.0,200);assert_eq!(result.1["converted_to_aac"],false);assert!(result.1["voice_url"].is_string());assert_eq!(result.1["message"]["file_url"],result.1["voice_url"]);assert!(result.1["note"].is_string());assert_eq!(result.1["message"]["kind"],"voice");assert_eq!(result.1.as_object().unwrap().len(),7);
+    assert_eq!(result.0,200);assert_eq!(result.1["converted_to_aac"],false);assert!(result.1["voice_url"].is_string());assert_eq!(result.1["message"]["file_url"],result.1["voice_url"]);assert!(result.1["note"].is_string());assert_eq!(result.1["message"]["kind"],"voice");assert_eq!(result.1.as_object().unwrap().len(),8_usize);
+    assert_eq!(result.1["ttl_ap_dung_ms"],86_400_000_u64);assert!(result.1["ttl_canh_bao"].is_null());
     assert_eq!(state.calls.lock().unwrap().last().unwrap().1["ttl"],86400000);assert_eq!(send(&app,"GET","/api/thread/fake-peer/history",&cookie,"").await.2["messages"].as_array().unwrap().len(),1);
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
 }

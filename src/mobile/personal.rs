@@ -1829,7 +1829,6 @@ mod tests {
             service_hosts,
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
-            upload_target_cache: BTreeMap::new(),
             socket_servers: Vec::new(),
             key_set_id: None,
             key_set_value: None,

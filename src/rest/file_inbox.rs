@@ -447,32 +447,40 @@ pub(super) async fn forward(State(app): State<Arc<App>>, request: Request) -> Re
         },
     };
     let name = &file.name;
-    let ttl = if explicit > 0 { explicit } else { receive.chat.conversation_ttl(&dest.id).await };
+    let (wire_ttl, effective_ttl) = send::resolve_pc_send_ttl(
+        &receive,
+        dest.kind == "group",
+        &dest.id,
+        (explicit, had_explicit_ttl),
+    )
+    .await;
     let sent = tokio::time::timeout(Duration::from_secs(120), async {
         let chat = &receive.chat;
         if matches!(mime_for_name(name), Some("image/jpeg" | "image/png" | "image/webp"))
             && matches!(image_size::format(&data), Some("jpg" | "png" | "webp")) {
             let (width,height) = image_size::image_size(&data);
             return chat.send_photo(&dest.kind, &dest.id, name, mime_for_name(name).unwrap(), &data,
-                json!({"width":width,"height":height,"ttl":ttl})).await.map(|sent| (sent,"photo"));
+                json!({"width":width,"height":height,"ttl":wire_ttl})).await.map(|sent| (sent,"photo"));
         }
         if name.rsplit_once('.').is_some_and(|(_,ext)| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "3gp")) {
             let (params,thumb) = receive.file_inbox.probe_video(data.clone()).await;
             let size = |key: &str| crate::zalo::chat::integer(&params[key]).unwrap_or(0);
-            if let Ok(sent) = chat.send_video_file(&dest.kind, &dest.id, name, &data, ttl, "", size("width"), size("height"), size("duration"), thumb.as_deref()).await {
+            if let Ok(sent) = chat.send_video_file(&dest.kind, &dest.id, name, &data, wire_ttl, "", size("width"), size("height"), size("duration"), thumb.as_deref()).await {
                 return Ok((sent,"video"));
             }
         }
-        chat.send_file(&dest.kind, &dest.id, name, &data, ttl).await.map(|sent| (sent,"file"))
+        chat.send_file(&dest.kind, &dest.id, name, &data, wire_ttl).await.map(|sent| (sent,"file"))
     }).await;
     let (sent, kind) = match sent {
         Ok(Ok(value)) => value, Ok(Err(err)) => return send::upstream_for_ttl(err, had_explicit_ttl),
         Err(_) => return error(StatusCode::BAD_GATEWAY,"het_thoi_gian_gui_tep"),
     };
     let client_id = sent.client_id;
-    if let Err(error) = send::record_with_ttl(&receive, &dest.kind, &dest.id, sent, kind, name, name, ttl).await { return error; }
-    Json(json!({"ok":true,"file_name":name,"size_bytes":data.len(),"client_id":client_id,
-        "to_thread_id":dest.id,"to_thread_type":dest.kind})).into_response()
+    if let Err(error) = send::record_with_ttl(&receive, &dest.kind, &dest.id, sent, kind, name, name, effective_ttl.applied_ms).await { return error; }
+    let mut resp = json!({"ok":true,"file_name":name,"size_bytes":data.len(),"client_id":client_id,
+        "to_thread_id":dest.id,"to_thread_type":dest.kind});
+    send::attach_effective_ttl_fields(&mut resp, effective_ttl, dest.kind == "group");
+    Json(resp).into_response()
 }
 
 #[cfg(test)]

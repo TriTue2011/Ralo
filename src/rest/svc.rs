@@ -229,19 +229,22 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         (0_u64, "auto".to_owned())
     };
     let mut had_explicit_ttl=false;
+    let mut pc_effective_ttl: Option<(send::EffectiveTtl, bool)> = None;
     if action=="send_sticker" {
         let (explicit,explicit_given)=match send::explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
         had_explicit_ttl=explicit>0;
-        let ttl=if explicit_given || explicit>0 {
-            explicit
-        } else if let Some(spec)=&entry.wire
-            && let Ok((thread,_))=service_thread(&action,&entry.thread,&body,spec.uses_thread())
+        let wire_ttl = if let Some(spec)=&entry.wire
+            && let Ok((thread, group_flag))=service_thread(&action,&entry.thread,&body,spec.uses_thread())
         {
-            receive.chat.conversation_ttl(&thread).await
+            let (wire_ttl, eff) = send::resolve_pc_send_ttl(&receive, group_flag, &thread, (explicit, explicit_given)).await;
+            pc_effective_ttl = Some((eff, group_flag));
+            wire_ttl
         } else {
-            0
+            let eff = send::effective_server_ttl(false, false, (explicit, explicit_given), 0_u64);
+            pc_effective_ttl = Some((eff, false));
+            if explicit_given || explicit > 0_u64 { explicit } else { 0_u64 }
         };
-        body["ttl"]=json!(ttl);
+        body["ttl"]=json!(wire_ttl);
     }
     let mut sent_cid: Option<u64> = None;
     let mut sent_target: Option<(&'static str, String)> = None;
@@ -270,8 +273,11 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             sent_target = Some((if kind_str == "group" { "group" } else { "user" }, thread_str));
         }
         match execute(&receive, &action, &body).await {
-            Ok((data, cid)) => {
+            Ok((data, cid, eff)) => {
                 sent_cid = cid;
+                if pc_effective_ttl.is_none() {
+                    pc_effective_ttl = eff;
+                }
                 Ok(data)
             }
             Err(e) => Err(e),
@@ -412,7 +418,13 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
                 &ralo_mode,
             )
             .await;
+            if let Some((eff, is_group)) = pc_effective_ttl {
+                send::attach_effective_ttl_fields(&mut response, eff, is_group);
+            }
             return send::send_json_response(response);
+        }
+        if let Some((eff, is_group)) = pc_effective_ttl {
+            send::attach_effective_ttl_fields(&mut response, eff, is_group);
         }
         Json(response).into_response()
     },Err(e)=>e}
@@ -571,11 +583,23 @@ fn prepare_qmsg_attach(msg_type: &str, content: &Value, property_ext: Option<&Va
     Some(Value::Object(out))
 }
 
-async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value, Option<u64>),Response>{
+async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value, Option<u64>, Option<(send::EffectiveTtl, bool)>),Response>{
     let chat=&receive.chat;let kind=send::kind(input)?;
     if action=="forward_message"{
         let dests=ids(&input["dest_thread_ids"])?;if dests.is_empty(){return Err(bad("thieu dest_thread_ids"));}
         let message=id(input,"message")?;let (ttl,had_explicit_ttl)=send::explicit_ttl(input)?;let client_id=new_client_id().to_string();
+        let is_group = kind == "group";
+        let mut first_ignored: Option<send::EffectiveTtl> = None;
+        let mut last_eff: Option<send::EffectiveTtl> = None;
+        for d in &dests {
+            let conv_ttl = chat.conversation_ttl(d).await;
+            let eff = send::effective_server_ttl(false, is_group, (ttl, had_explicit_ttl), conv_ttl);
+            if first_ignored.is_none() && eff.ignored_request_ms.is_some() {
+                first_ignored = Some(eff);
+            }
+            last_eff = Some(eff);
+        }
+        let summary_eff = first_ignored.or(last_eff).map(|eff| (eff, is_group));
         let mut info=json!({"message":message});let mut decor=Value::Null;
         if let Some(reference)=input.get("reference").filter(|v|!v.is_null()){
             if !reference.is_object(){return Err(bad("reference phai la object"));}
@@ -586,10 +610,10 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value,
         if kind=="group"{body["grids"]=json!(dests.iter().map(|d|json!({"clientId":client_id,"grid":d,"ttl":ttl})).collect::<Vec<_>>());}
         else{body["toIds"]=json!(dests.iter().map(|d|json!({"clientId":client_id,"toUid":d,"ttl":ttl})).collect::<Vec<_>>());body["imei"]=json!(chat.device());}
         let data=chat.request(true,FILES,if kind=="group"{"/api/group/mforward"}else{"/api/message/mforward"},body).await.map_err(|e|send::upstream_for_ttl(e,had_explicit_ttl))?;
-        return Ok((json!({"results":[data]}), None));
+        return Ok((json!({"results":[data]}), None, summary_eff));
     }
     let thread=id(input,"thread_id")?;
-    if action=="mark_seen"{return seen(receive,kind,&thread,ids(&input["msg_ids"])?).await.map(|v| (v, None));}
+    if action=="mark_seen"{return seen(receive,kind,&thread,ids(&input["msg_ids"])?).await.map(|v| (v, None, None));}
     let (host,path)=match (action,kind=="group"){
         ("undo_message",false)=>(CHAT,"/api/message/undo"),("undo_message",true)=>(GROUP,"/api/group/undomsg"),
         ("delete_message",false)=>(CHAT,"/api/message/delete"),("delete_message",true)=>(GROUP,"/api/group/deletemsg"),
@@ -601,6 +625,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value,
     let mut reaction_info: Option<(String, String, String)> = None;
     let mut had_explicit_ttl = false;
     let mut sent_cid: Option<u64> = None;
+    let mut pc_effective_ttl: Option<(send::EffectiveTtl, bool)> = None;
     match action {
         "undo_message"=>{
             id(input,"msg_id")?;body["msgId"]=input["msg_id"].clone();body["clientId"]=json!(new_client_id());
@@ -648,7 +673,11 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value,
                 send::explicit_ttl(&json!({"tu_xoa_sau":input.get("tu_xoa_sau").cloned().unwrap_or(Value::Null)}))?
             };
             had_explicit_ttl=explicit_flag;
-            let conv_ttl=if explicit>0{explicit}else{chat.conversation_ttl(&thread).await};if conv_ttl>0{body["ttl"]=json!(conv_ttl);}
+            let conv_ttl = chat.conversation_ttl(&thread).await;
+            let wire_ttl = if explicit > 0 { explicit } else { conv_ttl };
+            if wire_ttl > 0 { body["ttl"] = json!(wire_ttl); }
+            let eff = send::effective_server_ttl(false, kind == "group", (explicit, explicit_flag), conv_ttl);
+            pc_effective_ttl = Some((eff, kind == "group"));
         },
         "add_reaction"=>{
             let msg_id=id(input,"msg_id")?;id(input,"cli_msg_id")?;let cli=number(input,"cli_msg_id",0)?;let (rtype,icon)=reaction(input)?;
@@ -682,7 +711,7 @@ async fn execute(receive:&Arc<Receive>,action:&str,input:&Value)->Result<(Value,
         let changed=tokio::task::spawn_blocking(move ||store.change_message(&k,&t,&ids,delete)).await.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?.map_err(|_|error(StatusCode::SERVICE_UNAVAILABLE,"loi_kho_tin"))?;
         receive.ingress.events.publish_for(&receive.chat.own(),json!({"type":if delete{"delete"}else{"recall"},"thread_type":kind,"thread_id":thread,"msg_ids":changed,"at":crate::auth::now()}));
     }
-    Ok((data, sent_cid))
+    Ok((data, sent_cid, pc_effective_ttl))
 }
 
 async fn seen(receive:&Arc<Receive>,kind:&str,thread:&str,ids:Vec<String>)->Result<Value,Response>{
@@ -1247,8 +1276,8 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                 None => break 'stk Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap")),
             };
             let is_group = kind == "group";
-            let ttl = send::resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &thread, ttl_arg);
-            match app.zalo.mobile.send_sticker(is_group, tid, sticker_id, cate_id, stype, ttl).await {
+            let (wire_ttl, effective_ttl) = send::resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &thread, ttl_arg);
+            match app.zalo.mobile.send_sticker(is_group, tid, sticker_id, cate_id, stype, wire_ttl).await {
                 Ok((cid, ack)) => {
                     let mid = if ack.global_msg_id > 0 && ack.global_msg_id != cid { ack.global_msg_id.to_string() } else { String::new() };
                     let mut raw = json!({
@@ -1256,7 +1285,7 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                         "idTo": canonical, "ts": cid, "msgType": "chat.sticker",
                         "content": {"id": sticker_id, "catId": cate_id, "type": stype},
                     });
-                    if ttl > 0 { raw["ttl"] = json!(ttl); }
+                    if effective_ttl.applied_ms > 0_u64 { raw["ttl"] = json!(effective_ttl.applied_ms); }
                     let key = if is_group { "groupMsgs" } else { "msgs" };
                     let payload = json!({ key: [raw] });
                     let normalized = crate::ingress::messages(&payload, ingress.own_uid())
@@ -1331,8 +1360,10 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                                 ))
                             };
                         }
+                        send::attach_effective_ttl_fields(&mut resp, effective_ttl, is_group);
                         return (StatusCode::SERVICE_UNAVAILABLE, Json(resp)).into_response();
                     }
+                    send::attach_effective_ttl_fields(&mut resp, effective_ttl, is_group);
                     return send::send_json_response(resp);
                 }
                 Err(e) => Err(mobile_err_resp(e)),

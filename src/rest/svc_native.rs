@@ -360,7 +360,7 @@ async fn undo(receive: &Arc<Receive>, body: &Value) -> Result<Value, Response> {
         "msg_id": msg_id,
         "cli_msg_id": cli_msg_id,
     });
-    execute(receive, "undo_message", &norm).await.map(|(value, _)| value)
+    execute(receive, "undo_message", &norm).await.map(|(value, _, _)| value)
 }
 
 /// Extract raw message objects from `"messages"` or object-array `"msgs"`.

@@ -17,6 +17,10 @@ pub const MAX_CATEGORIES: usize = 32;
 pub const MAX_DOCS_PER_CATEGORY: usize = 50;
 pub const MAX_DOC_BYTES: usize = 256 * 1024;
 pub const MAX_TOTAL_KB_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ONLINE_DOCS_PER_CATEGORY: usize = 1000;
+pub const MAX_ONLINE_DOC_BYTES: usize = 512 * 1024;
+pub const MAX_ONLINE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub const ONLINE_MAX_ERRORS_KEPT: usize = 5;
 pub const CHUNK_MAX_CHARS: usize = 600;
 pub const CHUNK_OVERLAP_CHARS: usize = 80;
 pub const MAX_CHUNKS_RETURNED: usize = 4;
@@ -132,6 +136,8 @@ pub struct KbSourceConfig {
     pub online_auth_type: String,
     #[serde(default)]
     pub online_auth_header: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub online_refresh_time: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -167,6 +173,62 @@ pub struct DocMeta {
     pub size_bytes: usize,
     pub chunk_count: usize,
     pub uploaded_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OnlinePageCache {
+    pub url: String,
+    pub doc_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub etag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_modified: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OnlineSyncError {
+    pub url: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OnlineSyncStatus {
+    #[serde(default)]
+    pub syncing: bool,
+    #[serde(default)]
+    pub last_sync_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_scheduled_date: String,
+    #[serde(default)]
+    pub page_count: usize,
+    #[serde(default)]
+    pub unchanged_count: usize,
+    #[serde(default)]
+    pub removed_count: usize,
+    #[serde(default)]
+    pub error_count: usize,
+    #[serde(default)]
+    pub recent_errors: Vec<OnlineSyncError>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discovery_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OnlineCategoryState {
+    #[serde(default)]
+    pub status: OnlineSyncStatus,
+    #[serde(default)]
+    pub pages: BTreeMap<String, OnlinePageCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +349,237 @@ pub fn split_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
+fn split_overlong_line(
+    line: &str,
+    max_chars: usize,
+    overlap_chars: usize,
+    out: &mut Vec<String>,
+) {
+    let indices: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+    let total_chars = indices.len();
+    let step = max_chars.saturating_sub(overlap_chars).max(1_usize);
+    let mut char_start: usize = 0_usize;
+    while char_start < total_chars {
+        let char_end = (char_start + max_chars).min(total_chars);
+        let byte_start = indices[char_start];
+        let byte_end = if char_end < total_chars {
+            indices[char_end]
+        } else {
+            line.len()
+        };
+        let slice = line[byte_start..byte_end].trim();
+        if !slice.is_empty() {
+            out.push(slice.to_owned());
+        }
+        if char_end >= total_chars {
+            break;
+        }
+        char_start += step;
+    }
+}
+
+fn split_oversized_paragraph(para: &str, body_budget: usize, out: &mut Vec<String>) {
+    let lines: Vec<&str> = para.lines().collect();
+    let is_gfm_table = lines.len() >= 3_usize
+        && lines[0_usize].trim_start().starts_with('|')
+        && (lines[1_usize].trim_start().starts_with("| ---")
+            || lines[1_usize].trim_start().starts_with("|---"));
+    if is_gfm_table {
+        let table_hdr = format!("{}\n{}", lines[0_usize], lines[1_usize]);
+        let hdr_chars = table_hdr.chars().count();
+        let all_rows_fit = hdr_chars < body_budget
+            && lines[2_usize..]
+                .iter()
+                .all(|row| hdr_chars + 1_usize + row.chars().count() <= body_budget);
+        if all_rows_fit {
+            let mut tbl_cur = table_hdr.clone();
+            let mut tbl_chars = hdr_chars;
+            let mut has_rows = false;
+            for row in &lines[2_usize..] {
+                let row_chars = row.chars().count();
+                if tbl_chars + 1_usize + row_chars <= body_budget {
+                    tbl_cur.push('\n');
+                    tbl_cur.push_str(row);
+                    tbl_chars += 1_usize + row_chars;
+                    has_rows = true;
+                } else {
+                    if has_rows {
+                        out.push(tbl_cur);
+                    }
+                    tbl_cur = format!("{table_hdr}\n{row}");
+                    tbl_chars = hdr_chars + 1_usize + row_chars;
+                    has_rows = true;
+                }
+            }
+            if has_rows {
+                out.push(tbl_cur);
+            }
+            return;
+        }
+    }
+
+    let mut line_cur = String::new();
+    let mut line_chars_acc: usize = 0_usize;
+    for line in lines {
+        let lc = line.chars().count();
+        if lc > body_budget {
+            let trimmed = line_cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            line_cur.clear();
+            line_chars_acc = 0_usize;
+            split_overlong_line(line, body_budget, CHUNK_OVERLAP_CHARS, out);
+        } else if line_cur.is_empty() {
+            line_cur.push_str(line);
+            line_chars_acc = lc;
+        } else if line_chars_acc + 1_usize + lc <= body_budget {
+            line_cur.push('\n');
+            line_cur.push_str(line);
+            line_chars_acc += 1_usize + lc;
+        } else {
+            let trimmed = line_cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            line_cur = line.to_owned();
+            line_chars_acc = lc;
+        }
+    }
+    let tail = line_cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+}
+
+pub fn split_chunks_with_context(text: &str, title: &str, source_url: &str) -> Vec<String> {
+    let title_t = title.trim();
+    let url_t = source_url.trim();
+    let prefix = if !title_t.is_empty() && !url_t.is_empty() {
+        format!("# {title_t}\nNguồn: {url_t}\n\n")
+    } else if !title_t.is_empty() {
+        format!("# {title_t}\n\n")
+    } else if !url_t.is_empty() {
+        format!("Nguồn: {url_t}\n\n")
+    } else {
+        String::new()
+    };
+    if prefix.is_empty() {
+        return split_chunks(text);
+    }
+
+    let body_budget: usize = CHUNK_MAX_CHARS
+        .saturating_sub(prefix.chars().count())
+        .max(320_usize);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines_iter = normalized
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .peekable();
+    if lines_iter
+        .peek()
+        .is_some_and(|first_line| first_line.trim_start().starts_with("Nguồn:"))
+    {
+        lines_iter.next();
+        while lines_iter
+            .peek()
+            .is_some_and(|next_line| next_line.trim().is_empty())
+        {
+            lines_iter.next();
+        }
+    }
+
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for line in lines_iter {
+        if line.trim().is_empty() {
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                paragraphs.push(trimmed.to_owned());
+            }
+            buf.clear();
+            continue;
+        }
+        if is_markdown_heading(line) {
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                paragraphs.push(trimmed.to_owned());
+            }
+            buf.clear();
+            buf.push_str(line.trim());
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(line);
+    }
+    let tail = buf.trim();
+    if !tail.is_empty() {
+        paragraphs.push(tail.to_owned());
+    }
+
+    if !title_t.is_empty() && !paragraphs.is_empty() {
+        let dup_heading = format!("# {title_t}");
+        if paragraphs[0_usize] == dup_heading {
+            paragraphs.remove(0_usize);
+        } else if let Some(rest) = paragraphs[0_usize].strip_prefix(&dup_heading)
+            && let Some(after_nl) = rest.strip_prefix('\n')
+        {
+            let trimmed_rest = after_nl.trim();
+            if trimmed_rest.is_empty() {
+                paragraphs.remove(0_usize);
+            } else {
+                paragraphs[0_usize] = trimmed_rest.to_owned();
+            }
+        }
+    }
+
+    let mut body_chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars: usize = 0_usize;
+
+    for para in paragraphs {
+        let para_chars = para.chars().count();
+        if para_chars > body_budget {
+            if !cur.is_empty() {
+                body_chunks.push(cur.clone());
+                cur.clear();
+                cur_chars = 0_usize;
+            }
+            split_oversized_paragraph(&para, body_budget, &mut body_chunks);
+        } else if cur.is_empty() {
+            cur = para;
+            cur_chars = para_chars;
+        } else if cur_chars + 2_usize + para_chars <= body_budget {
+            cur.push_str("\n\n");
+            cur.push_str(&para);
+            cur_chars += 2_usize + para_chars;
+        } else {
+            body_chunks.push(cur);
+            cur = para;
+            cur_chars = para_chars;
+        }
+    }
+    if !cur.is_empty() {
+        body_chunks.push(cur);
+    }
+
+    if body_chunks.is_empty() {
+        let trimmed_prefix = prefix.trim();
+        if trimmed_prefix.is_empty() {
+            return Vec::new();
+        }
+        return vec![trimmed_prefix.to_owned()];
+    }
+
+    body_chunks
+        .into_iter()
+        .map(|chunk| format!("{prefix}{chunk}").trim().to_owned())
+        .filter(|chunk| !chunk.is_empty())
+        .collect()
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let base: String = raw
         .rsplit(['/', '\\'])
@@ -349,6 +642,117 @@ pub trait KbSourceAdapter: Send + Sync {
     ) -> AdapterRetrieveOutcome;
 }
 
+fn retrieve_from_local_chunks(
+    category: &Category,
+    query: &str,
+    ctx: &RetrieveContext<'_>,
+    ensure_source_header: bool,
+) -> Vec<RetrievedChunk> {
+    let query_tokens_raw = tokenize(query);
+    let mut seen_qt: HashSet<String> = HashSet::new();
+    let mut query_tokens: Vec<String> = Vec::new();
+    for tok in &query_tokens_raw {
+        if seen_qt.insert(tok.clone()) {
+            query_tokens.push(tok.clone());
+        }
+    }
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    let query_token_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let query_bigrams: Vec<(&str, &str)> = query_tokens_raw
+        .windows(2)
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+
+    let label_tokens: HashSet<String> = tokenize(&category.label).into_iter().collect();
+    let cat_label_matches = query_tokens
+        .iter()
+        .filter(|qt| label_tokens.contains(qt.as_str()))
+        .count();
+    let label_bonus = if cat_label_matches > 0 { 0.10_f64 } else { 0.0_f64 };
+
+    let mut cat_chunks: Vec<RetrievedChunk> = Vec::new();
+    for doc in ctx.docs {
+        let doc_chunks = ctx
+            .chunks_by_doc
+            .get(&(category.id.clone(), doc.id.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (chunk_idx, chunk_text) in doc_chunks.iter().enumerate() {
+            let chunk_tokens = tokenize(chunk_text);
+            if chunk_tokens.is_empty() {
+                continue;
+            }
+            let mut matched_set: HashSet<&str> = HashSet::new();
+            let mut matched_occurrences: usize = 0;
+            for ct in &chunk_tokens {
+                if query_token_set.contains(ct.as_str()) {
+                    matched_occurrences += 1;
+                    matched_set.insert(ct.as_str());
+                }
+            }
+            let matched_unique = matched_set.len();
+            if matched_unique == 0 {
+                continue;
+            }
+            let matched_keywords: Vec<String> = query_tokens
+                .iter()
+                .filter(|qt| matched_set.contains(qt.as_str()))
+                .cloned()
+                .collect();
+            let max_matched_token_len = matched_keywords
+                .iter()
+                .map(|k| k.chars().count())
+                .max()
+                .unwrap_or(0);
+            let coverage = (matched_unique as f64) / (query_tokens.len() as f64);
+
+            let eligible = matched_unique >= 1
+                && (query_tokens.len() == 1
+                    || matched_unique >= 2
+                    || (matched_unique == 1
+                        && max_matched_token_len >= 4
+                        && coverage >= 0.34_f64));
+            if !eligible {
+                continue;
+            }
+
+            let matched_bigram = !query_bigrams.is_empty()
+                && chunk_tokens.windows(2).any(|w| {
+                    query_bigrams
+                        .iter()
+                        .any(|&(b0, b1)| w[0] == b0 && w[1] == b1)
+                });
+            let bigram_bonus = if matched_bigram { 0.15_f64 } else { 0.0_f64 };
+            let density = ((matched_occurrences as f64).min(6.0_f64)) / 6.0_f64;
+            let score = (coverage * 0.70_f64 + density * 0.15_f64 + bigram_bonus + label_bonus)
+                .min(1.0_f64);
+
+            let text = if ensure_source_header
+                && !doc.source_url.is_empty()
+                && !chunk_text.contains("Nguồn: ")
+            {
+                format!("Nguồn: {}\n{}", doc.source_url, chunk_text)
+            } else {
+                chunk_text.clone()
+            };
+
+            cat_chunks.push(RetrievedChunk {
+                category_id: category.id.clone(),
+                category_label: category.label.clone(),
+                doc_id: doc.id.clone(),
+                filename: doc.filename.clone(),
+                chunk_index: chunk_idx,
+                text,
+                score,
+                matched_keywords,
+            });
+        }
+    }
+    cat_chunks
+}
+
 pub struct UploadAdapter;
 
 impl KbSourceAdapter for UploadAdapter {
@@ -362,100 +766,32 @@ impl KbSourceAdapter for UploadAdapter {
         query: &str,
         ctx: &RetrieveContext<'_>,
     ) -> AdapterRetrieveOutcome {
-        let query_tokens_raw = tokenize(query);
-        let mut seen_qt: HashSet<String> = HashSet::new();
-        let mut query_tokens: Vec<String> = Vec::new();
-        for tok in &query_tokens_raw {
-            if seen_qt.insert(tok.clone()) {
-                query_tokens.push(tok.clone());
-            }
-        }
-        if query_tokens.is_empty() {
-            return AdapterRetrieveOutcome::Chunks(Vec::new());
-        }
-        let query_token_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
-        let query_bigrams: Vec<(&str, &str)> = query_tokens_raw
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
+        AdapterRetrieveOutcome::Chunks(retrieve_from_local_chunks(category, query, ctx, false))
+    }
+}
 
-        let label_tokens: HashSet<String> = tokenize(&category.label).into_iter().collect();
-        let cat_label_matches = query_tokens
-            .iter()
-            .filter(|qt| label_tokens.contains(qt.as_str()))
-            .count();
-        let label_bonus = if cat_label_matches > 0 { 0.10_f64 } else { 0.0_f64 };
+pub struct OnlineAdapter;
 
-        let mut cat_chunks: Vec<RetrievedChunk> = Vec::new();
-        for doc in ctx.docs {
-            let doc_chunks = ctx
-                .chunks_by_doc
-                .get(&(category.id.clone(), doc.id.clone()))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for (chunk_idx, chunk_text) in doc_chunks.iter().enumerate() {
-                let chunk_tokens = tokenize(chunk_text);
-                if chunk_tokens.is_empty() {
-                    continue;
-                }
-                let mut matched_set: HashSet<&str> = HashSet::new();
-                let mut matched_occurrences: usize = 0;
-                for ct in &chunk_tokens {
-                    if query_token_set.contains(ct.as_str()) {
-                        matched_occurrences += 1;
-                        matched_set.insert(ct.as_str());
-                    }
-                }
-                let matched_unique = matched_set.len();
-                if matched_unique == 0 {
-                    continue;
-                }
-                let matched_keywords: Vec<String> = query_tokens
-                    .iter()
-                    .filter(|qt| matched_set.contains(qt.as_str()))
-                    .cloned()
-                    .collect();
-                let max_matched_token_len = matched_keywords
-                    .iter()
-                    .map(|k| k.chars().count())
-                    .max()
-                    .unwrap_or(0);
-                let coverage = (matched_unique as f64) / (query_tokens.len() as f64);
+impl KbSourceAdapter for OnlineAdapter {
+    fn kind(&self) -> KbSourceKind {
+        KbSourceKind::Online
+    }
 
-                let eligible = matched_unique >= 1
-                    && (query_tokens.len() == 1
-                        || matched_unique >= 2
-                        || (matched_unique == 1
-                            && max_matched_token_len >= 4
-                            && coverage >= 0.34_f64));
-                if !eligible {
-                    continue;
-                }
+    fn is_ready(&self) -> bool {
+        true
+    }
 
-                let matched_bigram = !query_bigrams.is_empty()
-                    && chunk_tokens.windows(2).any(|w| {
-                        query_bigrams
-                            .iter()
-                            .any(|&(b0, b1)| w[0] == b0 && w[1] == b1)
-                    });
-                let bigram_bonus = if matched_bigram { 0.15_f64 } else { 0.0_f64 };
-                let density = ((matched_occurrences as f64).min(6.0_f64)) / 6.0_f64;
-                let score = (coverage * 0.70_f64 + density * 0.15_f64 + bigram_bonus + label_bonus)
-                    .min(1.0_f64);
+    fn status_note(&self) -> &'static str {
+        ""
+    }
 
-                cat_chunks.push(RetrievedChunk {
-                    category_id: category.id.clone(),
-                    category_label: category.label.clone(),
-                    doc_id: doc.id.clone(),
-                    filename: doc.filename.clone(),
-                    chunk_index: chunk_idx,
-                    text: chunk_text.clone(),
-                    score,
-                    matched_keywords,
-                });
-            }
-        }
-        AdapterRetrieveOutcome::Chunks(cat_chunks)
+    fn retrieve(
+        &self,
+        category: &Category,
+        query: &str,
+        ctx: &RetrieveContext<'_>,
+    ) -> AdapterRetrieveOutcome {
+        AdapterRetrieveOutcome::Chunks(retrieve_from_local_chunks(category, query, ctx, true))
     }
 }
 
@@ -476,13 +812,6 @@ impl StubConnectorAdapter {
         Self {
             kind: KbSourceKind::Drive,
             message: "Ket noi Google Drive can module dong bo o ban P2b.",
-        }
-    }
-
-    pub fn online() -> Self {
-        Self {
-            kind: KbSourceKind::Online,
-            message: "Ket noi nguon truc tuyen can module dong bo o ban P2b.",
         }
     }
 }
@@ -634,7 +963,7 @@ pub fn validate_source_config(
             if raw_url.is_empty() || has_control_chars(raw_url) {
                 return Err("ai_url_khong_hop_le");
             }
-            net_guard::validate_ai_url(raw_url, ralo_port)?;
+            net_guard::validate_online_url(raw_url, ralo_port, false)?;
             let clean_url = raw_url.trim_end_matches('/').to_owned();
 
             let auth_type_raw = cfg.online_auth_type.trim().to_ascii_lowercase();
@@ -661,10 +990,16 @@ pub fn validate_source_config(
                 String::new()
             };
 
+            let refresh_time = cfg.online_refresh_time.trim();
+            if !refresh_time.is_empty() && !crate::backup::valid_hhmm(refresh_time) {
+                return Err("cau_hinh_nguon_khong_hop_le");
+            }
+
             *cfg = KbSourceConfig {
                 online_url: clean_url,
                 online_auth_type: auth_type,
                 online_auth_header: auth_header,
+                online_refresh_time: refresh_time.to_owned(),
                 ..KbSourceConfig::default()
             };
             Ok(())
@@ -678,11 +1013,32 @@ struct KbState {
     chunks: HashMap<(String, String), Vec<String>>,
     secrets: BTreeMap<String, String>,
     adapters: HashMap<KbSourceKind, Arc<dyn KbSourceAdapter>>,
+    online_states: HashMap<String, OnlineCategoryState>,
 }
 
 pub struct KbStore {
     kb_dir: PathBuf,
     state: Mutex<KbState>,
+    syncing_cats: Mutex<HashSet<String>>,
+}
+
+pub struct OnlineSyncGuard {
+    store: Arc<KbStore>,
+    cat_id: String,
+}
+
+impl Drop for OnlineSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut syncing) = self.store.syncing_cats.lock() {
+            syncing.remove(&self.cat_id);
+        }
+        if let Ok(mut guard) = self.store.state.lock()
+            && let Some(st) = guard.online_states.get_mut(&self.cat_id)
+            && st.status.syncing
+        {
+            st.status.syncing = false;
+        }
+    }
 }
 
 impl KbStore {
@@ -692,6 +1048,7 @@ impl KbStore {
         let secrets = load_secrets(&kb_dir.join("secrets.json"));
         let mut docs: HashMap<String, Vec<DocMeta>> = HashMap::new();
         let mut chunks: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut online_states: HashMap<String, OnlineCategoryState> = HashMap::new();
         for cat in &categories {
             if !valid_category_id(&cat.id) {
                 continue;
@@ -704,8 +1061,24 @@ impl KbStore {
                 }
                 let txt_path = cat_dir.join(format!("{}.txt", d.id));
                 if let Ok(raw) = fs::read_to_string(&txt_path) {
-                    chunks.insert((cat.id.clone(), d.id.clone()), split_chunks(&raw));
+                    let doc_chunks = if cat.source_type == KbSourceKind::Online
+                        || !d.source_url.is_empty()
+                        || !d.title.is_empty()
+                    {
+                        split_chunks_with_context(&raw, &d.title, &d.source_url)
+                    } else {
+                        split_chunks(&raw)
+                    };
+                    chunks.insert((cat.id.clone(), d.id.clone()), doc_chunks);
                 }
+            }
+            if cat.source_type == KbSourceKind::Online {
+                let mut st = load_online_state(&cat_dir.join("online_state.json"));
+                st.status.syncing = false;
+                if st.status.page_count == 0 && !cat_docs.is_empty() {
+                    st.status.page_count = cat_docs.len();
+                }
+                online_states.insert(cat.id.clone(), st);
             }
             docs.insert(cat.id.clone(), cat_docs);
         }
@@ -713,7 +1086,7 @@ impl KbStore {
         adapters.insert(KbSourceKind::Upload, Arc::new(UploadAdapter));
         adapters.insert(KbSourceKind::Mcp, Arc::new(StubConnectorAdapter::mcp()));
         adapters.insert(KbSourceKind::Drive, Arc::new(StubConnectorAdapter::drive()));
-        adapters.insert(KbSourceKind::Online, Arc::new(StubConnectorAdapter::online()));
+        adapters.insert(KbSourceKind::Online, Arc::new(OnlineAdapter));
         Self {
             kb_dir,
             state: Mutex::new(KbState {
@@ -722,7 +1095,9 @@ impl KbStore {
                 chunks,
                 secrets,
                 adapters,
+                online_states,
             }),
+            syncing_cats: Mutex::new(HashSet::new()),
         }
     }
 
@@ -922,6 +1297,11 @@ impl KbStore {
         if secrets_changed {
             guard.secrets = next_secrets;
         }
+        if source_type == KbSourceKind::Online {
+            guard
+                .online_states
+                .insert(id.clone(), OnlineCategoryState::default());
+        }
         guard.docs.insert(id, Vec::new());
         Ok(cat)
     }
@@ -1048,6 +1428,11 @@ impl KbStore {
         if secrets_changed {
             guard.secrets = next_secrets;
         }
+        if updated.source_type == KbSourceKind::Online {
+            guard.online_states.entry(id.to_owned()).or_default();
+        } else {
+            guard.online_states.remove(id);
+        }
         Ok(updated)
     }
 
@@ -1079,6 +1464,9 @@ impl KbStore {
         }
         guard.docs.remove(id);
         guard.chunks.retain(|(cid, _), _| cid != id);
+        guard.online_states.remove(id);
+        drop(guard);
+        self.syncing_cats.lock().unwrap().remove(id);
         let _ = fs::remove_dir_all(self.kb_dir.join(id));
         Ok(())
     }
@@ -1131,8 +1519,10 @@ impl KbStore {
             return Err("nguon_khong_ho_tro_tai_len");
         }
         let total_bytes: usize = guard
-            .docs
-            .values()
+            .categories
+            .iter()
+            .filter(|c| c.source_type == KbSourceKind::Upload)
+            .filter_map(|c| guard.docs.get(&c.id))
             .flat_map(|v| v.iter())
             .map(|d| d.size_bytes)
             .sum();
@@ -1170,6 +1560,8 @@ impl KbStore {
             size_bytes: bytes.len(),
             chunk_count: doc_chunks.len(),
             uploaded_at: auth::now() as u64,
+            source_url: String::new(),
+            title: String::new(),
         };
 
         let cat_dir = self.kb_dir.join(cat_id);
@@ -1353,6 +1745,250 @@ impl KbStore {
             reason: if grounded { "ok" } else { "do_tin_cay_thap" },
         }
     }
+
+    pub fn kb_dir(&self) -> &Path {
+        &self.kb_dir
+    }
+
+    pub fn get_secret(&self, cat_id: &str) -> Option<String> {
+        if !valid_category_id(cat_id) {
+            return None;
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .secrets
+            .get(cat_id)
+            .filter(|s| !s.is_empty())
+            .cloned()
+    }
+
+    pub fn online_status(&self, cat_id: &str) -> Option<OnlineSyncStatus> {
+        if !valid_category_id(cat_id) {
+            return None;
+        }
+        let guard = self.state.lock().unwrap();
+        let cat = guard.categories.iter().find(|c| c.id == cat_id)?;
+        if cat.source_type != KbSourceKind::Online {
+            return None;
+        }
+        Some(
+            guard
+                .online_states
+                .get(cat_id)
+                .map(|s| s.status.clone())
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn online_state_snapshot(&self, cat_id: &str) -> OnlineCategoryState {
+        if !valid_category_id(cat_id) {
+            return OnlineCategoryState::default();
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .online_states
+            .get(cat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn online_total_bytes_excluding(&self, exclude_cat_id: &str) -> usize {
+        let guard = self.state.lock().unwrap();
+        guard
+            .categories
+            .iter()
+            .filter(|c| c.source_type == KbSourceKind::Online && c.id != exclude_cat_id)
+            .filter_map(|c| guard.docs.get(&c.id))
+            .flat_map(|docs| docs.iter())
+            .map(|d| d.size_bytes)
+            .sum()
+    }
+
+    pub fn try_begin_online_sync(
+        self: &Arc<Self>,
+        cat_id: &str,
+    ) -> Result<OnlineSyncGuard, &'static str> {
+        if !valid_category_id(cat_id) {
+            return Err("khong_tim_thay");
+        }
+        let mut guard = self.state.lock().unwrap();
+        let Some(cat) = guard.categories.iter().find(|c| c.id == cat_id) else {
+            return Err("khong_tim_thay");
+        };
+        if cat.source_type != KbSourceKind::Online {
+            return Err("nguon_khong_ho_tro_dong_bo");
+        }
+        {
+            let mut syncing = self.syncing_cats.lock().unwrap();
+            if !syncing.insert(cat_id.to_owned()) {
+                return Err("dang_dong_bo");
+            }
+        }
+        let st = guard.online_states.entry(cat_id.to_owned()).or_default();
+        st.status.syncing = true;
+        Ok(OnlineSyncGuard {
+            store: Arc::clone(self),
+            cat_id: cat_id.to_owned(),
+        })
+    }
+
+    pub fn update_online_progress(&self, cat_id: &str, page_count: usize, error_count: usize) {
+        if !valid_category_id(cat_id) {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        if let Some(st) = guard.online_states.get_mut(cat_id) {
+            st.status.page_count = page_count;
+            st.status.error_count = error_count;
+        }
+    }
+
+    pub fn commit_online_sync(
+        &self,
+        cat_id: &str,
+        docs: Vec<DocMeta>,
+        updated_texts: HashMap<String, String>,
+        removed_doc_ids: Vec<String>,
+        mut next_state: OnlineCategoryState,
+    ) -> Result<OnlineSyncStatus, &'static str> {
+        if !valid_category_id(cat_id) {
+            return Err("khong_tim_thay");
+        }
+        next_state.status.syncing = false;
+        next_state
+            .status
+            .recent_errors
+            .truncate(ONLINE_MAX_ERRORS_KEPT);
+
+        let doc_meta_by_id: HashMap<&str, &DocMeta> =
+            docs.iter().map(|d| (d.id.as_str(), d)).collect();
+        let mut new_chunks: HashMap<String, Vec<String>> = HashMap::with_capacity(updated_texts.len());
+        for (doc_id, text) in &updated_texts {
+            if !valid_doc_id(doc_id) {
+                return Err("khong_luu_duoc_kb");
+            }
+            let (doc_title, doc_url) = doc_meta_by_id
+                .get(doc_id.as_str())
+                .map_or(("", ""), |d| (d.title.as_str(), d.source_url.as_str()));
+            new_chunks.insert(
+                doc_id.clone(),
+                split_chunks_with_context(text, doc_title, doc_url),
+            );
+        }
+
+        {
+            let guard = self.state.lock().unwrap();
+            let Some(cat) = guard.categories.iter().find(|c| c.id == cat_id) else {
+                return Err("khong_tim_thay");
+            };
+            if cat.source_type != KbSourceKind::Online {
+                return Err("khong_tim_thay");
+            }
+        }
+
+        let cat_dir = self.kb_dir.join(cat_id);
+        private_dir(&self.kb_dir).map_err(|_| "khong_luu_duoc_kb")?;
+        private_dir(&cat_dir).map_err(|_| "khong_luu_duoc_kb")?;
+
+        for (doc_id, text) in &updated_texts {
+            write_private_atomic(&cat_dir.join(format!("{doc_id}.txt")), text.as_bytes())
+                .map_err(|_| "khong_luu_duoc_kb")?;
+        }
+        let docs_bytes = serde_json::to_vec_pretty(&docs).map_err(|_| "khong_luu_duoc_kb")?;
+        let state_bytes =
+            serde_json::to_vec_pretty(&next_state).map_err(|_| "khong_luu_duoc_kb")?;
+
+        let mut guard = self.state.lock().unwrap();
+        let Some(cat) = guard.categories.iter().find(|c| c.id == cat_id) else {
+            return Err("khong_tim_thay");
+        };
+        if cat.source_type != KbSourceKind::Online {
+            return Err("khong_tim_thay");
+        }
+
+        write_private_atomic(&cat_dir.join("docs.json"), &docs_bytes)
+            .map_err(|_| "khong_luu_duoc_kb")?;
+        write_private_atomic(&cat_dir.join("online_state.json"), &state_bytes)
+            .map_err(|_| "khong_luu_duoc_kb")?;
+
+        for rem_id in &removed_doc_ids {
+            if valid_doc_id(rem_id) {
+                let _ = fs::remove_file(cat_dir.join(format!("{rem_id}.txt")));
+            }
+        }
+
+        let keep_ids: HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
+        guard
+            .chunks
+            .retain(|(cid, did), _| cid != cat_id || keep_ids.contains(did));
+        for rem_id in &removed_doc_ids {
+            guard.chunks.remove(&(cat_id.to_owned(), rem_id.clone()));
+        }
+        for (doc_id, ch) in new_chunks {
+            if keep_ids.contains(&doc_id) {
+                guard.chunks.insert((cat_id.to_owned(), doc_id), ch);
+            }
+        }
+        guard.docs.insert(cat_id.to_owned(), docs);
+        let ret_status = next_state.status.clone();
+        guard.online_states.insert(cat_id.to_owned(), next_state);
+        Ok(ret_status)
+    }
+
+    pub fn fail_online_sync(&self, cat_id: &str, err_entry: OnlineSyncError) -> OnlineSyncStatus {
+        if !valid_category_id(cat_id) {
+            return OnlineSyncStatus::default();
+        }
+        let mut guard = self.state.lock().unwrap();
+        let is_online = guard
+            .categories
+            .iter()
+            .any(|c| c.id == cat_id && c.source_type == KbSourceKind::Online);
+        if !is_online {
+            return OnlineSyncStatus::default();
+        }
+        let next_state = {
+            let st = guard.online_states.entry(cat_id.to_owned()).or_default();
+            st.status.syncing = false;
+            st.status.error_count = st.status.error_count.saturating_add(1);
+            st.status.recent_errors.insert(0, err_entry);
+            st.status.recent_errors.truncate(ONLINE_MAX_ERRORS_KEPT);
+            st.clone()
+        };
+        let cat_dir = self.kb_dir.join(cat_id);
+        if private_dir(&self.kb_dir).is_ok()
+            && private_dir(&cat_dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&next_state)
+        {
+            let _ = write_private_atomic(&cat_dir.join("online_state.json"), &bytes);
+        }
+        next_state.status
+    }
+
+    pub fn read_doc_preview(&self, cat_id: &str, doc_id: &str, max_chars: usize) -> Option<String> {
+        if !valid_category_id(cat_id) || !valid_doc_id(doc_id) {
+            return None;
+        }
+        let path = self.kb_dir.join(cat_id).join(format!("{doc_id}.txt"));
+        let raw = fs::read_to_string(path).ok()?;
+        let mut indices = raw.char_indices();
+        if let Some((byte_idx, _)) = indices.nth(max_chars) {
+            let mut out = raw[..byte_idx].to_owned();
+            out.push('…');
+            Some(out)
+        } else {
+            Some(raw)
+        }
+    }
+}
+
+fn load_online_state(path: &Path) -> OnlineCategoryState {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<OnlineCategoryState>(&b).ok())
+        .unwrap_or_default()
 }
 
 fn load_categories(path: &Path) -> Vec<Category> {
@@ -1375,4 +2011,69 @@ fn load_secrets(path: &Path) -> BTreeMap<String, String> {
         .and_then(|b| serde_json::from_slice::<KbSecretsFile>(&b).ok())
         .map(|f| f.keys)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_chunks_with_context_empty_prefix_delegates_to_split_chunks() {
+        let text = "# Tieu de\n\nDoan van 1.\n\nDoan van 2.";
+        assert_eq!(split_chunks_with_context(text, "   ", ""), split_chunks(text));
+    }
+
+    #[test]
+    fn split_chunks_with_context_strips_leading_source_and_duplicate_title() {
+        let title = "Máy lọc nước ABC";
+        let url = "https://shop.example.com/may-loc-nuoc";
+        let text = "Nguồn: https://shop.example.com/may-loc-nuoc\n\n# Máy lọc nước ABC\n\nMô tả chi tiết sản phẩm.";
+        let chunks = split_chunks_with_context(text, title, url);
+        assert_eq!(chunks.len(), 1_usize);
+        assert_eq!(
+            chunks[0_usize],
+            "# Máy lọc nước ABC\nNguồn: https://shop.example.com/may-loc-nuoc\n\nMô tả chi tiết sản phẩm."
+        );
+    }
+
+    #[test]
+    fn split_chunks_with_context_preserves_gfm_table_headers_and_context() {
+        let title = "Bảng giá dịch vụ";
+        let url = "https://example.com/bang-gia";
+        let mut table = String::from("| Gói | Giá | Ghi chú |\n| --- | --- | --- |\n");
+        for i in 1_usize..=25_usize {
+            table.push_str(&format!(
+                "| Gói dịch vụ số {i:02} | {i}00.000đ | Bảo hành 12 tháng tận nơi |\n"
+            ));
+        }
+        let chunks = split_chunks_with_context(&table, title, url);
+        assert!(chunks.len() >= 2_usize, "expected table to split into multiple chunks");
+        for chunk in &chunks {
+            assert!(chunk.starts_with("# Bảng giá dịch vụ\nNguồn: https://example.com/bang-gia\n\n"));
+            assert!(chunk.contains("| Gói | Giá | Ghi chú |\n| --- | --- | --- |"));
+        }
+    }
+
+    #[test]
+    fn split_chunks_with_context_overlong_utf8_line_splits_safely() {
+        let long_line = "Tiếng Việt có dấu rất dài ".repeat(40_usize);
+        let chunks = split_chunks_with_context(&long_line, "Sản phẩm", "https://example.com/sp");
+        assert!(chunks.len() >= 2_usize);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("# Sản phẩm\nNguồn: https://example.com/sp\n\n"));
+        }
+    }
+
+    #[test]
+    fn split_chunks_with_context_empty_body_returns_prefix() {
+        let chunks = split_chunks_with_context(
+            "Nguồn: https://example.com/empty\n\n",
+            "Trang trống",
+            "https://example.com/empty",
+        );
+        assert_eq!(
+            chunks,
+            vec!["# Trang trống\nNguồn: https://example.com/empty".to_owned()]
+        );
+    }
 }

@@ -2574,48 +2574,6 @@ impl MobileRuntime {
         }
     }
 
-    pub async fn persist_upload_target_cache(
-        &self,
-        expected_gen: u64,
-        upload_feature: u8,
-        entry: crate::mobile::session::CachedUploadTargets,
-    ) {
-        let _store_guard = self.inner.store_lock.lock().await;
-        let updated_at = now_ms();
-        let snapshot = {
-            let core = self.inner.core.lock().unwrap();
-            if core.session_gen != expected_gen || core.reconnect_stopped {
-                return;
-            }
-            let Some(ref s) = core.file.session else {
-                return;
-            };
-            if s.is_expired() {
-                return;
-            }
-            let mut snap_sess = s.clone();
-            snap_sess.set_upload_target_cache(upload_feature, entry.clone());
-            let mut snap = core.file.clone();
-            snap.session = Some(snap_sess);
-            snap.updated_at_ms = updated_at;
-            snap
-        };
-        if let Err(err) = self.inner.store.save_async(&snapshot).await {
-            eprintln!("[upload-cache] lưu cache listUrls thất bại: {err}");
-            return;
-        }
-        let mut core = self.inner.core.lock().unwrap();
-        if core.session_gen != expected_gen || core.reconnect_stopped {
-            return;
-        }
-        if let Some(ref mut s) = core.file.session {
-            if !s.is_expired() {
-                s.set_upload_target_cache(upload_feature, entry);
-                core.file.updated_at_ms = updated_at;
-            }
-        }
-    }
-
     pub async fn fetch_remote_settings(&self, keys_lv0: &[&str]) -> Result<Value, MobileError> {
         let (session_gen, session) = self
             .session_with_gen()
@@ -4567,7 +4525,6 @@ mod tests {
             service_hosts: BTreeMap::new(),
             service_host_lists: BTreeMap::new(),
             service_map_synced_at_ms: 0,
-            upload_target_cache: BTreeMap::new(),
             socket_servers: vec![],
             key_set_id: None,
             key_set_value: None,
@@ -4718,7 +4675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_key_set_preserves_concurrent_upload_target_cache() {
+    async fn refresh_key_set_preserves_concurrent_service_map_update() {
         let root = Fixture::new();
         let dev = MobileDeviceIdentity::generate_new().unwrap();
         let zcid = dev.zcid.clone();
@@ -4790,26 +4747,41 @@ mod tests {
         });
 
         arrived.notified().await;
-        let entry = crate::mobile::session::CachedUploadTargets {
-            list_urls: vec![
-                "https://a-photo-stal-30.zdn.vn/upload".into(),
-                "https://a-photo-stal-15.zdn.vn/upload".into(),
-            ],
-            chunk_size: Some(2 * 1024 * 1024),
-            fetched_at_ms: 1_700_000_000_000,
-            expires_at_ms: 1_700_086_400_000,
-        };
-        rt.persist_upload_target_cache(expected_gen, 1, entry.clone())
-            .await;
+        {
+            let _store_guard = rt.inner.store_lock.lock().await;
+            let mut incoming = BTreeMap::new();
+            incoming.insert(
+                "upload_config".to_owned(),
+                vec!["https://a-photo-stal-30.zdn.vn/upload-config".to_owned()],
+            );
+            let mut core = rt.inner.core.lock().unwrap();
+            core.file
+                .session
+                .as_mut()
+                .unwrap()
+                .apply_service_map(incoming, 1_700_000_000_500);
+            let snap = core.file.clone();
+            drop(core);
+            rt.inner.store.save_async(&snap).await.unwrap();
+        }
         release.notify_one();
 
         let ret = refresh_task.await.unwrap().unwrap();
         assert_eq!(ret.key_set_id.as_deref(), Some("ks_refreshed_123456"));
-        assert_eq!(ret.get_upload_target_cache(1), Some(&entry));
+        assert_eq!(
+            ret.service_hosts.get("upload_config").map(String::as_str),
+            Some("https://a-photo-stal-30.zdn.vn/upload-config")
+        );
 
         let mem_sess = rt.session_with_gen().unwrap().1;
         assert_eq!(mem_sess.key_set_id.as_deref(), Some("ks_refreshed_123456"));
-        assert_eq!(mem_sess.get_upload_target_cache(1), Some(&entry));
+        assert_eq!(
+            mem_sess
+                .service_hosts
+                .get("upload_config")
+                .map(String::as_str),
+            Some("https://a-photo-stal-30.zdn.vn/upload-config")
+        );
 
         let persisted = MobileSessionStore::new(&root.0)
             .load()
@@ -4817,7 +4789,13 @@ mod tests {
             .session
             .unwrap();
         assert_eq!(persisted.key_set_id.as_deref(), Some("ks_refreshed_123456"));
-        assert_eq!(persisted.get_upload_target_cache(1), Some(&entry));
+        assert_eq!(
+            persisted
+                .service_hosts
+                .get("upload_config")
+                .map(String::as_str),
+            Some("https://a-photo-stal-30.zdn.vn/upload-config")
+        );
 
         srv_task.abort();
     }
@@ -6828,47 +6806,6 @@ mod tests {
         assert!(rt.session_with_gen().is_none());
 
         srv.abort();
-    }
-
-    #[tokio::test]
-    async fn persist_upload_target_cache_survives_store_reload() {
-        let root = Fixture::new();
-        let events = Arc::new(crate::events::EventHub::default());
-        let rt = MobileRuntime::new(root.0.clone(), root.0.join("proxy.json"), events, None);
-        let dev = MobileDeviceIdentity::generate_new().unwrap();
-        let session = test_session(100, &dev.zcid);
-
-        rt.persist_login_step(
-            rt.current_gen(),
-            dev,
-            &LoginOutcome::Authenticated { session },
-            None,
-            false,
-        )
-        .await
-        .unwrap();
-
-        let (session_gen, _) = rt.session_with_gen().unwrap();
-        let entry = crate::mobile::session::CachedUploadTargets {
-            list_urls: vec![
-                "https://a-photo-stal-30.zdn.vn/upload".into(),
-                "https://a-photo-stal-15.zdn.vn/upload".into(),
-            ],
-            chunk_size: Some(2 * 1024 * 1024),
-            fetched_at_ms: 1_700_000_000_000,
-            expires_at_ms: 1_700_086_400_000,
-        };
-        rt.persist_upload_target_cache(session_gen, 0, entry.clone()).await;
-
-        let (_, mem_sess) = rt.session_with_gen().unwrap();
-        assert_eq!(mem_sess.get_upload_target_cache(0), Some(&entry));
-
-        let reloaded = MobileSessionStore::new(&root.0)
-            .load()
-            .unwrap()
-            .session
-            .unwrap();
-        assert_eq!(reloaded.get_upload_target_cache(0), Some(&entry));
     }
 
     #[tokio::test]

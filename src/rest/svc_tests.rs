@@ -30,7 +30,20 @@ async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
         ]{
             let mut input=input;input["type"]=json!(kind);input["thread_id"]=json!("g-raw-id");
             let result=send(&app,"POST",&format!("/api/svc/{action}"),&cookie,input.to_string()).await;
-            assert_eq!(result.0,200,"{action}");assert_eq!(result.2["ok"],true);assert_eq!(result.2["action"],action);assert_eq!(result.2.as_object().unwrap().len(),3);
+            assert_eq!(result.0,200,"{action}");assert_eq!(result.2["ok"],true);assert_eq!(result.2["action"],action);
+            if action == "quote_message" {
+                let expected_len = if kind == "group" { 6 } else { 4 };
+                assert_eq!(result.2.as_object().unwrap().len(), expected_len, "{kind}: {}", result.2);
+                assert_eq!(result.2["ttl_ap_dung_ms"], 0);
+                if kind == "group" {
+                    assert_eq!(result.2["ttl_canh_bao"]["ly_do"], "nhom");
+                    assert_eq!(result.2["ttl_canh_bao"]["xin_ms"], 86_400_000);
+                    assert_eq!(result.2["ttl_canh_bao"]["ap_dung_ms"], 0);
+                    assert!(result.2["warning"].as_str().is_some_and(|w| !w.is_empty()));
+                }
+            } else {
+                assert_eq!(result.2.as_object().unwrap().len(),3);
+            }
             let calls=state.calls.lock().unwrap();let (method,path,body)=calls.last().unwrap();assert_eq!(method,"POST");assert_eq!(path,&format!("/api/{}/{suffix}",if kind=="group"{"group"}else{"message"}));
             if action=="undo_message"{assert!(body["clientId"].is_u64());assert_eq!(body["cliMsgIdUndo"],123);assert_eq!(body.get("imei").is_some(),kind=="group");}
             if action=="delete_message"{assert_eq!(body["msgs"][0],json!({"cliMsgId":"123","globalMsgId":"fake-mid","ownerId":"fake-sender","destId":"g-raw-id"}));}

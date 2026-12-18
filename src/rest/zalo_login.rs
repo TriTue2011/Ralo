@@ -110,6 +110,7 @@ pub(super) struct AccountRuntime {
     mobile_call_init: Mutex<()>,
     mobile_deletion_task: Mutex<Option<(u64, JoinHandle<()>)>>,
     mobile_backup_task: Mutex<Option<(u64, JoinHandle<()>)>>,
+    kb_online_sync_task: Mutex<Option<JoinHandle<()>>>,
     autoreply_worker: Mutex<Option<ActiveAutoreplyWorker>>,
     pub(super) dir: std::path::PathBuf,
     pub(super) devices: Arc<crate::calls::devices::Devices>,
@@ -268,6 +269,7 @@ impl AccountRuntime {
             mobile_call_init: Mutex::new(()),
             mobile_deletion_task: Mutex::new(None),
             mobile_backup_task: Mutex::new(None),
+            kb_online_sync_task: Mutex::new(None),
             autoreply_worker: Mutex::new(None),
             dir: dir.into(),
             devices: Arc::new(crate::calls::devices::Devices::open_mode(dir, config.personal_mode)),
@@ -798,6 +800,36 @@ impl AccountRuntime {
             .unwrap()
             .replace((expected_gen, handle))
         {
+            prev.abort();
+        }
+    }
+
+    pub(super) fn start_kb_online_sync_worker(&self) {
+        if cfg!(test) || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        {
+            let guard = self.kb_online_sync_task.lock().unwrap();
+            if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+                return;
+            }
+        }
+        let autoreply = Arc::clone(&self.autoreply);
+        let ai = Arc::clone(&self.ai);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(120_u64)).await;
+            loop {
+                crate::ai::online_sync::run_scheduled_online_syncs(
+                    Arc::clone(autoreply.kb()),
+                    ai.ralo_port(),
+                    crate::auth::now() as u64,
+                    crate::ai::online_sync::ONLINE_DEFAULT_TZ_OFFSET_MIN,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(60_u64)).await;
+            }
+        });
+        if let Some(prev) = self.kb_online_sync_task.lock().unwrap().replace(handle) {
             prev.abort();
         }
     }

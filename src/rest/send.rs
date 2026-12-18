@@ -60,6 +60,149 @@ pub(super) fn explicit_ttl_given(body:&Value)->Result<(u64,bool),Response> {
     let given=["tu_xoa_sau","ttl"].iter().any(|k|body.get(*k).is_some_and(|v|!v.is_null() && v.as_str().is_none_or(|s|!s.trim().is_empty())));
     Ok((ms,given))
 }
+
+/// Hạn tự xoá (TTL) mà máy chủ thực sự áp lên tin vừa gửi, dùng để ghi kho tin và trả phản hồi.
+///
+/// Bảng quy tắc đo thực tế:
+/// - Phiên điện thoại + chat 1-1 (`via_phone && !is_group`): máy chủ giữ đúng hạn riêng nếu người
+///   gọi có nêu (`requested.1 == true`, kể cả `0` để không tự xoá); không nêu thì kế thừa
+///   `conversation_ttl`. `ignored_request_ms = None`.
+/// - Phiên điện thoại + nhóm (`via_phone && is_group`): máy chủ luôn áp `conversation_ttl` của
+///   nhóm (nhóm tắt => 0; nhóm bật 1 ngày => 86_400_000). Nếu `requested.0 > 0 && requested.0 != conversation_ttl`
+///   thì `ignored_request_ms = Some(requested.0)`, ngược lại `None`.
+/// - Phiên PC/Web (`!via_phone`), cả nhóm lẫn chat 1-1: máy chủ luôn áp `conversation_ttl` của
+///   hội thoại tương ứng (không biết => 0); `ignored_request_ms` giống nhánh nhóm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EffectiveTtl {
+    pub(crate) applied_ms: u64,
+    pub(crate) ignored_request_ms: Option<u64>,
+}
+
+pub(crate) fn effective_server_ttl(
+    via_phone: bool,
+    is_group: bool,
+    requested: (u64, bool),
+    conversation_ttl: u64,
+) -> EffectiveTtl {
+    let (requested_ms, requested_given) = requested;
+    if via_phone && !is_group {
+        let applied_ms = if requested_given || requested_ms > 0_u64 {
+            requested_ms
+        } else {
+            conversation_ttl
+        };
+        EffectiveTtl {
+            applied_ms,
+            ignored_request_ms: None,
+        }
+    } else {
+        let ignored_request_ms = if requested_ms > 0_u64 && requested_ms != conversation_ttl {
+            Some(requested_ms)
+        } else {
+            None
+        };
+        EffectiveTtl {
+            applied_ms: conversation_ttl,
+            ignored_request_ms,
+        }
+    }
+}
+
+pub(in crate::rest) fn append_warning(resp: &mut Value, extra: &str) {
+    let trimmed = extra.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let merged = match resp
+        .get("warning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => format!("{existing} {trimmed}"),
+        None => trimmed.to_owned(),
+    };
+    resp["warning"] = json!(merged);
+}
+
+fn effective_ttl_warning_text(xin_ms: u64, ap_dung_ms: u64, is_group: bool) -> String {
+    if is_group {
+        if ap_dung_ms == 0_u64 {
+            format!(
+                "Máy chủ không áp hạn tự xoá riêng cho tin nhóm (đã xin {xin_ms} ms); tin giữ theo hạn nhóm hiện tại (không tự xoá)."
+            )
+        } else {
+            format!(
+                "Máy chủ không áp hạn tự xoá riêng cho tin nhóm (đã xin {xin_ms} ms); tin giữ theo hạn nhóm hiện tại ({ap_dung_ms} ms)."
+            )
+        }
+    } else if ap_dung_ms == 0_u64 {
+        format!(
+            "Máy chủ không áp hạn tự xoá riêng khi gửi từ phiên máy tính (đã xin {xin_ms} ms); tin giữ theo hạn hội thoại hiện tại (không tự xoá)."
+        )
+    } else {
+        format!(
+            "Máy chủ không áp hạn tự xoá riêng khi gửi từ phiên máy tính (đã xin {xin_ms} ms); tin giữ theo hạn hội thoại hiện tại ({ap_dung_ms} ms)."
+        )
+    }
+}
+
+pub(in crate::rest) fn attach_effective_ttl_fields(
+    resp: &mut Value,
+    effective: EffectiveTtl,
+    is_group: bool,
+) {
+    resp["ttl_ap_dung_ms"] = json!(effective.applied_ms);
+    if let Some(xin_ms) = effective.ignored_request_ms {
+        let ly_do = if is_group { "nhom" } else { "may_tinh" };
+        resp["ttl_canh_bao"] = json!({
+            "xin_ms": xin_ms,
+            "ap_dung_ms": effective.applied_ms,
+            "ly_do": ly_do,
+        });
+        append_warning(
+            resp,
+            &effective_ttl_warning_text(xin_ms, effective.applied_ms, is_group),
+        );
+    }
+}
+
+pub(in crate::rest) fn attach_mobile_svc_ttl_envelope_fields(
+    data: &mut Value,
+    effective: EffectiveTtl,
+    is_group: bool,
+) {
+    data["__ttl_ap_dung_ms"] = json!(effective.applied_ms);
+    if let Some(xin_ms) = effective.ignored_request_ms {
+        let ly_do = if is_group { "nhom" } else { "may_tinh" };
+        data["__ttl_canh_bao"] = json!({
+            "xin_ms": xin_ms,
+            "ap_dung_ms": effective.applied_ms,
+            "ly_do": ly_do,
+        });
+        data["__ttl_warning"] = json!(effective_ttl_warning_text(
+            xin_ms,
+            effective.applied_ms,
+            is_group,
+        ));
+    }
+}
+
+pub(in crate::rest) async fn resolve_pc_send_ttl(
+    receive: &Arc<Receive>,
+    is_group: bool,
+    thread_id: &str,
+    explicit: (u64, bool),
+) -> (u64, EffectiveTtl) {
+    let conv_ttl = receive.chat.conversation_ttl(thread_id).await;
+    let wire_ttl = if explicit.1 || explicit.0 > 0_u64 {
+        explicit.0
+    } else {
+        conv_ttl
+    };
+    let effective = effective_server_ttl(false, is_group, explicit, conv_ttl);
+    (wire_ttl, effective)
+}
 pub(super) const RALO_SCHEDULE_FAILED_CODE: &str = "da_gui_nhung_chua_dat_duoc_lich";
 pub(super) const STORAGE_FAILED_CODE: &str = "da_gui_nhung_khong_luu_duoc_tin";
 
@@ -120,7 +263,11 @@ pub(super) fn finalize_send_storage_and_schedule(
 enum SingleSendNotice {
     None,
     Inline(String),
-    Followup { now_secs: i64, ttl: u64 },
+    Followup {
+        now_secs: i64,
+        wire_ttl: u64,
+        applied_ttl: u64,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,6 +280,7 @@ async fn finalize_single_send(
     store_err: Option<String>,
     ralo_at: Option<f64>,
     ralo_mode: &str,
+    effective_ttl: EffectiveTtl,
     notice: SingleSendNotice,
 ) -> Response {
     let valid_at = ralo_at.filter(|at| at.is_finite() && *at > 0.0_f64);
@@ -154,6 +302,7 @@ async fn finalize_single_send(
         if has_ralo { 1_u64 } else { 0_u64 },
         schedule_err.as_deref(),
     );
+    attach_effective_ttl_fields(&mut value, effective_ttl, kind == "group");
     match notice {
         SingleSendNotice::None => {}
         SingleSendNotice::Inline(line) => {
@@ -163,7 +312,11 @@ async fn finalize_single_send(
                 "job": Value::Null,
             });
         }
-        SingleSendNotice::Followup { now_secs, ttl } => {
+        SingleSendNotice::Followup {
+            now_secs,
+            wire_ttl,
+            applied_ttl,
+        } => {
             if schedule_err.is_none()
                 && let Some(at) = valid_at
             {
@@ -173,7 +326,8 @@ async fn finalize_single_send(
                     receive,
                     kind,
                     thread_id,
-                    ttl,
+                    wire_ttl,
+                    applied_ttl,
                     at,
                     ralo_mode,
                     note_text,
@@ -542,14 +696,15 @@ async fn send_pc_delete_time_note(
     receive: &Arc<Receive>,
     kind: &str,
     thread_id: &str,
-    ttl: u64,
+    wire_ttl: u64,
+    applied_ttl: u64,
     ralo_at: f64,
     ralo_mode: &str,
     note_text: String,
 ) -> Value {
     let outcome = receive
         .chat
-        .send_text(kind, thread_id, &note_text, ttl, Vec::new(), None)
+        .send_text(kind, thread_id, &note_text, wire_ttl, Vec::new(), None)
         .await;
     if let Some(err) = outcome.error {
         eprintln!("[ralo_bao_gio_xoa] loi gui tin bao (PC) thread={thread_id}: {err}");
@@ -578,7 +733,7 @@ async fn send_pc_delete_time_note(
         &part.text,
         "",
         0_u64,
-        ttl,
+        applied_ttl,
         None,
         &[],
     )
@@ -626,7 +781,8 @@ async fn send_mobile_delete_time_note(
     kind: &str,
     canonical: &str,
     to: i64,
-    ttl: u64,
+    wire_ttl: u64,
+    applied_ttl: u64,
     ralo_at: f64,
     ralo_mode: &str,
     note_text: String,
@@ -634,12 +790,12 @@ async fn send_mobile_delete_time_note(
     let result = if kind == "group" {
         app.zalo
             .mobile
-            .send_text_group_ext(to, &note_text, &[], ttl, None, None)
+            .send_text_group_ext(to, &note_text, &[], wire_ttl, None, None)
             .await
     } else {
         app.zalo
             .mobile
-            .send_text_1to1_ext(to, &note_text, None, ttl, None)
+            .send_text_1to1_ext(to, &note_text, None, wire_ttl, None)
             .await
     };
     match result {
@@ -659,8 +815,8 @@ async fn send_mobile_delete_time_note(
                 "msgType": "webchat",
                 "content": &note_text,
             });
-            if ttl > 0_u64 {
-                raw["ttl"] = json!(ttl);
+            if applied_ttl > 0_u64 {
+                raw["ttl"] = json!(applied_ttl);
             }
             let fallback_id = if !mid.is_empty() {
                 json!(mid)
@@ -828,12 +984,10 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
         Err(e) => return e,
     };
     let had_explicit_ttl = explicit > 0;
-    let ttl = if ttl_explicit || explicit > 0 {
-        explicit
-    } else {
-        receive.chat.conversation_ttl(&id).await
-    };   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
-    let mentions = if kind == "group" {
+    let is_group = kind == "group";
+    let (wire_ttl, effective_ttl) =
+        resolve_pc_send_ttl(&receive, is_group, &id, (explicit, ttl_explicit)).await;
+    let mentions = if is_group {
         match chat::mentions(&message, &body["mentions"]) {
             Ok(v) => v,
             Err(e) => return bad(e),
@@ -853,7 +1007,7 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     if message.encode_utf16().count() > chat::SEND_TEXT_MAX_CHARS {
         return bad("tin_vuot_150000_ky_tu");
     }
-    let outcome=receive.chat.send_text(kind,&id,&message,ttl,mentions,styles).await;
+    let outcome=receive.chat.send_text(kind,&id,&message,wire_ttl,mentions,styles).await;
     let total=outcome.total;
     let sent_count=outcome.sent.len();
     // Tin dài chia nhiều đoạn: lưu từng đoạn vào kho (mỗi đoạn một mã tin riêng);
@@ -863,7 +1017,7 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
     let mut storage_err:Option<String>=None;
     let mut schedule_err:Option<String>=None;
     for part in outcome.sent {
-        let (mut value, st_err) = record_full_outcome(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,ttl,None,&part.mentions).await;
+        let (mut value, st_err) = record_full_outcome(&receive,kind,&id,part.sent,"text",&part.text,"",recall_after,effective_ttl.applied_ms,None,&part.mentions).await;
         if storage_err.is_none() {
             storage_err = st_err;
         }
@@ -900,6 +1054,7 @@ pub(super) async fn send(State(app):State<Arc<App>>,Path(id):Path<String>,reques
                     ralo.seconds,
                     schedule_err.as_deref(),
                 );
+                attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
                 send_json_response(value)
             },
             None=>bad("message rong"),
@@ -944,7 +1099,9 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
     };
     let (explicit,ttl_explicit)=match explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
     let had_explicit_ttl=explicit>0;
-    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let is_group = kind == "group";
+    let (wire_ttl, effective_ttl) =
+        resolve_pc_send_ttl(&receive, is_group, &id, (explicit, ttl_explicit)).await;
     let raw_message = text(&body, "message").unwrap();
     let raw_desc = text(&body, "desc").unwrap();
     let has_message = !raw_message.trim().is_empty();
@@ -965,11 +1122,12 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
         } else {
             notice = SingleSendNotice::Followup {
                 now_secs: ralo_now as i64,
-                ttl,
+                wire_ttl,
+                applied_ttl: effective_ttl.applied_ms,
             };
         }
     }
-    match receive.chat.send_link(kind, &id, &link_body, ttl).await {
+    match receive.chat.send_link(kind, &id, &link_body, wire_ttl).await {
         Ok(sent) => {
             let effective_msg = link_body["message"].as_str().unwrap_or("");
             let (value, store_err) = record_full_outcome(
@@ -981,7 +1139,7 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
                 if effective_msg.is_empty() { link } else { effective_msg },
                 "",
                 recall_after,
-                ttl,
+                effective_ttl.applied_ms,
                 None,
                 &[],
             )
@@ -995,6 +1153,7 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
                 store_err,
                 ralo_at,
                 &ralo.mode,
+                effective_ttl,
                 notice,
             )
             .await
@@ -1025,23 +1184,26 @@ pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>
     };
     let (explicit,ttl_explicit)=match explicit_ttl_given(&body){Ok(v)=>v,Err(e)=>return e};
     let had_explicit_ttl=explicit>0;
-    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};   // hội thoại bật «tin tự xoá»: MỌI loại tin mang ttl của nó (chủ máy 27/11)
+    let is_group = kind == "group";
+    let (wire_ttl, effective_ttl) =
+        resolve_pc_send_ttl(&receive, is_group, &id, (explicit, ttl_explicit)).await;
     let name=text(&body,"name").unwrap().trim();
     let avatar=text(&body,"avatar").unwrap().trim();
     let qr=text(&body,"qr_code_url").unwrap().trim();
     let oa=text(&body,"oa_short_link").unwrap().trim();
     let g_contact=text(&body,"g_contact_id").unwrap().trim();
-    match receive.chat.send_contact(kind,&id,contact_id,qr,oa,if g_contact.is_empty(){None}else{Some(g_contact)},ttl).await {
+    match receive.chat.send_contact(kind,&id,contact_id,qr,oa,if g_contact.is_empty(){None}else{Some(g_contact)},wire_ttl).await {
         Ok(sent)=>{
             // Bản ghi tự gửi mang đúng dạng PC `_sendContact`: content {action: "recommened.user"
             // (đúng lỗi chính tả PC), description: JSON {qrCodeUrl}, params: userId, thumb, title}.
             let title=if name.is_empty(){contact_id}else{name};
             let content=json!({"action":"recommened.user","description":json!({"qrCodeUrl":qr}).to_string(),"params":contact_id,"thumb":avatar,"title":title});
-            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,"contact",title,"",recall_after,ttl,Some(content),&[]).await;
+            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,"contact",title,"",recall_after,effective_ttl.applied_ms,Some(content),&[]).await;
             let notice = if ralo.notify_time {
                 SingleSendNotice::Followup {
                     now_secs: ralo_now as i64,
-                    ttl,
+                    wire_ttl,
+                    applied_ttl: effective_ttl.applied_ms,
                 }
             } else {
                 SingleSendNotice::None
@@ -1055,6 +1217,7 @@ pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>
                 store_err,
                 ralo_at,
                 &ralo.mode,
+                effective_ttl,
                 notice,
             )
             .await
@@ -1129,13 +1292,15 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
         if width==0{width=size("width");} if height==0{height=size("height");} if duration==0{duration=size("duration");}
         if thumb.is_none(){probed_thumb=thumb_bytes;}
     }
-    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
+    let is_group = kind == "group";
+    let (wire_ttl, effective_ttl) =
+        resolve_pc_send_ttl(&receive, is_group, &id, (explicit, ttl_explicit)).await;
     let mut caption=text(&input,"desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
     // zca-js/apis/sendMessage.js:282 gửi mentionInfo là chuỗi JSON cùng desc của ảnh nhóm.
     // Áp dụng cấu trúc này vào đường sendpt sẵn có của Ralo; cần chủ máy kiểm tra trên điện thoại.
     // pos/len tính theo UTF-16 của desc đã trim (cùng cách JS đếm).
     let mut sent_mentions:Vec<Value>=Vec::new();
-    if photo&&kind=="group"{
+    if photo&&is_group{
         if let Some(raw)=attachment.fields.get("mentions").filter(|v|!v.trim().is_empty()){
             let list=match serde_json::from_str::<Value>(raw){Ok(v)=>v,Err(_)=>return bad("mentions phai la JSON danh sach")};
             sent_mentions=match chat::mentions(&caption,&list){Ok(v)=>v,Err(e)=>return bad(e)};
@@ -1154,25 +1319,26 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
         } else {
             notice = SingleSendNotice::Followup {
                 now_secs: ralo_now as i64,
-                ttl,
+                wire_ttl,
+                applied_ttl: effective_ttl.applied_ms,
             };
         }
     }
     let result=if photo {
-        params["width"]=json!(width);params["height"]=json!(height);params["desc"]=json!(caption);if ttl>0{params["ttl"]=json!(ttl);}
+        params["width"]=json!(width);params["height"]=json!(height);params["desc"]=json!(caption);if wire_ttl>0{params["ttl"]=json!(wire_ttl);}
         if !sent_mentions.is_empty(){params["mentionInfo"]=json!(Value::Array(sent_mentions.clone()).to_string());}
         receive.chat.send_photo(kind,&id,&file.filename,&file.mime,&file.data,params).await
     }else if video {
         let thumb_bytes=thumb.map(|p|p.data.as_slice()).or(probed_thumb.as_deref());
-        receive.chat.send_video_file(kind,&id,&file.filename,&file.data,ttl,&caption,width,height,duration,thumb_bytes).await
-    }else{receive.chat.send_file(kind,&id,&file.filename,&file.data,ttl).await};
+        receive.chat.send_video_file(kind,&id,&file.filename,&file.data,wire_ttl,&caption,width,height,duration,thumb_bytes).await
+    }else{receive.chat.send_file(kind,&id,&file.filename,&file.data,wire_ttl).await};
     match result {
         Ok(sent)=>{
             let mid=crate::store::first(&sent.data,&["msgId","msgID","messageId","globalMsgId"]);
             let canonical_id=if mid.is_empty(){sent.client_id.to_string()}else{mid.clone()};
             let url=sent.file_url.as_deref().unwrap_or("");
             let _ = receive.file_inbox.save(kind, &id, &canonical_id, url, &file.data);
-            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,ttl,album,&sent_mentions).await;
+            let (value, store_err) = record_full_outcome(&receive,kind,&id,sent,if photo{"photo"}else if video{"video"}else{"file"},if (photo||video)&&!caption.is_empty(){&caption}else{&file.filename},&file.filename,recall_after,effective_ttl.applied_ms,album,&sent_mentions).await;
             finalize_single_send(
                 &app,
                 &receive,
@@ -1182,6 +1348,7 @@ pub(super) async fn sendfile(State(app):State<Arc<App>>,Path(id):Path<String>,re
                 store_err,
                 ralo_at,
                 &ralo.mode,
+                effective_ttl,
                 notice,
             )
             .await
@@ -1215,15 +1382,18 @@ pub(super) async fn sendvoice(State(app):State<Arc<App>>,Path(id):Path<String>,r
     let (aac,converted)=match crate::zalo::voice::ensure_aac(file.data,receive.valid.clone()).await {
         Ok(result)=>result,Err(e)=>return error(StatusCode::BAD_GATEWAY,&format!("khong_chuyen_duoc_sang_aac: {e}")),
     };
-    let ttl=if ttl_explicit||explicit>0{explicit}else{receive.chat.conversation_ttl(&id).await};
-    match receive.chat.send_voice(kind,&id,&aac,ttl).await {
+    let is_group = kind == "group";
+    let (wire_ttl, effective_ttl) =
+        resolve_pc_send_ttl(&receive, is_group, &id, (explicit, ttl_explicit)).await;
+    match receive.chat.send_voice(kind,&id,&aac,wire_ttl).await {
         Ok((sent,url))=>{
-            let (mut value, store_err) = record_full_outcome(&receive,kind,&id,sent,"voice","voice.aac","voice.aac",recall_after,ttl,None,&[]).await;
+            let (mut value, store_err) = record_full_outcome(&receive,kind,&id,sent,"voice","voice.aac","voice.aac",recall_after,effective_ttl.applied_ms,None,&[]).await;
             value["voice_url"]=json!(url);value["converted_to_aac"]=json!(converted);value["note"]=json!("AAC-LC mono 16 kHz ADTS; asyncfile/upload, file_done, forward msgType=3.");
             let notice = if ralo.notify_time {
                 SingleSendNotice::Followup {
                     now_secs: ralo_now as i64,
-                    ttl,
+                    wire_ttl,
+                    applied_ttl: effective_ttl.applied_ms,
                 }
             } else {
                 SingleSendNotice::None
@@ -1237,6 +1407,7 @@ pub(super) async fn sendvoice(State(app):State<Arc<App>>,Path(id):Path<String>,r
                 store_err,
                 ralo_at,
                 &ralo.mode,
+                effective_ttl,
                 notice,
             )
             .await
@@ -1618,21 +1789,16 @@ fn map_mobile_mentions(app: &App, input: &Value) -> Result<Value, Response> {
     Ok(Value::Array(mapped))
 }
 
-pub(in crate::rest) fn resolve_mobile_conv_ttl(
+fn lookup_mobile_conv_ttl(
     app: &App,
     ingress: &crate::ingress::Ingress,
     is_group: bool,
     canonical: &str,
     raw_id: &str,
-    explicit: (u64, bool),
 ) -> u64 {
-    let (ttl, ttl_explicit) = explicit;
-    if ttl_explicit || ttl > 0_u64 {
-        return ttl;
-    }
     let kind_str = if is_group { "group" } else { "user" };
     if let Ok(Some(conv_ttl)) = ingress.store.get_conversation_ttl(kind_str, canonical) {
-        return conv_ttl.max(0_i64) as u64;
+        return u64::try_from(conv_ttl).unwrap_or(0_u64);
     }
     let id_kind = if is_group {
         crate::mobile::id_map::IdKind::Group
@@ -1644,9 +1810,27 @@ pub(in crate::rest) fn resolve_mobile_conv_ttl(
         && wire != canonical
         && let Ok(Some(conv_ttl)) = ingress.store.get_conversation_ttl(kind_str, &wire)
     {
-        return conv_ttl.max(0_i64) as u64;
+        return u64::try_from(conv_ttl).unwrap_or(0_u64);
     }
-    ttl
+    0_u64
+}
+
+pub(in crate::rest) fn resolve_mobile_send_ttl(
+    app: &App,
+    ingress: &crate::ingress::Ingress,
+    is_group: bool,
+    canonical: &str,
+    raw_id: &str,
+    explicit: (u64, bool),
+) -> (u64, EffectiveTtl) {
+    let conv_ttl = lookup_mobile_conv_ttl(app, ingress, is_group, canonical, raw_id);
+    let wire_ttl = if explicit.1 || explicit.0 > 0_u64 {
+        explicit.0
+    } else {
+        conv_ttl
+    };
+    let effective = effective_server_ttl(true, is_group, explicit, conv_ttl);
+    (wire_ttl, effective)
 }
 
 async fn mobile_send(app:&App,id:String,request:Request)->Response {
@@ -1706,7 +1890,8 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
         inline_notice = Some(line);
     }
     let ingress=match app.zalo.mobile.configure_chat(&app.zalo.dir,app.zalo.hooks.clone()){Ok(v)=>v,Err(_)=>return error(StatusCode::UNAUTHORIZED,"chua_dang_nhap")};
-    let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let chunks = chat::split_text(&message);
     let total = chunks.len();
     let mut saved: Vec<Value> = Vec::new();
@@ -1737,7 +1922,7 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                     to,
                     &chunk.text,
                     &chunk_mentions,
-                    ttl,
+                    wire_ttl,
                     chunk_quote,
                     text_props_json.as_deref(),
                 )
@@ -1749,7 +1934,7 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                     to,
                     &chunk.text,
                     chunk_quote,
-                    ttl,
+                    wire_ttl,
                     text_props_json.as_deref(),
                 )
                 .await
@@ -1771,8 +1956,8 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                     "msgType": "webchat",
                     "content": chunk.text,
                 });
-                if ttl > 0 {
-                    raw["ttl"] = json!(ttl);
+                if effective_ttl.applied_ms > 0_u64 {
+                    raw["ttl"] = json!(effective_ttl.applied_ms);
                 }
                 if !chunk_mentions.is_empty() {
                     raw["mentions"] = json!(chunk_mentions);
@@ -1839,6 +2024,7 @@ async fn mobile_send(app:&App,id:String,request:Request)->Response {
                     if ralo.seconds > 0_u64 { ralo.seconds } else { 0_u64 },
                     schedule_err.as_deref(),
                 );
+                attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
                 send_json_response(value)
             }
             None => bad("message rong"),
@@ -1947,7 +2133,8 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
         }
     }
     let ttl_arg = match explicit_ttl_given(&input) { Ok(v) => v, Err(e) => return e };
-    let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let mut caption = text(&input, "desc").unwrap_or("").trim().chars().take(4000).collect::<String>();
     let mut sent_mentions: Vec<Value> = Vec::new();
     if photo && is_group {
@@ -1997,7 +2184,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                     width as u32,
                     height as u32,
                     &sent_mentions,
-                    ttl,
+                    wire_ttl,
                     gl_arg,
                     Some(cfg),
                 )
@@ -2014,7 +2201,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                     width as u32,
                     height as u32,
                     &sent_mentions,
-                    ttl,
+                    wire_ttl,
                     gl_arg,
                 )
                 .await
@@ -2032,7 +2219,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                 width as u32,
                 height as u32,
                 &sent_mentions,
-                ttl,
+                wire_ttl,
                 gl_arg,
             )
             .await;
@@ -2054,7 +2241,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                     duration,
                     thumb_bytes,
                     &sent_mentions,
-                    ttl,
+                    wire_ttl,
                     Some(cfg),
                 )
                 .await
@@ -2072,7 +2259,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                     duration,
                     thumb_bytes,
                     &sent_mentions,
-                    ttl,
+                    wire_ttl,
                 )
                 .await
         };
@@ -2091,7 +2278,7 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                 duration,
                 thumb_bytes,
                 &sent_mentions,
-                ttl,
+                wire_ttl,
             )
             .await;
         res
@@ -2100,19 +2287,19 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
         let res = if let Some(cfg) = upload_cfg.as_deref() {
             app.zalo
                 .mobile
-                .send_file_with_upload_override(is_group, tid, &file.filename, &file.data, ttl, Some(cfg))
+                .send_file_with_upload_override(is_group, tid, &file.filename, &file.data, wire_ttl, Some(cfg))
                 .await
         } else {
             app.zalo
                 .mobile
-                .send_file(is_group, tid, &file.filename, &file.data, ttl)
+                .send_file(is_group, tid, &file.filename, &file.data, wire_ttl)
                 .await
         };
         #[cfg(not(test))]
         let res = app
             .zalo
             .mobile
-            .send_file(is_group, tid, &file.filename, &file.data, ttl)
+            .send_file(is_group, tid, &file.filename, &file.data, wire_ttl)
             .await;
         res
     };
@@ -2160,7 +2347,9 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                 "msgType": msg_type,
                 "content": content,
             });
-            if ttl > 0 { raw["ttl"] = json!(ttl); }
+            if effective_ttl.applied_ms > 0_u64 {
+                raw["ttl"] = json!(effective_ttl.applied_ms);
+            }
             if !sent_mentions.is_empty() { raw["mentions"] = json!(sent_mentions); }
             let mut value = mobile_record_with_recall(
                 app,
@@ -2197,13 +2386,15 @@ async fn mobile_sendfile(app: &App, id: String, request: Request) -> Response {
                     kind,
                     &canonical,
                     tid,
-                    ttl,
+                    wire_ttl,
+                    effective_ttl.applied_ms,
                     at,
                     &ralo.mode,
                     note_text,
                 )
                 .await;
             }
+            attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
             send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
@@ -2236,7 +2427,8 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
     if file.filename.trim().is_empty() { return bad("dinh kem: thieu ten file"); }
     if file.data.is_empty() { return bad("file rong (0 byte)"); }
     let ttl_arg = match explicit_ttl_given(&input) { Ok(v) => v, Err(e) => return e };
-    let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let (aac, converted) = match crate::zalo::voice::ensure_aac(file.data, Arc::new(std::sync::atomic::AtomicBool::new(true))).await {
         Ok(result) => result,
         Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("khong_chuyen_duoc_sang_aac: {e}")),
@@ -2252,13 +2444,13 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
     let voice_result = if let Some(cfg) = upload_cfg.as_deref() {
         app.zalo
             .mobile
-            .send_voice_with_upload_override(is_group, tid, &aac, ttl, Some(cfg))
+            .send_voice_with_upload_override(is_group, tid, &aac, wire_ttl, Some(cfg))
             .await
     } else {
-        app.zalo.mobile.send_voice(is_group, tid, &aac, ttl).await
+        app.zalo.mobile.send_voice(is_group, tid, &aac, wire_ttl).await
     };
     #[cfg(not(test))]
-    let voice_result = app.zalo.mobile.send_voice(is_group, tid, &aac, ttl).await;
+    let voice_result = app.zalo.mobile.send_voice(is_group, tid, &aac, wire_ttl).await;
     match voice_result {
         Ok((cid, ack, uploaded)) => {
             let mid = if ack.global_msg_id > 0 && ack.global_msg_id != cid { ack.global_msg_id.to_string() } else { String::new() };
@@ -2272,7 +2464,9 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
                 "idTo": &canonical, "ts": cid, "msgType": "chat.voice",
                 "content": {"title": "voice.aac", "href": &uploaded.url, "params": {"m4a": m4a, "fileSize": aac.len()}},
             });
-            if ttl > 0 { raw["ttl"] = json!(ttl); }
+            if effective_ttl.applied_ms > 0_u64 {
+                raw["ttl"] = json!(effective_ttl.applied_ms);
+            }
             let mut value = mobile_record_with_recall(
                 app,
                 &ingress,
@@ -2304,13 +2498,15 @@ async fn mobile_sendvoice(app: &App, id: String, request: Request) -> Response {
                     kind,
                     &canonical,
                     tid,
-                    ttl,
+                    wire_ttl,
+                    effective_ttl.applied_ms,
                     at,
                     &ralo.mode,
                     note_text,
                 )
                 .await;
             }
+            attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
             send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
@@ -2372,7 +2568,8 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
         Ok(v) => v,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"),
     };
-    let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let message = text(&body, "message").unwrap_or("").trim();
     let title = text(&body, "title").unwrap_or("").trim();
     let desc = text(&body, "desc").unwrap_or("").trim();
@@ -2414,7 +2611,7 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
             &desc_owned,
             thumb,
             &message_owned,
-            ttl,
+            wire_ttl,
         )
         .await
     {
@@ -2458,8 +2655,8 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
                     "action": "recommened.link",
                 }
             });
-            if ttl > 0 {
-                raw["ttl"] = json!(ttl);
+            if effective_ttl.applied_ms > 0_u64 {
+                raw["ttl"] = json!(effective_ttl.applied_ms);
             }
             let mut value = mobile_record_with_recall(
                 app,
@@ -2496,13 +2693,15 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
                     kind,
                     &canonical,
                     tid,
-                    ttl,
+                    wire_ttl,
+                    effective_ttl.applied_ms,
                     at,
                     &ralo.mode,
                     note_text,
                 )
                 .await;
             }
+            attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
             send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
@@ -2569,7 +2768,8 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
         Ok(v) => v,
         Err(_) => return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"),
     };
-    let ttl = resolve_mobile_conv_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
     let name = text(&body, "name").unwrap_or("").trim();
     let avatar = text(&body, "avatar").unwrap_or("").trim();
     let qr = text(&body, "qr_code_url").unwrap_or("").trim();
@@ -2577,7 +2777,7 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
     match app
         .zalo
         .mobile
-        .send_contact(is_group, tid, &wire_contact, name, avatar, qr, oa, ttl)
+        .send_contact(is_group, tid, &wire_contact, name, avatar, qr, oa, wire_ttl)
         .await
     {
         Ok((cid, ack)) => {
@@ -2611,8 +2811,8 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
                 "msgType": "chat.recommended",
                 "content": content,
             });
-            if ttl > 0 {
-                raw["ttl"] = json!(ttl);
+            if effective_ttl.applied_ms > 0_u64 {
+                raw["ttl"] = json!(effective_ttl.applied_ms);
             }
             let mut value = mobile_record_with_recall(
                 app,
@@ -2643,13 +2843,15 @@ async fn mobile_sendcontact(app: &App, id: String, request: Request) -> Response
                     kind,
                     &canonical,
                     tid,
-                    ttl,
+                    wire_ttl,
+                    effective_ttl.applied_ms,
                     at,
                     &ralo.mode,
                     note_text,
                 )
                 .await;
             }
+            attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
             send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
@@ -3000,7 +3202,14 @@ mod mobile_send_parity_tests {
         assert!(r4["recall_at"].as_f64().unwrap() > 0.0);
         assert_eq!(r4["message"]["reply_to"]["global_msg_id"], "9002");
         assert_eq!(r4["message"]["mentions"][0]["uid"], "55");
-        assert_eq!(r4["message"]["ttl"], 15000);
+        assert!(r4["message"]["ttl"].is_null(), "{r4}");
+        assert_eq!(r4["ttl_ap_dung_ms"], 0_u64, "{r4}");
+        assert_eq!(
+            r4["ttl_canh_bao"],
+            json!({"xin_ms": 15000_u64, "ap_dung_ms": 0_u64, "ly_do": "nhom"}),
+            "{r4}"
+        );
+        assert!(r4["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r4}");
 
         let recorded = fake_sock.recorded.lock().unwrap();
         assert_eq!(recorded.len(), 4);
@@ -3205,7 +3414,17 @@ mod mobile_send_parity_tests {
         .await;
         assert_eq!(c_cnt, 200, "{r_cnt}");
         assert!(r_cnt["recall_at"].as_f64().unwrap() > 0.0);
-        assert_eq!(r_cnt["message"]["ttl"], 5000);
+        assert!(r_cnt["message"]["ttl"].is_null(), "{r_cnt}");
+        assert_eq!(r_cnt["ttl_ap_dung_ms"], 0_u64, "{r_cnt}");
+        assert_eq!(
+            r_cnt["ttl_canh_bao"],
+            json!({"xin_ms": 5000_u64, "ap_dung_ms": 0_u64, "ly_do": "nhom"}),
+            "{r_cnt}"
+        );
+        assert!(
+            r_cnt["warning"].as_str().is_some_and(|s| !s.is_empty()),
+            "{r_cnt}"
+        );
         assert_eq!(r_cnt["message"]["raw"]["content"]["action"], "recommened.user");
         assert_eq!(r_cnt["message"]["raw"]["content"]["params"], "200002");
         let cnt_desc: Value = serde_json::from_str(
@@ -3763,6 +3982,459 @@ mod mobile_send_parity_tests {
         assert_eq!(
             String::from_utf8(f7.body.clone()).unwrap(),
             album_last_resp["ralo_bao_gio_xoa"]["text"].as_str().unwrap()
+        );
+
+        fake_sock.peer.abort();
+    }
+
+    #[test]
+    fn ttl_may_chu_ham_thuan_ma_tran_day_du() {
+        let requests = [
+            (0_u64, false),
+            (0_u64, true),
+            (30_000_u64, true),
+            (86_400_000_u64, true),
+        ];
+        let conv_ttls = [0_u64, 86_400_000_u64, 604_800_000_u64];
+        for via_phone in [false, true] {
+            for is_group in [false, true] {
+                for &(req_ms, req_given) in &requests {
+                    for &conv_ttl in &conv_ttls {
+                        let out = super::effective_server_ttl(
+                            via_phone,
+                            is_group,
+                            (req_ms, req_given),
+                            conv_ttl,
+                        );
+                        if via_phone && !is_group {
+                            let want = if req_given || req_ms > 0_u64 {
+                                req_ms
+                            } else {
+                                conv_ttl
+                            };
+                            assert_eq!(
+                                out,
+                                super::EffectiveTtl {
+                                    applied_ms: want,
+                                    ignored_request_ms: None,
+                                },
+                                "via_phone={via_phone} is_group={is_group} req=({req_ms},{req_given}) conv={conv_ttl}"
+                            );
+                        } else {
+                            let want_ignored = if req_ms > 0_u64 && req_ms != conv_ttl {
+                                Some(req_ms)
+                            } else {
+                                None
+                            };
+                            assert_eq!(
+                                out,
+                                super::EffectiveTtl {
+                                    applied_ms: conv_ttl,
+                                    ignored_request_ms: want_ignored,
+                                },
+                                "via_phone={via_phone} is_group={is_group} req=({req_ms},{req_given}) conv={conv_ttl}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut resp = json!({
+            "ok": false,
+            "sent": true,
+            "warning": "Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: test",
+        });
+        super::attach_effective_ttl_fields(
+            &mut resp,
+            super::EffectiveTtl {
+                applied_ms: 86_400_000_u64,
+                ignored_request_ms: Some(30_000_u64),
+            },
+            true,
+        );
+        assert_eq!(resp["ttl_ap_dung_ms"], 86_400_000_u64);
+        assert_eq!(
+            resp["ttl_canh_bao"],
+            json!({"xin_ms": 30_000_u64, "ap_dung_ms": 86_400_000_u64, "ly_do": "nhom"})
+        );
+        let warn = resp["warning"].as_str().unwrap();
+        assert!(warn.starts_with("Đã gửi tin, nhưng chưa đặt được lịch tự xoá Ralo: test "));
+        assert!(warn.contains("30000 ms"));
+    }
+
+    #[tokio::test]
+    async fn ttl_may_chu_dt_1to1_giu_han_xin_ke_thua_va_tat_ro() {
+        let root = Fixture::new();
+        let replies = vec![
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+        ];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let session = session_with_fake_socket_and_http(100, port, None, &[]);
+        seed_mobile_account(&root, session);
+        crate::store::Store::open(&root.0, "100")
+            .unwrap()
+            .set_conversation_ttl("user", "43", 604_800_000_i64, 1_730_538_900.0)
+            .unwrap();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let (c1, _, r1) = send(
+            &app,
+            "POST",
+            "/api/thread/42/send",
+            &cookie,
+            json!({"message": "dm tat xin 30s", "ttl": 30_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c1, 200_u16, "{r1}");
+        assert_eq!(r1["message"]["ttl"], 30_000_u64, "{r1}");
+        assert_eq!(r1["ttl_ap_dung_ms"], 30_000_u64, "{r1}");
+        assert!(r1["ttl_canh_bao"].is_null(), "{r1}");
+        assert!(r1["warning"].is_null(), "{r1}");
+
+        let (c2, _, r2) = send(
+            &app,
+            "POST",
+            "/api/thread/43/send",
+            &cookie,
+            json!({"message": "dm 7d xin 60s", "ttl": 60_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c2, 200_u16, "{r2}");
+        assert_eq!(r2["message"]["ttl"], 60_000_u64, "{r2}");
+        assert_eq!(r2["ttl_ap_dung_ms"], 60_000_u64, "{r2}");
+        assert!(r2["ttl_canh_bao"].is_null(), "{r2}");
+
+        let (c3, _, r3) = send(
+            &app,
+            "POST",
+            "/api/thread/43/send",
+            &cookie,
+            json!({"message": "dm 7d khong xin"}).to_string(),
+        )
+        .await;
+        assert_eq!(c3, 200_u16, "{r3}");
+        assert_eq!(r3["message"]["ttl"], 604_800_000_u64, "{r3}");
+        assert_eq!(r3["ttl_ap_dung_ms"], 604_800_000_u64, "{r3}");
+        assert!(r3["ttl_canh_bao"].is_null(), "{r3}");
+
+        let (c4, _, r4) = send(
+            &app,
+            "POST",
+            "/api/thread/43/send",
+            &cookie,
+            json!({"message": "dm 7d xin tat ro", "ttl": 0_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c4, 200_u16, "{r4}");
+        assert!(r4["message"]["ttl"].is_null(), "{r4}");
+        assert_eq!(r4["ttl_ap_dung_ms"], 0_u64, "{r4}");
+        assert!(r4["ttl_canh_bao"].is_null(), "{r4}");
+
+        fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn ttl_may_chu_dt_nhom_ap_han_nhom_va_canh_bao() {
+        let root = Fixture::new();
+        let replies = vec![
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+        ];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let session = session_with_fake_socket_and_http(100, port, None, &[]);
+        seed_mobile_account(&root, session);
+        crate::store::Store::open(&root.0, "100")
+            .unwrap()
+            .set_conversation_ttl("group", "901", 86_400_000_i64, 1_730_538_900.0)
+            .unwrap();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let (c1, _, r1) = send(
+            &app,
+            "POST",
+            "/api/thread/900/send",
+            &cookie,
+            json!({"type": "group", "message": "nhom tat xin 30s", "ttl": 30_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c1, 200_u16, "{r1}");
+        assert!(r1["message"]["ttl"].is_null(), "{r1}");
+        assert_eq!(r1["ttl_ap_dung_ms"], 0_u64, "{r1}");
+        assert_eq!(
+            r1["ttl_canh_bao"],
+            json!({"xin_ms": 30_000_u64, "ap_dung_ms": 0_u64, "ly_do": "nhom"}),
+            "{r1}"
+        );
+        assert!(r1["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r1}");
+
+        let (c2, _, r2) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({"type": "group", "message": "nhom 1d xin 30s", "ttl": 30_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c2, 200_u16, "{r2}");
+        assert_eq!(r2["message"]["ttl"], 86_400_000_u64, "{r2}");
+        assert_eq!(r2["ttl_ap_dung_ms"], 86_400_000_u64, "{r2}");
+        assert_eq!(
+            r2["ttl_canh_bao"],
+            json!({"xin_ms": 30_000_u64, "ap_dung_ms": 86_400_000_u64, "ly_do": "nhom"}),
+            "{r2}"
+        );
+        assert!(r2["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r2}");
+
+        let (c3, _, r3) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({"type": "group", "message": "nhom 1d xin dung 1d", "ttl": 86_400_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(c3, 200_u16, "{r3}");
+        assert_eq!(r3["message"]["ttl"], 86_400_000_u64, "{r3}");
+        assert_eq!(r3["ttl_ap_dung_ms"], 86_400_000_u64, "{r3}");
+        assert!(r3["ttl_canh_bao"].is_null(), "{r3}");
+        assert!(r3["warning"].is_null(), "{r3}");
+
+        let (c4, _, r4) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({"type": "group", "message": "nhom 1d khong xin"}).to_string(),
+        )
+        .await;
+        assert_eq!(c4, 200_u16, "{r4}");
+        assert_eq!(r4["message"]["ttl"], 86_400_000_u64, "{r4}");
+        assert_eq!(r4["ttl_ap_dung_ms"], 86_400_000_u64, "{r4}");
+        assert!(r4["ttl_canh_bao"].is_null(), "{r4}");
+        assert!(r4["warning"].is_null(), "{r4}");
+
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 4_usize);
+        let (props1, _) = parse_tlv_props(&recorded[1].body, 3, recorded[1].body[2]);
+        assert_eq!(props1.ttl, Some(30_000_i64));
+
+        fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn ttl_may_chu_dt_nhom_anh_tep_link_nhac_ten_quote() {
+        let root = Fixture::new();
+        let (_fake_http, _up_state, cfg_url) = spawn_mock_upload(vec![
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/nhom-anh.png",
+                    "thumbUrl": "https://cdn.example/nhom-anh-t.jpg"
+                }
+            }),
+            json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://cdn.example/nhom-tep.txt"
+                }
+            }),
+        ])
+        .await;
+        let replies = vec![
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+            FakeSocketReply::send_ack(),
+        ];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let mut session = session_with_fake_socket_and_http(100, port, None, &[]);
+        session.service_hosts.insert("upload_config".into(), cfg_url);
+        seed_mobile_account(&root, session);
+        crate::store::Store::open(&root.0, "100")
+            .unwrap()
+            .set_conversation_ttl("group", "901", 86_400_000_i64, 1_730_538_900.0)
+            .unwrap();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let want_warn = json!({"xin_ms": 30_000_u64, "ap_dung_ms": 86_400_000_u64, "ly_do": "nhom"});
+
+        let (c_m, _, r_m) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({
+                "type": "group",
+                "message": "@An xem",
+                "mentions": [{"uid": "55", "name": "An"}],
+                "ttl": 30_000_u64
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_m, 200_u16, "{r_m}");
+        assert_eq!(r_m["message"]["ttl"], 86_400_000_u64, "{r_m}");
+        assert_eq!(r_m["ttl_canh_bao"], want_warn, "{r_m}");
+
+        let (c_q, _, r_q) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({
+                "type": "group",
+                "message": "tra loi nhom",
+                "ttl": 30_000_u64,
+                "quote": {
+                    "msg_id": "9002",
+                    "owner_id": "55",
+                    "cli_msg_id": "8002",
+                    "ts": 1_730_538_723_000_i64,
+                    "msg": "Tin goc"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_q, 200_u16, "{r_q}");
+        assert_eq!(r_q["message"]["ttl"], 86_400_000_u64, "{r_q}");
+        assert_eq!(r_q["ttl_canh_bao"], want_warn, "{r_q}");
+
+        let (c_l, _, r_l) = send(
+            &app,
+            "POST",
+            "/api/thread/901/sendlink",
+            &cookie,
+            json!({
+                "type": "group",
+                "link": "https://example.com/news",
+                "ttl": 30_000_u64
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(c_l, 200_u16, "{r_l}");
+        assert_eq!(r_l["message"]["ttl"], 86_400_000_u64, "{r_l}");
+        assert_eq!(r_l["ttl_canh_bao"], want_warn, "{r_l}");
+
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02";
+        let (c_p, r_p) = multipart_send(
+            &app,
+            &cookie,
+            "/api/thread/901/sendfile",
+            &[("type", "group"), ("kind", "photo"), ("ttl", "30000")],
+            &[("file", "nhom.png", "image/png", png.as_slice())],
+        )
+        .await;
+        assert_eq!(c_p, 200_u16, "{r_p}");
+        assert_eq!(r_p["message"]["ttl"], 86_400_000_u64, "{r_p}");
+        assert_eq!(r_p["ttl_canh_bao"], want_warn, "{r_p}");
+
+        let (c_f, r_f) = multipart_send(
+            &app,
+            &cookie,
+            "/api/thread/901/sendfile",
+            &[("type", "group"), ("kind", "file"), ("ttl", "30000")],
+            &[("file", "doc.txt", "text/plain", b"noi dung tep".as_slice())],
+        )
+        .await;
+        assert_eq!(c_f, 200_u16, "{r_f}");
+        assert_eq!(r_f["message"]["ttl"], 86_400_000_u64, "{r_f}");
+        assert_eq!(r_f["ttl_canh_bao"], want_warn, "{r_f}");
+
+        fake_sock.peer.abort();
+    }
+
+    #[tokio::test]
+    async fn ttl_may_chu_tin_nhom_xin_30s_khong_bi_an_sau_2_phut() {
+        let root = Fixture::new();
+        let replies = vec![FakeSocketReply::send_ack()];
+        let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+        let session = session_with_fake_socket_and_http(100, port, None, &[]);
+        seed_mobile_account(&root, session);
+        crate::store::Store::open(&root.0, "100")
+            .unwrap()
+            .set_conversation_ttl("group", "901", 86_400_000_i64, 1_730_538_900.0)
+            .unwrap();
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let (code, _, res) = send(
+            &app,
+            "POST",
+            "/api/thread/901/send",
+            &cookie,
+            json!({"type": "group", "message": "tin nhom 30s", "ttl": 30_000_u64}).to_string(),
+        )
+        .await;
+        assert_eq!(code, 200_u16, "{res}");
+        assert_eq!(res["message"]["ttl"], 86_400_000_u64, "{res}");
+        let sent_secs = res["message"]["time"].as_f64().unwrap();
+        assert!(
+            !crate::store::is_zalo_ttl_expired(&res["message"], sent_secs + 120.0_f64),
+            "tin nhom theo han 1 ngay khong duoc an sau 2 phut: {res}"
+        );
+        let mut buggy_msg = res["message"].clone();
+        buggy_msg["ttl"] = json!(30_000_u64);
+        buggy_msg["raw"]["ttl"] = json!(30_000_u64);
+        assert!(crate::store::is_zalo_ttl_expired(&buggy_msg, sent_secs + 120.0_f64));
+
+        let old_secs = crate::auth::now() - 120.0_f64;
+        crate::store::Store::open(&root.0, "100")
+            .unwrap()
+            .record(
+                "group",
+                "901",
+                &json!({
+                    "id": "901-old-2m",
+                    "client_id": "901-old-2m",
+                    "sender_id": "100",
+                    "sender_name": "Tôi",
+                    "text": "tin nhom 2 phut truoc",
+                    "time": old_secs,
+                    "kind": "text",
+                    "direction": "out",
+                    "is_self": true,
+                    "ttl": res["ttl_ap_dung_ms"],
+                    "raw": {
+                        "msgId": "901-old-2m",
+                        "cliMsgId": "901-old-2m",
+                        "uidFrom": "100",
+                        "idTo": "901",
+                        "ts": (old_secs * 1000.0_f64) as i64,
+                        "ttl": res["ttl_ap_dung_ms"],
+                    }
+                }),
+            )
+            .unwrap();
+
+        let (hc, _, hist) = send(
+            &app,
+            "GET",
+            "/api/thread/901/history?type=group",
+            &cookie,
+            "",
+        )
+        .await;
+        assert_eq!(hc, 200_u16, "{hist}");
+        let msgs = hist["messages"].as_array().unwrap();
+        assert!(
+            msgs.iter().any(|m| m["text"] == "tin nhom 30s"),
+            "thieu tin moi: {hist}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["id"] == "901-old-2m"),
+            "tin nhom 2 phut truoc khong duoc bi an: {hist}"
         );
 
         fake_sock.peer.abort();

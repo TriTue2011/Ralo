@@ -1507,9 +1507,6 @@ impl MobileLoginClient {
         let (enriched, _) = self.parse_login_response(identity, phone, obj.as_ref(), &text, None);
         if let LoginOutcome::Authenticated { session: updated } = enriched {
             let mut merged = initial.clone();
-            if merged.uid != 0 && updated.uid != 0 && merged.uid != updated.uid {
-                merged.upload_target_cache.clear();
-            }
             if updated.uid != 0 {
                 merged.uid = updated.uid;
             }
@@ -1534,11 +1531,6 @@ impl MobileLoginClient {
                     incoming.entry(k).or_insert_with(|| vec![v]);
                 }
                 merged.apply_service_map(incoming, updated.service_map_synced_at_ms);
-            }
-            if !updated.upload_target_cache.is_empty() {
-                for (k, v) in updated.upload_target_cache {
-                    merged.upload_target_cache.insert(k, v);
-                }
             }
             if !updated.socket_servers.is_empty() {
                 merged.socket_servers = updated.socket_servers;
@@ -3104,7 +3096,6 @@ impl MobileLoginClient {
                         service_hosts: BTreeMap::new(),
                         service_host_lists: BTreeMap::new(),
                         service_map_synced_at_ms: 0,
-                        upload_target_cache: BTreeMap::new(),
                         socket_servers,
                         key_set_id,
                         key_set_value,

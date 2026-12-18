@@ -1,0 +1,2 @@
+# Bổ sung 15/12 19:12 — chủ máy: «Bỏ cái dòng điện thoại đã kết nối đi. Không cần hiển thị»
+THAY mục 5 của brief: BỎ HẲN viên/dòng trạng thái «Điện thoại: Đã kết nối» (và mọi biến thể «Điện thoại: …» ở chân danh sách) — không hiện cả khi online lẫn offline, ở MỌI khổ (điện thoại và máy tính). Không xoá logic theo dõi kết nối phía sau (còn dùng cho chẩn đoán/Cài đặt); chỉ bỏ phần hiển thị ở danh sách. Test: phần tử đó không còn trong DOM/không hiển thị ở 412 px và 1280 px.

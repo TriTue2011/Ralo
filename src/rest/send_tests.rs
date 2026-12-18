@@ -162,7 +162,27 @@ async fn link_wire_metadata_ttl_and_no_fallback_on_error(){
     for kind in ["user","group"] {
         let input=json!({"type":kind,"link":"https://example.invalid/fake","message":"fake-caption","title":"fake-title","desc":"fake-desc","thumbnail":"https://img.zdn.vn/fake","ttl":98765});
         let result=send(&app,"POST","/api/thread/g-raw/sendlink",&cookie,input.to_string()).await;
-        assert_eq!(result.0,200);assert_eq!(result.2.as_object().unwrap().len(),4);
+        assert_eq!(result.0, 200_u16);
+        assert_eq!(result.2.as_object().unwrap().len(), 7_usize);
+        assert!(result.2["message"]["ttl"].is_null(), "{}", result.2);
+        assert_eq!(result.2["ttl_ap_dung_ms"], 0_u64, "{}", result.2);
+        assert_eq!(
+            result.2["ttl_canh_bao"],
+            json!({
+                "xin_ms": 98765_u64,
+                "ap_dung_ms": 0_u64,
+                "ly_do": if kind == "group" { "nhom" } else { "may_tinh" }
+            }),
+            "{}",
+            result.2
+        );
+        assert!(
+            result.2["warning"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{}",
+            result.2
+        );
         let calls=state.calls.lock().unwrap();let (method,path,body)=calls.last().unwrap();
         assert_eq!(method,"POST");assert_eq!(path,if kind=="group"{"/api/group/sendlink"}else{"/api/message/link"});
         assert_eq!(body[if kind=="group"{"grid"}else{"toId"}],"g-raw");assert_eq!(body["ttl"],98765);
@@ -3330,4 +3350,213 @@ async fn mobile_group_ralo_bao_gio_xoa_note_uses_205_3_and_inherits_giu_ban_luu(
     );
 
     fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn ttl_may_chu_pc_nhom_va_1to1_luon_theo_han_hoi_thoai() {
+    #[derive(Clone)]
+    struct PcTtlFake {
+        calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+    }
+    async fn handle_pc_ttl(State(st): State<PcTtlFake>, request: Request) -> Response {
+        let method = request.method().to_string();
+        let path = request.uri().path().to_owned();
+        if path.ends_with("/conv/autodelete/getConvers") {
+            let payload = json!({
+                "convers": [
+                    {"destId": "grp-1ngay", "ttl": 86_400_000_u64},
+                    {"destId": "peer-7ngay", "ttl": 604_800_000_u64}
+                ]
+            });
+            return Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": payload})).unwrap()
+            }))
+            .into_response();
+        }
+        let query = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+        let q: std::collections::HashMap<_, _> = query.query_pairs().into_owned().collect();
+        let encoded = if request.method() == Method::GET || q.contains_key("params") {
+            q["params"].clone()
+        } else {
+            let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+            let form = reqwest::Url::parse(&format!(
+                "http://fake.invalid/?{}",
+                String::from_utf8(bytes.to_vec()).unwrap()
+            ))
+            .unwrap();
+            form.query_pairs()
+                .find(|(k, _)| k == "params")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        let body = crypto::postlogin(&json!({"data": encoded}), KEY).unwrap();
+        let response = json!({"msgId": format!("fake-msg-{}", body["clientId"])});
+        st.calls.lock().unwrap().push((method, path, body));
+        Json(json!({
+            "error_code": 0,
+            "data": crypto::session_encrypt(KEY, &json!({"error_code": 0, "data": response})).unwrap()
+        }))
+        .into_response()
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .fallback(handle_pc_ttl)
+            .with_state(PcTtlFake {
+                calls: Arc::clone(&calls),
+            }),
+    )
+    .await;
+    let root = Fixture::new();
+    saved(&root);
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    // 1. PC nhóm bật 1 ngày, xin 30s -> wire giữ 30s, lưu & trả hạn 1 ngày, cảnh báo ly_do="nhom"
+    let (c1, _, r1) = send(
+        &app,
+        "POST",
+        "/api/thread/grp-1ngay/send",
+        &cookie,
+        json!({"message": "nhom 1 ngay", "type": "group", "ttl": 30_000_u64}).to_string(),
+    )
+    .await;
+    assert_eq!(c1, 200_u16, "{r1}");
+    assert_eq!(calls.lock().unwrap().last().unwrap().2["ttl"], 30_000_u64);
+    assert_eq!(r1["message"]["ttl"], 86_400_000_u64, "{r1}");
+    assert_eq!(r1["ttl_ap_dung_ms"], 86_400_000_u64, "{r1}");
+    assert_eq!(
+        r1["ttl_canh_bao"],
+        json!({"xin_ms": 30_000_u64, "ap_dung_ms": 86_400_000_u64, "ly_do": "nhom"}),
+        "{r1}"
+    );
+    assert!(r1["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r1}");
+
+    // 2. PC nhóm tắt tự xoá, xin 30s -> wire giữ 30s, lưu null, ap_dung_ms=0, cảnh báo ly_do="nhom"
+    let (c2, _, r2) = send(
+        &app,
+        "POST",
+        "/api/thread/grp-tat/send",
+        &cookie,
+        json!({"message": "nhom tat", "type": "group", "ttl": 30_000_u64}).to_string(),
+    )
+    .await;
+    assert_eq!(c2, 200_u16, "{r2}");
+    assert_eq!(calls.lock().unwrap().last().unwrap().2["ttl"], 30_000_u64);
+    assert!(r2["message"]["ttl"].is_null(), "{r2}");
+    assert_eq!(r2["ttl_ap_dung_ms"], 0_u64, "{r2}");
+    assert_eq!(
+        r2["ttl_canh_bao"],
+        json!({"xin_ms": 30_000_u64, "ap_dung_ms": 0_u64, "ly_do": "nhom"}),
+        "{r2}"
+    );
+    assert!(r2["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r2}");
+
+    // 3. PC 1-1 tắt tự xoá, xin 30s -> wire giữ 30s, lưu null, ap_dung_ms=0, cảnh báo ly_do="may_tinh"
+    let (c3, _, r3) = send(
+        &app,
+        "POST",
+        "/api/thread/peer-tat/send",
+        &cookie,
+        json!({"message": "peer tat", "ttl": 30_000_u64}).to_string(),
+    )
+    .await;
+    assert_eq!(c3, 200_u16, "{r3}");
+    assert_eq!(calls.lock().unwrap().last().unwrap().2["ttl"], 30_000_u64);
+    assert!(r3["message"]["ttl"].is_null(), "{r3}");
+    assert_eq!(r3["ttl_ap_dung_ms"], 0_u64, "{r3}");
+    assert_eq!(
+        r3["ttl_canh_bao"],
+        json!({"xin_ms": 30_000_u64, "ap_dung_ms": 0_u64, "ly_do": "may_tinh"}),
+        "{r3}"
+    );
+    assert!(r3["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r3}");
+
+    // 4. PC 1-1 bật 7 ngày, xin 30s -> wire giữ 30s, lưu & trả 7 ngày, cảnh báo ly_do="may_tinh"
+    let (c4, _, r4) = send(
+        &app,
+        "POST",
+        "/api/thread/peer-7ngay/send",
+        &cookie,
+        json!({"message": "peer 7 ngay", "ttl": 30_000_u64}).to_string(),
+    )
+    .await;
+    assert_eq!(c4, 200_u16, "{r4}");
+    assert_eq!(calls.lock().unwrap().last().unwrap().2["ttl"], 30_000_u64);
+    assert_eq!(r4["message"]["ttl"], 604_800_000_u64, "{r4}");
+    assert_eq!(r4["ttl_ap_dung_ms"], 604_800_000_u64, "{r4}");
+    assert_eq!(
+        r4["ttl_canh_bao"],
+        json!({"xin_ms": 30_000_u64, "ap_dung_ms": 604_800_000_u64, "ly_do": "may_tinh"}),
+        "{r4}"
+    );
+    assert!(r4["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r4}");
+
+    // 5. PC 1-1 bật 7 ngày, xin đúng 7 ngày và không xin ttl -> đều lưu 7 ngày, không cảnh báo
+    for body in [
+        json!({"message": "peer khop han", "ttl": 604_800_000_u64}),
+        json!({"message": "peer mac dinh"}),
+    ] {
+        let (code, _, res) = send(
+            &app,
+            "POST",
+            "/api/thread/peer-7ngay/send",
+            &cookie,
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(code, 200_u16, "{res}");
+        assert_eq!(res["message"]["ttl"], 604_800_000_u64, "{res}");
+        assert_eq!(res["ttl_ap_dung_ms"], 604_800_000_u64, "{res}");
+        assert!(res["ttl_canh_bao"].is_null(), "{res}");
+        assert!(res["warning"].is_null(), "{res}");
+    }
+
+    // 6. PC nhóm sendlink grp-1ngay xin 30s -> wire giữ 30s, lưu 1 ngày, cảnh báo ly_do="nhom"
+    let (c6, _, r6) = send(
+        &app,
+        "POST",
+        "/api/thread/grp-1ngay/sendlink",
+        &cookie,
+        json!({
+            "type": "group",
+            "link": "https://example.com/pc",
+            "ttl": 30_000_u64
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c6, 200_u16, "{r6}");
+    assert_eq!(calls.lock().unwrap().last().unwrap().2["ttl"], 30_000_u64);
+    assert_eq!(r6["message"]["ttl"], 86_400_000_u64, "{r6}");
+    assert_eq!(r6["ttl_ap_dung_ms"], 86_400_000_u64, "{r6}");
+    assert_eq!(
+        r6["ttl_canh_bao"],
+        json!({"xin_ms": 30_000_u64, "ap_dung_ms": 86_400_000_u64, "ly_do": "nhom"}),
+        "{r6}"
+    );
+    assert!(r6["warning"].as_str().is_some_and(|s| !s.is_empty()), "{r6}");
+
+    // 7. Lịch sử lưu trong kho khớp hạn từng hội thoại
+    let (ch1, _, h_grp) = send(&app, "GET", "/api/thread/grp-1ngay/history?type=group", &cookie, "").await;
+    assert_eq!(ch1, 200_u16, "{h_grp}");
+    let grp_msgs = h_grp["messages"].as_array().unwrap();
+    assert_eq!(grp_msgs.len(), 2_usize, "{h_grp}");
+    for msg in grp_msgs {
+        assert_eq!(msg["ttl"], 86_400_000_u64, "{msg}");
+    }
+
+    let (ch2, _, h_peer) = send(&app, "GET", "/api/thread/peer-7ngay/history", &cookie, "").await;
+    assert_eq!(ch2, 200_u16, "{h_peer}");
+    let peer_msgs = h_peer["messages"].as_array().unwrap();
+    assert_eq!(peer_msgs.len(), 3_usize, "{h_peer}");
+    for msg in peer_msgs {
+        assert_eq!(msg["ttl"], 604_800_000_u64, "{msg}");
+    }
 }

@@ -2337,14 +2337,14 @@ impl AutoReplyService {
                 if let Ok(Some(v)) = store.get_conversation_ttl(&kind_s, &canon_s)
                     && v > 0_i64
                 {
-                    return v as u64;
+                    return u64::try_from(v).unwrap_or(0_u64);
                 }
                 if !wire_s.is_empty()
                     && wire_s != canon_s
                     && let Ok(Some(v)) = store.get_conversation_ttl(&kind_s, &wire_s)
                     && v > 0_i64
                 {
-                    return v as u64;
+                    return u64::try_from(v).unwrap_or(0_u64);
                 }
                 0_u64
             })
@@ -2426,8 +2426,10 @@ impl AutoReplyService {
                             "msgType": "webchat",
                             "content": chunk.text,
                         });
-                        if ttl > 0_u64 {
-                            raw["ttl"] = json!(ttl);
+                        let effective_ttl =
+                            crate::rest::effective_server_ttl(true, is_group, (0_u64, false), ttl);
+                        if effective_ttl.applied_ms > 0_u64 {
+                            raw["ttl"] = json!(effective_ttl.applied_ms);
                         }
                         if let Some(tp) = text_props_json.as_ref() {
                             raw["propertyExt"] = json!(tp);

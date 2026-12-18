@@ -1571,7 +1571,7 @@ async fn e2e_sticker_quote_and_forward_inherit_conversation_ttl_on_wire() {
     assert_eq!(grp888_hist[0]["ttl"], 604_800_000);
     assert_eq!(grp888_hist[1]["ttl"], 604_800_000);
     assert_eq!(grp888_hist[2]["ttl"], 604_800_000);
-    assert!(grp888_hist[3]["ttl"].is_null());
+    assert_eq!(grp888_hist[3]["ttl"], 604_800_000);
 
     let (grp889_hist, _) = store.history("group", "889", 20, 0, None).unwrap();
     assert_eq!(grp889_hist.len(), 1);
@@ -1580,6 +1580,116 @@ async fn e2e_sticker_quote_and_forward_inherit_conversation_ttl_on_wire() {
     let (dm202_hist, _) = store.history("user", "202", 20, 0, None).unwrap();
     assert_eq!(dm202_hist.len(), 1);
     assert_eq!(dm202_hist[0]["ttl"], 86_400_000);
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn ttl_may_chu_dt_nhom_quote_va_forward_ap_han_nhom() {
+    fn has_tag8_ttl(body: &[u8], ttl_ms: i64) -> bool {
+        let mut pattern = [0_u8; 9];
+        pattern[0] = 8_u8;
+        pattern[1..].copy_from_slice(&ttl_ms.to_le_bytes());
+        body.windows(9).any(|w| w == pattern)
+    }
+
+    let root = Fixture::new();
+    let (port, fake_sock) = spawn_msg_fake_socket(
+        100,
+        vec![
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+        ],
+    )
+    .await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+
+    {
+        let store = Store::open(&root.0, "100").unwrap();
+        store
+            .set_conversation_ttl("group", "888", 86_400_000, 1_730_538_900.0)
+            .unwrap();
+        store
+            .set_conversation_ttl("group", "889", 0, 1_730_538_900.0)
+            .unwrap();
+    }
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        r#"{"type":"group","thread_id":"888","msg_id":"666","qmsg_cli_id":"665","qmsg_owner":"303","text":"tra loi","qmsg_msg_type":"webchat","qmsg":"goc","ttl":30000}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["ttl_ap_dung_ms"], 86_400_000);
+    assert_eq!(
+        b["ttl_canh_bao"],
+        json!({"xin_ms": 30_000, "ap_dung_ms": 86_400_000, "ly_do": "nhom"})
+    );
+    assert!(b["warning"].as_str().is_some_and(|w| !w.is_empty()));
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/forward_message",
+        &cookie,
+        r#"{"type":"group","dest_thread_ids":["888","889"],"message":"fwd","ttl":30000}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["ttl_ap_dung_ms"], 86_400_000);
+    assert_eq!(
+        b["ttl_canh_bao"],
+        json!({"xin_ms": 30_000, "ap_dung_ms": 86_400_000, "ly_do": "nhom"})
+    );
+    assert!(b["warning"].as_str().is_some_and(|w| !w.is_empty()));
+    assert_eq!(b["data"]["results"][0]["ttl_ap_dung_ms"], 86_400_000);
+    assert_eq!(b["data"]["results"][0]["ttl_canh_bao"]["ly_do"], "nhom");
+    assert_eq!(b["data"]["results"][1]["ttl_ap_dung_ms"], 0);
+    assert_eq!(b["data"]["results"][1]["ttl_canh_bao"]["ly_do"], "nhom");
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/send_sticker",
+        &cookie,
+        r#"{"type":"group","thread_id":"888","sticker_id":123,"cate_id":45,"ttl":30000}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["ttl_ap_dung_ms"], 86_400_000);
+    assert_eq!(
+        b["ttl_canh_bao"],
+        json!({"xin_ms": 30_000, "ap_dung_ms": 86_400_000, "ly_do": "nhom"})
+    );
+    assert!(b["warning"].as_str().is_some_and(|w| !w.is_empty()));
+
+    {
+        let calls = fake_sock.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for (idx, call) in calls.iter().enumerate() {
+            assert!(has_tag8_ttl(&call.body, 30_000_i64), "call {idx}");
+        }
+    }
+
+    let store = Store::open(&root.0, "100").unwrap();
+    let (grp888_hist, _) = store.history("group", "888", 20, 0, None).unwrap();
+    assert_eq!(grp888_hist.len(), 3);
+    for (idx, msg) in grp888_hist.iter().enumerate() {
+        assert_eq!(msg["ttl"], 86_400_000, "grp888 msg {idx}");
+    }
+
+    let (grp889_hist, _) = store.history("group", "889", 20, 0, None).unwrap();
+    assert_eq!(grp889_hist.len(), 1);
+    assert!(grp889_hist[0]["ttl"].is_null());
 
     fake_sock.peer.abort();
 }

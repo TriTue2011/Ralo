@@ -184,6 +184,14 @@ pub fn validate_mcp_url(
     Ok(url)
 }
 
+pub fn validate_online_url(
+    raw: &str,
+    ralo_port: u16,
+    allow_private: bool,
+) -> Result<Url, &'static str> {
+    validate_mcp_url(raw, ralo_port, allow_private)
+}
+
 pub fn filter_resolved_addrs<I: IntoIterator<Item = SocketAddr>>(
     addrs: I,
     block_loopback: bool,
@@ -281,6 +289,15 @@ pub fn build_mcp_client(
         }))
         .build()
         .map_err(|_| "ai_client_loi")
+}
+
+pub fn build_online_client(
+    url: &Url,
+    ralo_port: u16,
+    allow_private: bool,
+    timeout_s: u64,
+) -> Result<Client, &'static str> {
+    build_mcp_client(url, ralo_port, allow_private, timeout_s)
 }
 
 pub fn build_supervisor_client(timeout_s: u64) -> Result<Client, &'static str> {

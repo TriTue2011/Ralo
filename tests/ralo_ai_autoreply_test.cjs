@@ -1197,7 +1197,7 @@ describe("RaloAiAutoReply.simulateIncoming — Groundedness, Quyền riêng tư 
       { id: "cat_online", label: "Kho Online", cong_khai: true, source_type: "online", source_config: { online_url: "https://kb.example.com/faq", online_auth_type: "bearer" } },
     ];
     const mcpCfg = baseConfig({
-      nguoi_la: { bat: true, ai_source_id: "gemini", che_do: "tu_gui", data_scope: ["cat_mcp", "cat_drive", "cat_online"] },
+      nguoi_la: { bat: true, ai_source_id: "gemini", che_do: "tu_gui", data_scope: ["cat_mcp", "cat_drive"] },
     });
 
     const sent = [];
@@ -1219,6 +1219,28 @@ describe("RaloAiAutoReply.simulateIncoming — Groundedness, Quyền riêng tư 
     assert.equal(rStub.sent, false);
     assert.equal(rStub.outcome, "nhap_khong_du_du_lieu");
     assert.equal(rStub.reason, "nguon_can_p2b");
+
+    // Nguồn online là nguồn cục bộ sẵn sàng: rỗng -> insufficient_evidence, có tài liệu đã đồng bộ -> trả lời grounded
+    const onlineOnlyCfg = baseConfig({
+      nguoi_la: { bat: true, ai_source_id: "gemini", che_do: "tu_gui", data_scope: ["cat_online"] },
+    });
+    const rOnlineEmpty = await env.RaloAiAutoReply.simulateIncoming(
+      onlineOnlyCfg,
+      mcpCats,
+      {},
+      { thread_type: "user", thread_id: "u_ext_on_1", sender_id: "u_ext_on_1", text: "Giá sản phẩm?", is_self: false, is_friend: false },
+      {
+        callAi: async () => { aiCalls += 1; return "Không được gọi"; },
+        sendMessage: async (tt, tid, text) => { sent.push({ tt, tid, text }); },
+        cooldownMap: new Map(),
+        nowMs: 5500,
+      }
+    );
+    assert.equal(aiCalls, 0);
+    assert.equal(sent.length, 0);
+    assert.equal(rOnlineEmpty.sent, false);
+    assert.equal(rOnlineEmpty.outcome, "nhap_khong_du_du_lieu");
+    assert.equal(rOnlineEmpty.reason, "insufficient_evidence");
 
     // Cắm adapter MCP tuỳ biến qua registerSourceAdapter mà không sửa lõi retrieveLocal
     env.RaloAiAutoReply.registerSourceAdapter("mcp", {
@@ -1277,17 +1299,18 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
       if (url === "/api/ai/kb/categories" && method === "POST") {
         if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
         const hasAuth = Boolean(body.auth_token);
+        const st = body.source_type || "upload";
         const created = {
           id: "cat_" + (categories.length + 1),
           label: body.label,
           cong_khai: Boolean(body.cong_khai),
           description: body.description || "",
-          source_type: body.source_type || "upload",
+          source_type: st,
           source_config: body.source_config || {},
           has_auth: hasAuth,
           auth_hint: hasAuth ? "…" + String(body.auth_token).slice(-4) : "",
-          adapter_ready: (body.source_type || "upload") === "upload",
-          adapter_note: (body.source_type || "upload") === "upload" ? "" : "nguon_nay_can_p2b",
+          adapter_ready: st === "upload" || st === "online",
+          adapter_note: (st === "upload" || st === "online") ? "" : "nguon_nay_can_p2b",
           doc_count: 0,
           total_bytes: 0,
         };
@@ -1379,10 +1402,12 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
 
     const onlineCard = root.querySelector('[data-cat-id="cat_1"]');
     assert.ok(onlineCard, "Card phạm trù online phải hiển thị");
-    assert.ok(onlineCard.textContent.includes("Kho online · P2b"));
+    assert.ok(onlineCard.textContent.includes("Kho online"));
+    assert.equal(onlineCard.textContent.includes("Kho online · P2b"), false);
+    assert.ok(onlineCard.querySelector('[data-kb-sync="cat_1"]'), "Card online phải có nút Đồng bộ ngay");
     assert.ok(onlineCard.textContent.includes("…9876"), "Phải hiển thị auth_hint đã che");
     assert.equal(onlineCard.textContent.includes("secret-bearer-token-9876"), false, "Không được lộ token thô ra DOM");
-    assert.equal(onlineCard.querySelector('[data-kb-upload="cat_1"]'), null, "Nguồn P2b không được hiển thị ô upload tệp cục bộ");
+    assert.equal(onlineCard.querySelector('[data-kb-upload="cat_1"]'), null, "Nguồn online không được hiển thị ô upload tệp cục bộ");
 
     // 2. Mở form sửa nguồn trên card và lưu PUT
     const editBtn = onlineCard.querySelector(".ai-kb-edit-source-btn");

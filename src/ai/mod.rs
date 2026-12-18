@@ -15,6 +15,10 @@ pub mod autoreply;
 pub mod ha;
 pub mod kb;
 pub mod mcp;
+pub mod online_convert;
+pub mod online_sync;
+#[cfg(test)]
+mod online_tests;
 pub mod openai;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;

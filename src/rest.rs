@@ -7,6 +7,7 @@ use crate::{auth::{self, Auth}, config::Config, zalo::{http::ZaloEndpoints, qr_l
 mod zalo_login;
 mod receive;
 mod send;
+pub(crate) use send::{EffectiveTtl, effective_server_ttl};
 mod auto_delete;
 mod attachment;
 pub(crate) mod upload_policy;
@@ -192,6 +193,7 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
             runtime.mobile.start_background();
             runtime.start_mobile_local_workers();
         }
+        runtime.start_kb_online_sync_worker();
     }
     let devices=zalo.devices.clone();
     let qr=Arc::new(account_qr::AccountQr::new(endpoints));
@@ -373,6 +375,7 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
         .route("/api/ai/kb/categories/{id}", axum::routing::put(ai_autoreply_api::update_category).delete(ai_autoreply_api::delete_category))
         .route("/api/ai/kb/categories/{id}/docs", get(ai_autoreply_api::list_docs).post(ai_autoreply_api::upload_doc))
         .route("/api/ai/kb/categories/{id}/docs/{doc_id}", axum::routing::delete(ai_autoreply_api::delete_doc))
+        .route("/api/ai/kb/categories/{id}/sync", post(ai_autoreply_api::sync_online_category))
         .route("/api/notifications", get(notifications_api::list))
         .route("/api/notifications/read", post(notifications_api::mark_read))
         .route("/api/thread/{id}/export", get(export_api::export_thread))

@@ -38,7 +38,7 @@ use crate::mobile::{
     },
     profile_friends::*,
     session::MobileSession,
-    upload::{ChatUploadKind, upload_chat_media_caching},
+    upload::{ChatUploadKind, upload_chat_media},
 };
 
 /// 69 hành động bổ sung chạy qua phiên Điện thoại (khớp bảng capability `account_mode.rs`).
@@ -316,7 +316,7 @@ async fn handle_upload_attachment(
     };
 
     let client = mobile_http_client(app, session_gen).await?;
-    let uploaded = match upload_chat_media_caching(
+    let uploaded = match upload_chat_media(
         &client,
         session,
         &file.data,
@@ -331,7 +331,7 @@ async fn handle_upload_attachment(
     )
     .await
     {
-        Ok(outcome) => outcome.value,
+        Ok(uploaded) => uploaded,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
 
@@ -387,7 +387,7 @@ async fn handle_upload_product_photo(
     };
 
     let client = mobile_http_client(app, session_gen).await?;
-    let uploaded = match upload_chat_media_caching(
+    let uploaded = match upload_chat_media(
         &client,
         session,
         &file.data,
@@ -402,7 +402,7 @@ async fn handle_upload_product_photo(
     )
     .await
     {
-        Ok(outcome) => outcome.value,
+        Ok(uploaded) => uploaded,
         Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
     };
 

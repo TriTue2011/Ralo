@@ -75,6 +75,17 @@ where
                 if let Some(msg) = obj.remove("__ralo_message") {
                     envelope["message"] = msg;
                 }
+                if let Some(v) = obj.remove("__ttl_ap_dung_ms") {
+                    envelope["ttl_ap_dung_ms"] = v;
+                }
+                if let Some(v) = obj.remove("__ttl_canh_bao") {
+                    envelope["ttl_canh_bao"] = v;
+                }
+                if let Some(warn) = obj.remove("__ttl_warning")
+                    && let Some(warn_str) = warn.as_str()
+                {
+                    send::append_warning(&mut envelope, warn_str);
+                }
             }
             envelope["data"] = data;
             Json(envelope).into_response()

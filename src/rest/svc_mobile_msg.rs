@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use super::super::{
     App, error,
     send::{
-        attach_ralo_auto_delete, bad, explicit_ttl_given, parse_ralo_auto_delete,
-        resolve_mobile_conv_ttl, send_json_response,
+        EffectiveTtl, attach_effective_ttl_fields, attach_mobile_svc_ttl_envelope_fields,
+        attach_ralo_auto_delete, bad, effective_server_ttl, explicit_ttl_given,
+        parse_ralo_auto_delete, resolve_mobile_send_ttl, send_json_response,
     },
 };
 use super::mobile_common::{
@@ -1388,12 +1389,17 @@ async fn execute(
             };
             let tid_str = tid.to_string();
             let canonical_tid = id_map.canonical_id(id_kind, &tid_str);
-            let effective_ms = if let Some(ref ingress) = ingress_opt {
-                resolve_mobile_conv_ttl(app, ingress, is_group, &canonical_tid, &tid_str, ttl_arg)
+            let (wire_ttl_u64, effective_ttl) = if let Some(ref ingress) = ingress_opt {
+                resolve_mobile_send_ttl(app, ingress, is_group, &canonical_tid, &tid_str, ttl_arg)
             } else {
-                ttl_arg.0
+                (
+                    ttl_arg.0,
+                    effective_server_ttl(true, is_group, ttl_arg, 0_u64),
+                )
             };
-            let reply_ttl_ms = i64::try_from(effective_ms)
+            let reply_ttl_ms = i64::try_from(wire_ttl_u64)
+                .map_err(|_| bad("ttl vuot qua gioi han"))?;
+            let applied_ttl_i64 = i64::try_from(effective_ttl.applied_ms)
                 .map_err(|_| bad("ttl vuot qua gioi han"))?;
             let tag2_ttl = if let Some(qt) = explicit_qmsg_ttl {
                 qt
@@ -1499,8 +1505,8 @@ async fn execute(
                     "attach": attach_json,
                 }
             });
-            if reply_ttl_ms > 0 {
-                raw["ttl"] = json!(reply_ttl_ms);
+            if applied_ttl_i64 > 0_i64 {
+                raw["ttl"] = json!(applied_ttl_i64);
             }
             if !mentions.is_empty() {
                 raw["mentions"] = json!(mentions);
@@ -1571,17 +1577,24 @@ async fn execute(
                 {
                     Ok(()) => {
                         app.zalo.start_mobile_local_workers();
-                        Ok(json!({
+                        let mut out = json!({
                             "msgId": mid,
                             "cliMsgId": cid.to_string(),
                             "__ralo_auto_delete": resp["ralo_auto_delete"],
                             "__ralo_message": resp["message"],
-                        }))
+                        });
+                        attach_mobile_svc_ttl_envelope_fields(&mut out, effective_ttl, is_group);
+                        Ok(out)
                     }
-                    Err(_) => Err(send_json_response(resp)),
+                    Err(_) => {
+                        attach_effective_ttl_fields(&mut resp, effective_ttl, is_group);
+                        Err(send_json_response(resp))
+                    }
                 }
             } else {
-                Ok(json!({ "msgId": mid, "cliMsgId": cid.to_string() }))
+                let mut out = json!({ "msgId": mid, "cliMsgId": cid.to_string() });
+                attach_mobile_svc_ttl_envelope_fields(&mut out, effective_ttl, is_group);
+                Ok(out)
             }
         }
         "forward_message" => {
@@ -1612,16 +1625,34 @@ async fn execute(
                 IdKind::User
             };
             let mut results = Vec::with_capacity(dest_ids.len());
+            let mut first_ignored: Option<EffectiveTtl> = None;
+            let mut last_ttl: Option<EffectiveTtl> = None;
             for dest_id in dest_ids {
                 let dest_str = dest_id.to_string();
                 let canonical_dest = id_map.canonical_id(id_kind, &dest_str);
-                let effective_ttl_u64 = if let Some(ref ingress) = ingress_opt {
-                    resolve_mobile_conv_ttl(app, ingress, is_group, &canonical_dest, &dest_str, ttl_arg)
+                let (wire_ttl_u64, effective_ttl) = if let Some(ref ingress) = ingress_opt {
+                    resolve_mobile_send_ttl(
+                        app,
+                        ingress,
+                        is_group,
+                        &canonical_dest,
+                        &dest_str,
+                        ttl_arg,
+                    )
                 } else {
-                    ttl_arg.0
+                    (
+                        ttl_arg.0,
+                        effective_server_ttl(true, is_group, ttl_arg, 0_u64),
+                    )
                 };
-                let ttl_ms = i64::try_from(effective_ttl_u64)
+                let wire_ttl_ms = i64::try_from(wire_ttl_u64)
                     .map_err(|_| bad("ttl vuot qua gioi han"))?;
+                let applied_ttl_i64 = i64::try_from(effective_ttl.applied_ms)
+                    .map_err(|_| bad("ttl vuot qua gioi han"))?;
+                if first_ignored.is_none() && effective_ttl.ignored_request_ms.is_some() {
+                    first_ignored = Some(effective_ttl);
+                }
+                last_ttl = Some(effective_ttl);
                 let cid = crate::zalo::chat::new_client_id() as i64;
                 let (iv, tracking) = random_iv_and_tracking()
                     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
@@ -1650,7 +1681,7 @@ async fn execute(
                 .to_string();
 
                 let (cmd, sub_cmd, dest_type, frame_body) = if is_group {
-                    let body_bytes = build_forward_group_body(&message, &ref_json, ttl_ms)
+                    let body_bytes = build_forward_group_body(&message, &ref_json, wire_ttl_ms)
                         .map_err(|e| bad(&e.to_string()))?;
                     (207_i16, 1_i8, 4_i8, body_bytes)
                 } else {
@@ -1659,7 +1690,7 @@ async fn execute(
                         &session.crypt_key,
                         &iv,
                         &ref_json,
-                        ttl_ms,
+                        wire_ttl_ms,
                     )
                     .map_err(|e| bad(&e.to_string()))?;
                     (113_i16, 41_i8, 3_i8, body_bytes)
@@ -1708,19 +1739,25 @@ async fn execute(
                         "msgType": "webchat",
                         "content": message,
                     });
-                    if ttl_ms > 0 {
-                        raw["ttl"] = json!(ttl_ms);
+                    if applied_ttl_i64 > 0_i64 {
+                        raw["ttl"] = json!(applied_ttl_i64);
                     }
                     let key = if is_group { "groupMsgs" } else { "msgs" };
                     let _ = ingress.handle_from(json!({ key: [raw] }), "mobile").await;
                 }
-                results.push(json!({
+                let mut item = json!({
                     "thread_id": canonical_dest,
                     "msgId": mid,
                     "cliMsgId": cid.to_string(),
-                }));
+                });
+                attach_effective_ttl_fields(&mut item, effective_ttl, is_group);
+                results.push(item);
             }
-            Ok(json!({ "results": results }))
+            let mut out = json!({ "results": results });
+            if let Some(summary_ttl) = first_ignored.or(last_ttl) {
+                attach_mobile_svc_ttl_envelope_fields(&mut out, summary_ttl, is_group);
+            }
+            Ok(out)
         }
         "send_delivered_event" => {
             let kind = parse_thread_kind(body)?;
