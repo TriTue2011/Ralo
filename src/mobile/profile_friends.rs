@@ -582,7 +582,7 @@ pub fn build_read_contact_tab_params(ts_ms: i64) -> Vec<u8> {
     buf
 }
 
-/// Builds inner HTTP parameters for `/api/friend/phonebook/v2/get`
+/// Builds inner HTTP parameters for `/api/contact/getCurrentPhonebook`
 /// (`tham-khao/apk-26-11-02/java-dex4/sources/defpackage/rzi.java:58-65`).
 pub fn build_phonebook_v2_params(page: usize, uid_from: Option<i64>) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();

@@ -77,10 +77,15 @@ fn service_fields(meta: &Value) -> Value {
 }
 
 pub(super) fn catalog_value() -> Value {
+    catalog_value_for_mode(crate::accounts::SessionMode::Pc)
+}
+
+pub(super) fn catalog_value_for_mode(mode: crate::accounts::SessionMode) -> Value {
     let metadata: Value = serde_json::from_str(include_str!("svc_catalog.json")).unwrap();
     let kiem_chung_raw: Value = serde_json::from_str(include_str!("svc_kiem_chung.json")).unwrap();
     let mut kiem_chung_map: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut kiem_chung_meta: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut supported_count: usize = 0_usize;
     let mut kc_da: usize = 0_usize;
     let mut kc_noi_san: usize = 0_usize;
     let mut kc_moi_lam: usize = 0_usize;
@@ -90,8 +95,13 @@ pub(super) fn catalog_value() -> Value {
     let mut kc_404: usize = 0_usize;
     let mut kc_loi: usize = 0_usize;
     let services: Vec<Value> = include_str!("svc_actions.txt").split_whitespace().map(|action| {
-        let supported = svc::IMPLEMENTED.contains(&action);
         let meta = &metadata[action];
+        let mobile_only = meta["mobile_only"].as_bool().unwrap_or(false);
+        let supported = svc::IMPLEMENTED.contains(&action)
+            || (mobile_only && mode == crate::accounts::SessionMode::Mobile);
+        if supported {
+            supported_count += 1_usize;
+        }
         let manual_reason = meta["manual"].as_str();
         let kc_state = kiem_chung_state(&kiem_chung_raw, action, manual_reason.is_some());
         match kc_state {
@@ -110,17 +120,23 @@ pub(super) fn catalog_value() -> Value {
         }
         let reason = if supported {
             ""
+        } else if mobile_only {
+            "Tính năng này chỉ có ở chế độ Điện thoại."
         } else {
             manual_reason.unwrap_or("Chưa triển khai trong Rust; thao tác này trả HTTP 501.")
         };
-        json!({"action":action,"addon":action,"addon_no":null,"group":meta["group"].as_str().unwrap_or("khac"),
+        let mut item = json!({"action":action,"addon":action,"addon_no":null,"group":meta["group"].as_str().unwrap_or("khac"),
             "label":meta["label"].as_str().unwrap_or(action),"desc":"","status":if supported {"supported"} else {"manual"},
             "fields":service_fields(meta),"thread":meta["thread"].as_str().unwrap_or("none"),
-            "danger":meta["danger"].as_bool().unwrap_or(false),"body_unverified":false,"pc":null,
-            "reason":reason})
+            "danger":meta["danger"].as_bool().unwrap_or(false),"body_unverified":false,"pc":null,"mobile_only":mobile_only,
+            "reason":reason});
+        if let Some(required_any) = meta.get("required_any") {
+            item["required_any"] = required_any.clone();
+        }
+        item
     }).collect();
     let total: usize = services.len();
-    json!({"services":services,"counts":{"total":total,"supported":svc::IMPLEMENTED.len(),"manual":total-svc::IMPLEMENTED.len(),"total_96":0,
+    json!({"services":services,"counts":{"total":total,"supported":supported_count,"manual":total-supported_count,"total_96":0,
             "kiem_chung":Value::Object(kiem_chung_map),
             "kiem_chung_meta":Value::Object(kiem_chung_meta),
             "kiem_chung_counts":{"da_kiem_chung":kc_da,"noi_san":kc_noi_san,"moi_lam":kc_moi_lam,"chua_kiem_chung":kc_chua,"co_tac_dung_chua_kiem":kc_co_tac_dung,"manual":kc_manual,"zalo_404_bo":kc_404,"loi":kc_loi}},
@@ -149,7 +165,7 @@ pub(super) fn catalog_value() -> Value {
 
 pub(super) async fn catalog(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !authenticated(&app, &headers) { return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app"); }
-    Json(catalog_value()).into_response()
+    Json(catalog_value_for_mode(app.zalo.mode())).into_response()
 }
 
 // B8: hop tinh trang dich vu / chan doan da che.
@@ -235,7 +251,7 @@ pub(super) fn service_status_trace(app: &App) -> String {
         v["webui"].as_bool().unwrap_or(false),
         v["da_dang_nhap_zalo"].as_bool().unwrap_or(false)));
     out.push_str(&format!("handler (tong {}):\n", h["total"].as_u64().unwrap_or(0)));
-    for kind in ["wire", "zca", "native", "multistep", "legacy", "upload", "manual", "chua_trien_khai"] {
+    for kind in ["wire", "zca", "native", "multistep", "legacy", "upload", "manual", "mobile_only", "chua_trien_khai"] {
         out.push_str(&format!("  {}: {}\n", kind, h["handler"][kind].as_u64().unwrap_or(0)));
     }
     out.push_str(&format!("unverified (zca hoac multistep): {}\n", h["unverified_count"].as_u64().unwrap_or(0)));
@@ -295,11 +311,11 @@ mod tests {
         let services=catalog["services"].as_array().unwrap();
         assert_eq!(services.len(),include_str!("svc_actions.txt").split_whitespace().count());
         assert_eq!(services.iter().filter(|s|s["status"]=="supported").count(),9);
-        assert_eq!(catalog["counts"]["total"].as_u64(), Some(328_u64));
-        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 328_usize);
+        assert_eq!(catalog["counts"]["total"].as_u64(), Some(329_u64));
+        assert_eq!(catalog["counts"]["kiem_chung"].as_object().unwrap().len(), 329_usize);
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["noi_san"].as_u64(), Some(24_u64));
-        assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(55_u64));
+        assert_eq!(catalog["counts"]["kiem_chung_counts"]["moi_lam"].as_u64(), Some(56_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["da_kiem_chung"].as_u64(), Some(40_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["zalo_404_bo"].as_u64(), Some(6_u64));
         assert_eq!(catalog["counts"]["kiem_chung_counts"]["loi"].as_u64(), Some(5_u64));
@@ -321,6 +337,18 @@ mod tests {
         for action in svc::IMPLEMENTED {
             assert!(services.iter().any(|s|s["action"]==*action&&s["status"]=="supported"));
         }
+        let send_loc_pc = services.iter().find(|s| s["action"] == "send_location").unwrap();
+        assert_eq!(send_loc_pc["status"], "manual");
+        assert_eq!(send_loc_pc["mobile_only"], true);
+        assert_eq!(send_loc_pc["reason"], "Tính năng này chỉ có ở chế độ Điện thoại.");
+        assert_eq!(catalog["counts"]["supported"].as_u64(), Some(9_u64));
+        let mob = catalog_value_for_mode(crate::accounts::SessionMode::Mobile);
+        let send_loc_mob = mob["services"].as_array().unwrap().iter().find(|s| s["action"] == "send_location").unwrap();
+        assert_eq!(send_loc_mob["status"], "supported");
+        assert_eq!(send_loc_mob["mobile_only"], true);
+        assert_eq!(send_loc_mob["reason"], "");
+        assert_eq!(mob["counts"]["supported"].as_u64(), Some(10_u64));
+        assert_eq!(mob["counts"]["manual"].as_u64(), Some(319_u64));
         let root=crate::test_support::Fixture::new();
         std::fs::create_dir(root.0.join("logs")).unwrap();
         std::fs::write(root.0.join("logs/app.log"),"password=fake-log-secret").unwrap();
@@ -342,7 +370,7 @@ mod tests {
         }
         let (_, _, st) = super::super::tests::send(&app, "GET", "/api/svc/status", &cookie, "").await;
         let h = &st["handler"];
-        assert_eq!(h["total"].as_u64(), Some(328_u64));
+        assert_eq!(h["total"].as_u64(), Some(329_u64));
         assert_eq!(h["handler"]["wire"].as_u64(), Some(82_u64));
         assert_eq!(h["handler"]["zca"].as_u64(), Some(169_u64));
         assert_eq!(h["handler"]["native"].as_u64(), Some(48_u64));
@@ -350,18 +378,19 @@ mod tests {
         assert_eq!(h["handler"]["legacy"].as_u64(), Some(6_u64));
         assert_eq!(h["handler"]["upload"].as_u64(), Some(5_u64));
         assert_eq!(h["handler"]["manual"].as_u64(), Some(3_u64));
+        assert_eq!(h["handler"]["mobile_only"].as_u64(), Some(1_u64));
         assert_eq!(h["handler"]["chua_trien_khai"].as_u64(), Some(0_u64));
         assert_eq!(h["unverified_count"].as_u64(), Some(184_u64));
         assert_eq!(h["unverified"].as_array().unwrap().len(), 184_usize);
         assert_eq!(st["kiem_chung"]["da_kiem_chung"].as_u64(), Some(40_u64));
         assert_eq!(st["kiem_chung"]["noi_san"].as_u64(), Some(24_u64));
-        assert_eq!(st["kiem_chung"]["moi_lam"].as_u64(), Some(55_u64));
+        assert_eq!(st["kiem_chung"]["moi_lam"].as_u64(), Some(56_u64));
         assert_eq!(st["kiem_chung"]["chua_kiem_chung"].as_u64(), Some(71_u64));
         assert_eq!(st["kiem_chung"]["co_tac_dung_chua_kiem"].as_u64(), Some(124_u64));
         assert_eq!(st["kiem_chung"]["manual"].as_u64(), Some(3_u64));
         assert_eq!(st["kiem_chung"]["zalo_404_bo"].as_u64(), Some(6_u64));
         assert_eq!(st["kiem_chung"]["loi"].as_u64(), Some(5_u64));
-        assert_eq!(st["chua_kiem_chung"].as_array().unwrap().len(), 250_usize);
+        assert_eq!(st["chua_kiem_chung"].as_array().unwrap().len(), 251_usize);
         // Khong lo uid / so dien thoai / cookie / khoa.
         let raw = st.to_string();
         assert!(!raw.contains("\"uid\""), "status phai che uid");
@@ -383,5 +412,27 @@ mod tests {
         assert!(text.contains("Tài khoản: dang nhap="), "trace phai co fallback 'Tài khoản' khi chua co nhan");
         assert!(!text.contains("fake-secret-version"));
         assert!(!text.contains("cookie=") && !text.contains("cookie:"), "trace khong duoc chua gia tri cookie");
+    }
+
+    #[test]
+    fn get_conversation_media_catalog_declares_at_least_one_id() {
+        let catalog = catalog_value();
+        let svc = catalog["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["action"] == "get_conversation_media")
+            .expect("get_conversation_media in catalog");
+        assert_eq!(svc["required_any"], json!([["groupId", "threadId"]]));
+        let fields = svc["fields"].as_array().unwrap();
+        for key in ["groupId", "threadId"] {
+            let f = fields
+                .iter()
+                .find(|f| f["key"] == key)
+                .unwrap_or_else(|| panic!("missing field {key}"));
+            assert_eq!(f["required"], json!(false), "{key} must not be individually required");
+            let label = f["label"].as_str().unwrap_or("");
+            assert!(label.contains("ít nhất một"), "{key} label missing any-of hint: {label}");
+        }
     }
 }

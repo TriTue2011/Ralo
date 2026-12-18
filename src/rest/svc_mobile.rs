@@ -18,7 +18,14 @@ use super::super::{
     send::{self, bad, text},
 };
 use crate::mobile::{
-    constants::{CLIENT_VERSION_IOS, ERR_FEMC_INVALID_SESSION, ERR_SESSION_EXPIRED},
+    constants::{
+        CLIENT_TYPE_IOS, CLIENT_VERSION_IOS, DEFAULT_DEVICE_TYPE, ERR_FEMC_INVALID_SESSION,
+        ERR_SESSION_EXPIRED,
+    },
+    contacts::{
+        CMD_BATCH_PROFILES, CMD_SINGLE_PROFILE, SUBCMD_BATCH_PROFILES, SUBCMD_SINGLE_PROFILE,
+        build_batch_profiles_socket_params, build_single_profile_socket_params,
+    },
     crypto::extract_zcid_identity,
     login::MobileError,
     personal::*,
@@ -250,21 +257,52 @@ async fn execute(
             Ok(json!({ "user_id": uid.to_string(), "is_block_feed": is_block }))
         }
         "get_my_profile" => {
-            let hosts = resolve_hosts(app, session_gen, resolve_tapi_hosts(&session)).await?;
-            let mut params = BTreeMap::new();
-            params.insert("id".to_owned(), session.uid.to_string());
-            params.insert("avatarSize".to_owned(), "240".to_owned());
-            params.insert("method".to_owned(), "getProfile".to_owned());
-            params.insert("fromProfilePage".to_owned(), "1".to_owned());
-            let raw = http_get(
-                app,
-                session_gen,
-                &session,
-                &hosts,
-                "/api/contact/getProfile?",
-                &params,
-            )
-            .await?;
+            let socket_raw = if let Some(uid_u32) = u32::try_from(session.uid).ok().filter(|&u| u > 0)
+            {
+                let params = build_single_profile_socket_params(
+                    uid_u32 as i32,
+                    0,
+                    DEFAULT_DEVICE_TYPE,
+                );
+                match socket_call_checked(
+                    app,
+                    session_gen,
+                    CMD_SINGLE_PROFILE,
+                    SUBCMD_SINGLE_PROFILE,
+                    params,
+                )
+                .await
+                {
+                    Ok(v) => Some(v),
+                    Err((err_gen, err)) if is_mobile_auth_error(&err) => {
+                        return Err(mobile_error_response(app, err_gen, err).await);
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let raw = match socket_raw {
+                Some(v) => v,
+                None => {
+                    let hosts =
+                        resolve_hosts(app, session_gen, resolve_tapi_hosts(&session)).await?;
+                    let mut params = BTreeMap::new();
+                    params.insert("id".to_owned(), session.uid.to_string());
+                    params.insert("avatarSize".to_owned(), "240".to_owned());
+                    params.insert("method".to_owned(), "getProfile".to_owned());
+                    params.insert("fromProfilePage".to_owned(), "1".to_owned());
+                    http_get(
+                        app,
+                        session_gen,
+                        &session,
+                        &hosts,
+                        "/api/contact/getProfile?",
+                        &params,
+                    )
+                    .await?
+                }
+            };
             let data = normalize_my_profile(&raw, session.uid);
             let uid_str = app
                 .zalo
@@ -462,7 +500,54 @@ async fn execute(
             }
         }
         "get_user_info" => {
-            let targets = parse_user_ids_list(&app.zalo.mobile.id_map(), body)?;
+            let id_map = app.zalo.mobile.id_map();
+            let targets = parse_user_ids_list(&id_map, body)?;
+            let socket_uids: Vec<i32> = targets
+                .iter()
+                .filter_map(|(_, uid)| {
+                    u32::try_from(*uid)
+                        .ok()
+                        .filter(|&u| u > 0)
+                        .map(|u| u as i32)
+                })
+                .collect();
+            if socket_uids.len() == targets.len() {
+                let params = build_batch_profiles_socket_params(
+                    CLIENT_TYPE_IOS,
+                    CLIENT_VERSION_IOS,
+                    &socket_uids,
+                );
+                match socket_call_checked(
+                    app,
+                    session_gen,
+                    CMD_BATCH_PROFILES,
+                    SUBCMD_BATCH_PROFILES,
+                    params,
+                )
+                .await
+                {
+                    Ok(raw) => {
+                        let requested_uids: Vec<i64> =
+                            targets.iter().map(|(_, u)| *u).collect();
+                        let entries = extract_batch_profile_entries(&raw, &requested_uids)
+                            .into_iter()
+                            .map(|(uid_i64, item)| {
+                                canonicalize_profile_entry(
+                                    &id_map,
+                                    &uid_i64.to_string(),
+                                    uid_i64,
+                                    &item,
+                                )
+                            })
+                            .collect();
+                        return Ok(normalize_user_info_map(entries));
+                    }
+                    Err((err_gen, err)) if is_mobile_auth_error(&err) => {
+                        return Err(mobile_error_response(app, err_gen, err).await);
+                    }
+                    Err(_) => {}
+                }
+            }
             let hosts = resolve_hosts(app, session_gen, resolve_tapi_hosts(&session)).await?;
             let client = match app.zalo.mobile.http_client() {
                 Ok(c) => c,
@@ -487,8 +572,7 @@ async fn execute(
                     Ok(v) => v,
                     Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
                 };
-                let normalized = normalize_profile_obj(&raw, uid_i64);
-                entries.push((bare_uid, normalized));
+                entries.push(canonicalize_profile_entry(&id_map, &bare_uid, uid_i64, &raw));
             }
             Ok(normalize_user_info_map(entries))
         }
@@ -622,6 +706,35 @@ async fn mobile_error_response(app: &App, session_gen: u64, err: MobileError) ->
         })),
     )
         .into_response()
+}
+
+fn is_mobile_auth_error(err: &MobileError) -> bool {
+    matches!(
+        err,
+        MobileError::SessionExpired { .. }
+            | MobileError::Server {
+                code: ERR_SESSION_EXPIRED | ERR_FEMC_INVALID_SESSION,
+                ..
+            }
+    )
+}
+
+fn canonicalize_profile_entry(
+    id_map: &crate::mobile::id_map::IdMapStore,
+    uid_str: &str,
+    uid_i64: i64,
+    raw: &Value,
+) -> (String, Value) {
+    let mut norm = normalize_profile_obj(raw, uid_i64);
+    let canon = id_map.canonical_id(crate::mobile::id_map::IdKind::User, uid_str);
+    if let Some(obj) = norm.as_object_mut() {
+        for k in ["id", "userId", "uid"] {
+            if obj.contains_key(k) {
+                obj.insert(k.to_owned(), json!(canon));
+            }
+        }
+    }
+    (canon, norm)
 }
 
 async fn resolve_hosts(
@@ -910,7 +1023,10 @@ fn parse_user_ids_list(
     id_map: &crate::mobile::id_map::IdMapStore,
     body: &Value,
 ) -> Result<Vec<(String, i64)>, Response> {
-    let Some(val) = body.get("user_id").filter(|v| !v.is_null() && *v != "") else {
+    let Some(val) = ["user_id", "ids", "uid"]
+        .iter()
+        .find_map(|&k| body.get(k).filter(|v| !v.is_null() && *v != ""))
+    else {
         return Err(bad("thieu user_id"));
     };
     let raw_items: Vec<String> = match val {

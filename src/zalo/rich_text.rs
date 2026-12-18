@@ -1,9 +1,11 @@
 //! Định dạng chữ cho tin nhắn Zalo: markdown nhẹ, tự nhấn mạnh số, emoji, style UTF-16 và kiểm tra ai_markup.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_STYLES: usize = 200;
 const HEADING_MAX: usize = 60;
+const AI_FAKE_TAG_MAX_LEN: usize = 24;
 
 pub const STYLE_SIZE: &[&str] = &["off", "small", "big", "auto"];
 pub const STYLE_COLOR: &[&str] = &["off", "auto", "red", "orange", "yellow", "green"];
@@ -26,6 +28,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("vàng", "yellow"),
     ("vang", "yellow"),
     ("xanh", "green"),
+    ("lam", "green"),
     ("nhỏ", "small"),
     ("nho", "small"),
     ("to", "big"),
@@ -272,6 +275,11 @@ fn size_code(name: &str) -> Option<&'static str> {
     lookup_pair(SIZES, name)
 }
 
+fn is_known_tag(raw_name: &str) -> bool {
+    let name = alias_name(raw_name);
+    color_code(name).is_some() || size_code(name).is_some()
+}
+
 fn token_ok(tok: &str) -> bool {
     COLORS.iter().any(|&(_, c)| c == tok)
         || SIZES.iter().any(|&(_, s)| s == tok)
@@ -422,9 +430,29 @@ fn runs(chars: &[char], marks: &[BTreeSet<&'static str>]) -> Vec<Value> {
     out
 }
 
-fn closer_ahead(chars: &[char], marker: &[char], i: usize) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharMask {
+    Normal,
+    Skip,
+    Literal,
+}
+
+fn closer_ahead(chars: &[char], marker: &[char], i: usize, char_masks: &[CharMask]) -> bool {
     let start = i + marker.len();
-    start < chars.len() && chars[start..].windows(marker.len()).any(|w| w == marker)
+    start < chars.len()
+        && chars[start..]
+            .windows(marker.len())
+            .enumerate()
+            .any(|(offset, w)| {
+                w == marker
+                    && (0..marker.len()).all(|k| {
+                        char_masks
+                            .get(start + offset + k)
+                            .copied()
+                            .unwrap_or(CharMask::Normal)
+                            == CharMask::Normal
+                    })
+            })
 }
 
 fn parse_tag(chars: &[char], i: usize) -> Option<(bool, String, usize)> {
@@ -455,7 +483,686 @@ fn parse_tag(chars: &[char], i: usize) -> Option<(bool, String, usize)> {
     None
 }
 
-fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTreeSet<&'static str>>) {
+fn is_inline_escape(c: char) -> bool {
+    matches!(c, '*' | '_' | '~' | '{' | '}' | '\\' | '#' | '-')
+}
+
+fn is_inline_escape_byte(b: u8) -> bool {
+    matches!(b, b'*' | b'_' | b'~' | b'{' | b'}' | b'\\' | b'#' | b'-')
+}
+
+fn parse_ai_fake_tag(chars: &[char], i: usize) -> Option<usize> {
+    if i >= chars.len() || chars[i] != '{' {
+        return None;
+    }
+    let mut pos = i + 1;
+    if pos < chars.len() && chars[pos] == '/' {
+        pos += 1;
+    }
+    let mut raw = String::new();
+    let mut raw_count = 0usize;
+    while pos < chars.len() {
+        let ch = chars[pos];
+        if ch == '}' {
+            if raw.is_empty() {
+                return None;
+            }
+            let name: String = raw.nfc().collect();
+            let mut count = 0usize;
+            let mut has_letter = false;
+            for nch in name.chars() {
+                count += 1;
+                if count > AI_FAKE_TAG_MAX_LEN {
+                    return None;
+                }
+                if nch.is_alphabetic() {
+                    has_letter = true;
+                } else if !matches!(nch, ' ' | '_' | '-') {
+                    return None;
+                }
+            }
+            if has_letter && !is_known_tag(&name) {
+                return Some(pos + 1);
+            }
+            return None;
+        }
+        if matches!(ch, '{' | '\n' | '\r') || raw_count >= AI_FAKE_TAG_MAX_LEN * 4 {
+            return None;
+        }
+        raw.push(ch);
+        raw_count += 1;
+        pos += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonState {
+    ObjStart,
+    ObjColon,
+    ObjValue,
+    ObjCommaOrEnd,
+    ObjKey,
+    ArrStart,
+    ArrValue,
+    ArrCommaOrEnd,
+}
+
+struct JsonFrame {
+    start: usize,
+    state: JsonState,
+    valid_children: Vec<(usize, usize)>,
+    first_str_bracket: Option<usize>,
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
+    let end = pos.checked_add(4)?;
+    let slice = bytes.get(pos..end)?;
+    let mut val = 0u16;
+    for &b in slice {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(d);
+    }
+    Some(val)
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Result<usize, usize> {
+    let n = bytes.len();
+    if bytes.get(start) != Some(&b'"') {
+        return Err(start.saturating_add(1).min(n));
+    }
+    let mut pos = start + 1;
+    while pos < n {
+        let b = bytes[pos];
+        if b < 0x20 {
+            return Err(pos);
+        }
+        if b == b'"' {
+            return Ok(pos + 1);
+        }
+        if b == b'\\' {
+            pos += 1;
+            if pos >= n {
+                return Err(n);
+            }
+            match bytes[pos] {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    pos += 1;
+                }
+                b'u' => {
+                    pos += 1;
+                    let Some(code) = parse_hex4(bytes, pos) else {
+                        return Err(pos);
+                    };
+                    pos += 4;
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(pos);
+                    }
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if bytes.get(pos..pos + 2) != Some(b"\\u") {
+                            return Err(pos);
+                        }
+                        pos += 2;
+                        let Some(low) = parse_hex4(bytes, pos) else {
+                            return Err(pos);
+                        };
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(pos);
+                        }
+                        pos += 4;
+                    }
+                }
+                _ => return Err(pos),
+            }
+            continue;
+        }
+        pos += 1;
+    }
+    Err(n)
+}
+
+fn scan_json_number(bytes: &[u8], start: usize) -> Result<usize, usize> {
+    let n = bytes.len();
+    let mut pos = start;
+    if pos < n && bytes[pos] == b'-' {
+        pos += 1;
+    }
+    if pos >= n {
+        return Err(pos);
+    }
+    match bytes[pos] {
+        b'0' => pos += 1,
+        b'1'..=b'9' => {
+            pos += 1;
+            while pos < n && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+        }
+        _ => return Err(pos),
+    }
+    if pos < n && bytes[pos] == b'.' {
+        pos += 1;
+        if pos >= n || !bytes[pos].is_ascii_digit() {
+            return Err(pos);
+        }
+        while pos < n && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    if pos < n && matches!(bytes[pos], b'e' | b'E') {
+        pos += 1;
+        if pos < n && matches!(bytes[pos], b'+' | b'-') {
+            pos += 1;
+        }
+        if pos >= n || !bytes[pos].is_ascii_digit() {
+            return Err(pos);
+        }
+        while pos < n && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+    Ok(pos)
+}
+
+fn scan_json_literal(bytes: &[u8], start: usize, lit: &[u8]) -> Result<usize, usize> {
+    for (k, &expected) in lit.iter().enumerate() {
+        let idx = start + k;
+        let Some(&actual) = bytes.get(idx) else {
+            return Err(bytes.len());
+        };
+        if actual != expected {
+            return Err(idx);
+        }
+    }
+    Ok(start + lit.len())
+}
+
+const JSON_SCAN_FAILED: usize = usize::MAX;
+
+fn set_json_memo(memo: &mut Vec<usize>, n: usize, idx: usize, val: usize) {
+    if memo.is_empty() {
+        memo.resize(n, 0);
+    }
+    memo[idx] = val;
+}
+
+fn find_first_container_in_slice(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut k = start;
+    while k < end {
+        if bytes[k] == b'\\' && k + 1 < end && is_inline_escape_byte(bytes[k + 1]) {
+            k += 2;
+            continue;
+        }
+        if matches!(bytes[k], b'{' | b'[') {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn record_string_bracket(frame: &mut JsonFrame, bytes: &[u8], str_start: usize, scan_end: usize) {
+    if frame.first_str_bracket.is_none() {
+        frame.first_str_bracket = find_first_container_in_slice(bytes, str_start + 1, scan_end);
+    }
+}
+
+fn record_valid_span(
+    stack: &mut [JsonFrame],
+    spans: &mut Vec<(usize, usize)>,
+    memo: &mut Vec<usize>,
+    n: usize,
+    start: usize,
+    end: usize,
+) {
+    if let Some(parent) = stack.last_mut() {
+        set_json_memo(memo, n, start, end);
+        parent.valid_children.push((start, end));
+    } else {
+        spans.push((start, end));
+    }
+}
+
+fn find_json_byte_spans(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('{') && !text.contains('[') {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut spans = Vec::new();
+    let mut memo: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < n && is_inline_escape_byte(bytes[i + 1]) {
+            i += 2;
+            continue;
+        }
+        if !matches!(b, b'{' | b'[') {
+            i += 1;
+            continue;
+        }
+        if let Some(&cached) = memo.get(i) {
+            if cached == JSON_SCAN_FAILED {
+                i += 1;
+                continue;
+            }
+            if cached > 0 {
+                spans.push((i, cached));
+                i = cached;
+                continue;
+            }
+        }
+        let mut stack = vec![JsonFrame {
+            start: i,
+            state: if b == b'{' {
+                JsonState::ObjStart
+            } else {
+                JsonState::ArrStart
+            },
+            valid_children: Vec::new(),
+            first_str_bracket: None,
+        }];
+        let mut pos = i + 1;
+        let mut failed = false;
+        while let Some(state) = stack.last().map(|f| f.state) {
+            match state {
+                JsonState::ObjStart => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n {
+                        failed = true;
+                        break;
+                    }
+                    if bytes[pos] == b'}' {
+                        pos += 1;
+                        let frame = stack.pop().unwrap();
+                        record_valid_span(&mut stack, &mut spans, &mut memo, n, frame.start, pos);
+                    } else {
+                        stack.last_mut().unwrap().state = JsonState::ObjKey;
+                    }
+                }
+                JsonState::ObjKey => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n || bytes[pos] != b'"' {
+                        failed = true;
+                        break;
+                    }
+                    let str_start = pos;
+                    match scan_json_string(bytes, pos) {
+                        Ok(end) => {
+                            record_string_bracket(stack.last_mut().unwrap(), bytes, str_start, end);
+                            pos = end;
+                            stack.last_mut().unwrap().state = JsonState::ObjColon;
+                        }
+                        Err(err_pos) => {
+                            record_string_bracket(
+                                stack.last_mut().unwrap(),
+                                bytes,
+                                str_start,
+                                err_pos,
+                            );
+                            pos = err_pos;
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                JsonState::ObjColon => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n || bytes[pos] != b':' {
+                        failed = true;
+                        break;
+                    }
+                    pos += 1;
+                    stack.last_mut().unwrap().state = JsonState::ObjValue;
+                }
+                JsonState::ObjValue | JsonState::ArrValue => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n {
+                        failed = true;
+                        break;
+                    }
+                    let next_state = if state == JsonState::ObjValue {
+                        JsonState::ObjCommaOrEnd
+                    } else {
+                        JsonState::ArrCommaOrEnd
+                    };
+                    match bytes[pos] {
+                        b'{' | b'[' => {
+                            if let Some(&cached) = memo.get(pos) {
+                                if cached == JSON_SCAN_FAILED {
+                                    failed = true;
+                                    break;
+                                }
+                                if cached > 0 {
+                                    record_valid_span(
+                                        &mut stack,
+                                        &mut spans,
+                                        &mut memo,
+                                        n,
+                                        pos,
+                                        cached,
+                                    );
+                                    pos = cached;
+                                    stack.last_mut().unwrap().state = next_state;
+                                    continue;
+                                }
+                            }
+                            let child_state = if bytes[pos] == b'{' {
+                                JsonState::ObjStart
+                            } else {
+                                JsonState::ArrStart
+                            };
+                            stack.last_mut().unwrap().state = next_state;
+                            stack.push(JsonFrame {
+                                start: pos,
+                                state: child_state,
+                                valid_children: Vec::new(),
+                                first_str_bracket: None,
+                            });
+                            pos += 1;
+                        }
+                        b'"' => {
+                            let str_start = pos;
+                            match scan_json_string(bytes, pos) {
+                                Ok(end) => {
+                                    record_string_bracket(
+                                        stack.last_mut().unwrap(),
+                                        bytes,
+                                        str_start,
+                                        end,
+                                    );
+                                    pos = end;
+                                    stack.last_mut().unwrap().state = next_state;
+                                }
+                                Err(err_pos) => {
+                                    record_string_bracket(
+                                        stack.last_mut().unwrap(),
+                                        bytes,
+                                        str_start,
+                                        err_pos,
+                                    );
+                                    pos = err_pos;
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        b't' => match scan_json_literal(bytes, pos, b"true") {
+                            Ok(end) => {
+                                pos = end;
+                                stack.last_mut().unwrap().state = next_state;
+                            }
+                            Err(err_pos) => {
+                                pos = err_pos;
+                                failed = true;
+                                break;
+                            }
+                        },
+                        b'f' => match scan_json_literal(bytes, pos, b"false") {
+                            Ok(end) => {
+                                pos = end;
+                                stack.last_mut().unwrap().state = next_state;
+                            }
+                            Err(err_pos) => {
+                                pos = err_pos;
+                                failed = true;
+                                break;
+                            }
+                        },
+                        b'n' => match scan_json_literal(bytes, pos, b"null") {
+                            Ok(end) => {
+                                pos = end;
+                                stack.last_mut().unwrap().state = next_state;
+                            }
+                            Err(err_pos) => {
+                                pos = err_pos;
+                                failed = true;
+                                break;
+                            }
+                        },
+                        b'-' | b'0'..=b'9' => match scan_json_number(bytes, pos) {
+                            Ok(end) => {
+                                pos = end;
+                                stack.last_mut().unwrap().state = next_state;
+                            }
+                            Err(err_pos) => {
+                                pos = err_pos;
+                                failed = true;
+                                break;
+                            }
+                        },
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                JsonState::ObjCommaOrEnd => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n {
+                        failed = true;
+                        break;
+                    }
+                    match bytes[pos] {
+                        b',' => {
+                            pos += 1;
+                            stack.last_mut().unwrap().state = JsonState::ObjKey;
+                        }
+                        b'}' => {
+                            pos += 1;
+                            let frame = stack.pop().unwrap();
+                            record_valid_span(&mut stack, &mut spans, &mut memo, n, frame.start, pos);
+                        }
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                JsonState::ArrStart => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n {
+                        failed = true;
+                        break;
+                    }
+                    if bytes[pos] == b']' {
+                        pos += 1;
+                        let frame = stack.pop().unwrap();
+                        record_valid_span(&mut stack, &mut spans, &mut memo, n, frame.start, pos);
+                    } else {
+                        stack.last_mut().unwrap().state = JsonState::ArrValue;
+                    }
+                }
+                JsonState::ArrCommaOrEnd => {
+                    skip_json_ws(bytes, &mut pos);
+                    if pos >= n {
+                        failed = true;
+                        break;
+                    }
+                    match bytes[pos] {
+                        b',' => {
+                            pos += 1;
+                            stack.last_mut().unwrap().state = JsonState::ArrValue;
+                        }
+                        b']' => {
+                            pos += 1;
+                            let frame = stack.pop().unwrap();
+                            record_valid_span(&mut stack, &mut spans, &mut memo, n, frame.start, pos);
+                        }
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if failed {
+            let earliest_bracket = stack.iter().filter_map(|f| f.first_str_bracket).min();
+            let limit = earliest_bracket.unwrap_or(usize::MAX);
+            for frame in stack.drain(..) {
+                set_json_memo(&mut memo, n, frame.start, JSON_SCAN_FAILED);
+                for (cs, ce) in frame.valid_children {
+                    if ce <= limit {
+                        spans.push((cs, ce));
+                    }
+                }
+            }
+            i = earliest_bracket.unwrap_or_else(|| pos.max(i + 1));
+        } else {
+            i = pos;
+        }
+    }
+    spans
+}
+
+pub fn strip_ai_fake_tags(text: &str) -> String {
+    if !text.contains('{') {
+        return text.to_owned();
+    }
+    let json_byte_spans = find_json_byte_spans(text);
+    let src: Vec<char> = text.chars().collect();
+    let char_bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let n = src.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut span_idx = 0usize;
+    while i < n {
+        while span_idx < json_byte_spans.len() && json_byte_spans[span_idx].1 <= char_bytes[i] {
+            span_idx += 1;
+        }
+        if let Some(&(start_byte, end_byte)) = json_byte_spans.get(span_idx)
+            && char_bytes[i] == start_byte
+        {
+            out.push_str(&text[start_byte..end_byte]);
+            while i < n && char_bytes[i] < end_byte {
+                i += 1;
+            }
+            span_idx += 1;
+            continue;
+        }
+        let c = src[i];
+        if c == '\\' && i + 1 < n && is_inline_escape(src[i + 1]) {
+            out.push(c);
+            out.push(src[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '{'
+            && let Some(end) = parse_ai_fake_tag(&src, i)
+        {
+            i = end;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn scan_markup_masks(text: &str, strip_ai_fake: bool, protect_json: bool) -> Vec<CharMask> {
+    if !text.contains('{') && (!protect_json || !text.contains('[')) {
+        return Vec::new();
+    }
+    let json_byte_spans = if protect_json {
+        find_json_byte_spans(text)
+    } else {
+        Vec::new()
+    };
+    if json_byte_spans.is_empty() && !text.contains('{') {
+        return Vec::new();
+    }
+    let src: Vec<char> = text.chars().collect();
+    let char_bytes: Vec<usize> = if json_byte_spans.is_empty() {
+        Vec::new()
+    } else {
+        text.char_indices().map(|(b, _)| b).collect()
+    };
+    let n = src.len();
+    let mut marked = vec![CharMask::Normal; n];
+    let mut any_marked = false;
+    let mut span_idx = 0usize;
+    let mut open: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut i = 0usize;
+    while i < n {
+        if !json_byte_spans.is_empty() {
+            while span_idx < json_byte_spans.len()
+                && json_byte_spans[span_idx].1 <= char_bytes[i]
+            {
+                span_idx += 1;
+            }
+            if let Some(&(start_byte, end_byte)) = json_byte_spans.get(span_idx)
+                && char_bytes[i] == start_byte
+            {
+                let start_char = i;
+                while i < n && char_bytes[i] < end_byte {
+                    i += 1;
+                }
+                marked[start_char..i].fill(CharMask::Literal);
+                any_marked = true;
+                span_idx += 1;
+                continue;
+            }
+        }
+        let c = src[i];
+        if c == '\\' && i + 1 < n && is_inline_escape(src[i + 1]) {
+            i += 2;
+            continue;
+        }
+        if strip_ai_fake {
+            if c == '{'
+                && let Some(end) = parse_ai_fake_tag(&src, i)
+            {
+                marked[i..end].fill(CharMask::Skip);
+                any_marked = true;
+                i = end;
+                continue;
+            }
+        } else if c == '{'
+            && let Some((closing, raw_name, end)) = parse_tag(&src, i)
+            && !raw_name.is_empty()
+        {
+            if !is_known_tag(&raw_name) {
+                if closing {
+                    if let Some((open_start, open_end)) =
+                        open.get_mut(&raw_name).and_then(Vec::pop)
+                    {
+                        marked[open_start..open_end].fill(CharMask::Skip);
+                        marked[i..end].fill(CharMask::Skip);
+                        any_marked = true;
+                    }
+                } else {
+                    open.entry(raw_name).or_default().push((i, end));
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if !any_marked {
+        return Vec::new();
+    }
+    marked
+}
+
+fn inline_line(
+    line: &str,
+    base: &BTreeSet<&'static str>,
+    char_masks: &[CharMask],
+) -> (Vec<char>, Vec<BTreeSet<&'static str>>) {
     let src: Vec<char> = line.chars().collect();
     let n = src.len();
     let mut chars = Vec::with_capacity(n);
@@ -484,16 +1191,27 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
     };
 
     while i < n {
+        match char_masks.get(i).copied().unwrap_or(CharMask::Normal) {
+            CharMask::Skip => {
+                i += 1;
+                continue;
+            }
+            CharMask::Literal => {
+                emit(src[i], &mut chars, &mut marks, &active, &tags);
+                i += 1;
+                continue;
+            }
+            CharMask::Normal => {}
+        }
         let c = src[i];
-        if c == '\\'
-            && i + 1 < n
-            && matches!(src[i + 1], '*' | '_' | '~' | '{' | '}' | '\\' | '#' | '-')
-        {
+        if c == '\\' && i + 1 < n && is_inline_escape(src[i + 1]) {
             emit(src[i + 1], &mut chars, &mut marks, &active, &tags);
             i += 2;
             continue;
         }
-        if i + 1 < n {
+        let next_normal =
+            char_masks.get(i + 1).copied().unwrap_or(CharMask::Normal) == CharMask::Normal;
+        if i + 1 < n && next_normal {
             let toggled = match (c, src[i + 1]) {
                 ('*', '*') => Some("b"),
                 ('_', '_') => Some("u"),
@@ -502,7 +1220,7 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
             };
             if let Some(tok) = toggled {
                 let marker = [c, c];
-                if active.contains(tok) || closer_ahead(&src, &marker, i) {
+                if active.contains(tok) || closer_ahead(&src, &marker, i, char_masks) {
                     if !active.remove(tok) {
                         active.insert(tok);
                     }
@@ -511,7 +1229,7 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
                 }
             }
         }
-        let is_double = i + 1 < n && src[i + 1] == c;
+        let is_double = i + 1 < n && next_normal && src[i + 1] == c;
         if matches!(c, '*' | '_') && !is_double {
             let prev = if i > 0 { src[i - 1] } else { ' ' };
             let nxt = if i + 1 < n { src[i + 1] } else { ' ' };
@@ -524,7 +1242,7 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
                 }
             } else if !nxt.is_whitespace()
                 && !(word && prev.is_alphanumeric())
-                && closer_ahead(&src, &[c], i)
+                && closer_ahead(&src, &[c], i, char_masks)
             {
                 active.insert("i");
                 i += 1;
@@ -552,7 +1270,19 @@ fn inline_line(line: &str, base: &BTreeSet<&'static str>) -> (Vec<char>, Vec<BTr
             }
             if !closing
                 && let Some(cd) = code
-                && src[end..].windows(2).any(|w| w == ['{', '/'])
+                && src[end..].windows(2).enumerate().any(|(offset, w)| {
+                    w == ['{', '/']
+                        && char_masks
+                            .get(end + offset)
+                            .copied()
+                            .unwrap_or(CharMask::Normal)
+                            != CharMask::Literal
+                        && char_masks
+                            .get(end + offset + 1)
+                            .copied()
+                            .unwrap_or(CharMask::Normal)
+                            != CharMask::Literal
+                })
             {
                 tags.push(cd);
                 i = end;
@@ -661,27 +1391,52 @@ fn line_mark_end(line: &str) -> usize {
         .unwrap_or(0)
 }
 
-pub fn from_markdown(text: &str) -> (String, Vec<char>, Vec<BTreeSet<&'static str>>, Vec<Value>) {
+fn from_markdown_with_mode(
+    text: &str,
+    strip_ai_fake: bool,
+    protect_json: bool,
+) -> (String, Vec<char>, Vec<BTreeSet<&'static str>>, Vec<Value>) {
     let mut chars = Vec::new();
     let mut marks = Vec::new();
     let mut line_styles = Vec::new();
     let mut pos = 0usize;
+    let char_masks = scan_markup_masks(text, strip_ai_fake, protect_json);
+    let mut char_offset = 0usize;
     for (k, raw_line) in text.split('\n').enumerate() {
+        let raw_line_chars = raw_line.chars().count();
+        let line_masks_full = if char_masks.is_empty() {
+            &[][..]
+        } else {
+            char_masks
+                .get(char_offset..char_offset + raw_line_chars)
+                .unwrap_or(&[])
+        };
+        let line_starts_literal = line_masks_full.first().copied() == Some(CharMask::Literal);
         let mut line = raw_line;
         let mut base = BTreeSet::new();
         let mut lst = "";
-        if let Some(end) = match_heading_prefix(line) {
-            line = &line[end..];
-            base.insert("f_18");
-            base.insert("b");
-        } else if let Some(end) = match_bullet_prefix(line) {
-            line = &line[end..];
-            lst = "lst_1";
-        } else if let Some(end) = match_numbered_prefix(line) {
-            line = &line[end..];
-            lst = "lst_2";
+        let mut prefix_chars = 0usize;
+        if !line_starts_literal {
+            if let Some(end) = match_heading_prefix(line) {
+                prefix_chars = line[..end].chars().count();
+                line = &line[end..];
+                base.insert("f_18");
+                base.insert("b");
+            } else if let Some(end) = match_bullet_prefix(line) {
+                prefix_chars = line[..end].chars().count();
+                line = &line[end..];
+                lst = "lst_1";
+            } else if let Some(end) = match_numbered_prefix(line) {
+                prefix_chars = line[..end].chars().count();
+                line = &line[end..];
+                lst = "lst_2";
+            }
         }
-        let (c, m) = inline_line(line, &base);
+        let line_masks = line_masks_full.get(prefix_chars..).unwrap_or(&[]);
+        let (c, m) = inline_line(line, &base, line_masks);
+        if !char_masks.is_empty() {
+            char_offset += raw_line_chars + 1;
+        }
         if k > 0 {
             chars.push('\n');
             marks.push(BTreeSet::new());
@@ -697,6 +1452,10 @@ pub fn from_markdown(text: &str) -> (String, Vec<char>, Vec<BTreeSet<&'static st
     }
     let plain: String = chars.iter().collect();
     (plain, chars, marks, line_styles)
+}
+
+pub fn from_markdown(text: &str) -> (String, Vec<char>, Vec<BTreeSet<&'static str>>, Vec<Value>) {
+    from_markdown_with_mode(text, false, false)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -834,6 +1593,29 @@ pub fn expand_shortcodes(text: &str) -> String {
         }
         out.push(chars[i]);
         i += 1;
+    }
+    out
+}
+
+fn expand_shortcodes_preserving_json(text: &str) -> String {
+    if !text.contains(':') {
+        return text.to_owned();
+    }
+    let spans = find_json_byte_spans(text);
+    if spans.is_empty() {
+        return expand_shortcodes(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if cursor < start {
+            out.push_str(&expand_shortcodes(&text[cursor..start]));
+        }
+        out.push_str(&text[start..end]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&expand_shortcodes(&text[cursor..]));
     }
     out
 }
@@ -1347,12 +2129,16 @@ pub fn ai_markup_accepted(original: &str, ai_markup: &Value, original_markdown: 
     if mk.trim().is_empty() || mk.chars().count() > 4 * original.chars().count() + 400 {
         return false;
     }
+    let rendered = from_markdown_with_mode(mk, true, true).0;
+    if rendered.trim().is_empty() {
+        return false;
+    }
     let base = if original_markdown {
-        from_markdown(original).0
+        from_markdown_with_mode(original, false, true).0
     } else {
         original.to_owned()
     };
-    skeleton(&from_markdown(mk).0) == skeleton(&base)
+    skeleton(&rendered) == skeleton(&base)
 }
 
 pub fn use_ai_markup(
@@ -1405,7 +2191,7 @@ pub fn parse_auto_emoji_flag(value: Option<&Value>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub fn render_with_mode(
     text: &str,
     fmt: &str,
     emphasis: Option<&str>,
@@ -1414,6 +2200,7 @@ pub fn render(
     auto_emoji: bool,
     zalo_emoji: Option<&Value>,
     style: &Style,
+    strip_ai_fake: bool,
 ) -> Result<(String, Vec<Value>), String> {
     let mut work = text.to_owned();
     let mut prefix = normalize_emoji(emoji)?;
@@ -1438,7 +2225,11 @@ pub fn render(
         return Err("format phải là plain hoặc markdown".into());
     }
     if fmt == "markdown" || prefix.is_some() || auto_emoji {
-        work = expand_shortcodes(&work);
+        work = if strip_ai_fake {
+            expand_shortcodes_preserving_json(&work)
+        } else {
+            expand_shortcodes(&work)
+        };
     }
     if auto_emoji {
         work = auto_emoji_text(&work);
@@ -1457,7 +2248,7 @@ pub fn render(
         }
     }
     let (plain, chars, mut marks, mut line_styles) = if fmt == "markdown" {
-        from_markdown(&work)
+        from_markdown_with_mode(&work, strip_ai_fake, strip_ai_fake)
     } else {
         let c: Vec<char> = work.chars().collect();
         let m = vec![BTreeSet::new(); c.len()];
@@ -1473,6 +2264,44 @@ pub fn render(
     combined.append(&mut line_styles);
     let validated = validate_styles(&plain, Some(&Value::Array(combined)))?;
     Ok((plain, validated))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    text: &str,
+    fmt: &str,
+    emphasis: Option<&str>,
+    styles: Option<&Value>,
+    emoji: Option<&Value>,
+    auto_emoji: bool,
+    zalo_emoji: Option<&Value>,
+    style: &Style,
+) -> Result<(String, Vec<Value>), String> {
+    render_with_mode(
+        text,
+        fmt,
+        emphasis,
+        styles,
+        emoji,
+        auto_emoji,
+        zalo_emoji,
+        style,
+        false,
+    )
+}
+
+pub fn render_ai_markdown(text: &str) -> Result<(String, Vec<Value>), String> {
+    render_with_mode(
+        text,
+        "markdown",
+        None,
+        None,
+        None,
+        false,
+        None,
+        &Style::default(),
+        true,
+    )
 }
 
 pub fn ui_catalog() -> Value {
@@ -1611,5 +2440,700 @@ mod tests {
                 json!({"start": 8, "len": 5, "st": "f_13,b"}),
             ]
         );
+    }
+
+    fn render_md(text: &str) -> (String, Vec<Value>) {
+        render(
+            text,
+            "markdown",
+            None,
+            None,
+            None,
+            false,
+            None,
+            &Style::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lam_alias_maps_to_green_without_leaking_tag() {
+        let (plain, styles) = render_md("{lam}x{/lam}");
+        assert_eq!(plain, "x");
+        assert_eq!(styles, vec![json!({"start": 0, "len": 1, "st": "c_15a85f"})]);
+
+        let sample = "Giá công tắc tham khảo tại Kinh Bắc Smarthome";
+        let (plain_real, styles_real) = render_md(&format!("{{lam}}{sample}{{/lam}}"));
+        assert_eq!(plain_real, sample);
+        assert_eq!(
+            styles_real,
+            vec![json!({"start": 0, "len": utf16_len(sample), "st": "c_15a85f"})]
+        );
+    }
+
+    #[test]
+    fn balanced_unknown_tags_stripped_preserving_content_and_styles() {
+        let (plain, styles) = render_md("{tim}x{/tim}");
+        assert_eq!(plain, "x");
+        assert!(styles.is_empty());
+
+        let (plain_bold, styles_bold) = render_md("**{tim}nổi bật{/tim}**");
+        assert_eq!(plain_bold, "nổi bật");
+        assert_eq!(
+            styles_bold,
+            vec![json!({"start": 0, "len": utf16_len("nổi bật"), "st": "b"})]
+        );
+
+        let (plain_multi, styles_multi) =
+            render_md("A {tim}một{/tim} và {xanhlam}hai{/xanhlam} {vang2}ba{/vang2}");
+        assert_eq!(plain_multi, "A một và hai ba");
+        assert!(styles_multi.is_empty());
+
+        let (plain_in_cam, styles_in_cam) = render_md("{cam}{tim}ok{/tim}{/cam}");
+        assert_eq!(plain_in_cam, "ok");
+        assert_eq!(
+            styles_in_cam,
+            vec![json!({"start": 0, "len": 2, "st": "c_f27806"})]
+        );
+
+        let (plain_wrap_cam, styles_wrap_cam) = render_md("{tim}{cam}ok{/}{/tim}");
+        assert_eq!(plain_wrap_cam, "ok");
+        assert_eq!(
+            styles_wrap_cam,
+            vec![json!({"start": 0, "len": 2, "st": "c_f27806"})]
+        );
+
+        let (plain_nested, styles_nested) = render_md("{tim}a {tim}b{/tim} c{/tim}");
+        assert_eq!(plain_nested, "a b c");
+        assert!(styles_nested.is_empty());
+    }
+
+    #[test]
+    fn unmatched_or_non_tag_braces_are_preserved() {
+        let (p1, s1) = render_md("{x}");
+        assert_eq!(p1, "{x}");
+        assert!(s1.is_empty());
+
+        let (p2, s2) = render_md("Công thức {x} + {y} và {tim}chưa đóng");
+        assert_eq!(p2, "Công thức {x} + {y} và {tim}chưa đóng");
+        assert!(s2.is_empty());
+
+        let (p3, s3) = render_md("{tim}a{/}");
+        assert_eq!(p3, "{tim}a{/}");
+        assert!(s3.is_empty());
+
+        let (p4, s4) = render_md(r##"{/tim} và {tim}a\{/tim}"##);
+        assert_eq!(p4, "{/tim} và {tim}a{/tim}");
+        assert!(s4.is_empty());
+
+        let (p5, s5) = render_md("{tim}a {tim}b{/tim}");
+        assert_eq!(p5, "{tim}a b");
+        assert!(s5.is_empty());
+
+        let (p5_ml, s5_ml) = render_md("{tim}a\n{tim}b{/tim}");
+        assert_eq!(p5_ml, "{tim}a\nb");
+        assert!(s5_ml.is_empty());
+
+        let (p6, s6) = render_md("{} {/} {qua_dai_9}a{/qua_dai_9}");
+        assert_eq!(p6, "{} {/} {qua_dai_9}a{/qua_dai_9}");
+        assert!(s6.is_empty());
+
+        let (p_plain, s_plain) = render(
+            "{tim}x{/tim}",
+            "plain",
+            None,
+            None,
+            None,
+            false,
+            None,
+            &Style::default(),
+        )
+        .unwrap();
+        assert_eq!(p_plain, "{tim}x{/tim}");
+        assert!(s_plain.is_empty());
+    }
+
+    #[test]
+    fn known_cam_tag_regression_and_ai_markup_path() {
+        let (plain, styles) = render_md("{cam}20°C{/cam}");
+        assert_eq!(plain, "20°C");
+        assert_eq!(styles, vec![json!({"start": 0, "len": 4, "st": "c_f27806"})]);
+
+        let outcome = use_ai_markup("chào bạn", &json!("{tim}chào{/tim} bạn"), None, false, false)
+            .unwrap();
+        assert!(outcome.accepted);
+        let (rendered, r_styles) = render(
+            &outcome.text,
+            outcome.format,
+            None,
+            None,
+            None,
+            outcome.auto_emoji,
+            None,
+            &outcome.style,
+        )
+        .unwrap();
+        assert_eq!(rendered, "chào bạn");
+        assert!(r_styles.is_empty());
+    }
+
+    #[test]
+    fn multiline_and_empty_unknown_tags_stripped_preserving_newlines() {
+        let (p1, s1) = render_md("{tim}Giá\ntham khảo{/tim}");
+        assert_eq!(p1, "Giá\ntham khảo");
+        assert!(s1.is_empty());
+
+        let (p2, s2) = render_md("Đầu\n{tim}Giá\n**tham khảo**{/tim}\nCuối");
+        assert_eq!(p2, "Đầu\nGiá\ntham khảo\nCuối");
+        assert_eq!(
+            s2,
+            vec![json!({"start": utf16_len("Đầu\nGiá\n"), "len": utf16_len("tham khảo"), "st": "b"})]
+        );
+
+        let (p3, s3) = render_md("{tim}{/tim}");
+        assert_eq!(p3, "");
+        assert!(s3.is_empty());
+    }
+
+    #[test]
+    fn balanced_unknown_tag_names_are_not_markdown_closers() {
+        for (input, expected) in [
+            ("_Giá {xanh_la}A{/xanh_la}", "_Giá A"),
+            ("**Giá {xanh**la}A{/xanh**la}", "**Giá A"),
+            ("__Giá {xanh__la}A{/xanh__la}", "__Giá A"),
+            ("~~Giá {xanh~~la}A{/xanh~~la}", "~~Giá A"),
+        ] {
+            let (plain, styles) = render_md(input);
+            assert_eq!(plain, expected, "{input}");
+            assert!(styles.is_empty(), "{input}: {styles:?}");
+        }
+
+        let (plain, styles) = render_md("_Giá {xanh_la}A{/xanh_la}_");
+        assert_eq!(plain, "Giá A");
+        assert_eq!(
+            styles,
+            vec![json!({"start": 0, "len": utf16_len("Giá A"), "st": "i"})]
+        );
+    }
+
+    #[test]
+    fn unknown_tags_do_not_alter_surrounding_markdown_or_known_tags() {
+        // Không ghép `#{tim}{/tim} Giá` thành tiêu đề `# Giá`
+        let (p_hash, s_hash) = render_md("#{tim}{/tim} Giá");
+        assert_eq!(p_hash, "# Giá");
+        assert!(s_hash.is_empty());
+
+        // Không ghép `-{tim}{/tim} mục` thành danh sách `- mục`
+        let (p_bullet, s_bullet) = render_md("-{tim}{/tim} mục");
+        assert_eq!(p_bullet, "- mục");
+        assert!(s_bullet.is_empty());
+
+        // `{cam}` vẫn nhận thẻ đóng `{/` từ `{/tim}` trên văn bản gốc giống hành vi cũ
+        let (p_cam, s_cam) = render_md("{cam}A {tim}B{/tim}");
+        assert_eq!(p_cam, "A B");
+        assert_eq!(
+            s_cam,
+            vec![json!({"start": 0, "len": 3, "st": "c_f27806"})]
+        );
+
+        // Tiền tố đầu dòng nhiều byte (`• `) và nhiều dòng vẫn căn đúng vị trí thẻ lạ
+        // Lưu ý thứ tự styles trong `render`: `runs` (f_18,b) trước `line_styles` (lst_1).
+        let (p_utf8_prefix, s_utf8_prefix) =
+            render_md("• {tim}mục{/tim}\n# {tim}Tiêu đề{/tim}");
+        assert_eq!(p_utf8_prefix, "mục\nTiêu đề");
+        assert_eq!(
+            s_utf8_prefix,
+            vec![
+                json!({"start": utf16_len("mục\n"), "len": utf16_len("Tiêu đề"), "st": "f_18,b"}),
+                json!({"start": 0, "len": utf16_len("mục"), "st": "lst_1"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn ai_fake_tags_stripped_only_on_ai_paths() {
+        let (p1, s1) = render_ai_markdown("{canh bao}Dạ…").unwrap();
+        assert_eq!(p1, "Dạ…");
+        assert!(s1.is_empty());
+
+        let (p2, s2) = render_ai_markdown("{ghi chu}x{/ghi chu}").unwrap();
+        assert_eq!(p2, "x");
+        assert!(s2.is_empty());
+
+        let (p3, s3) = render_ai_markdown("{Lưu ý}A {canh_bao}B {ghi-chu}C").unwrap();
+        assert_eq!(p3, "A B C");
+        assert!(s3.is_empty());
+
+        let tag_24 = "a".repeat(24);
+        let (p_24, s_24) = render_ai_markdown(&format!("{{{tag_24}}}X")).unwrap();
+        assert_eq!(p_24, "X");
+        assert!(s_24.is_empty());
+
+        let tag_25 = "a".repeat(25);
+        let input_25 = format!("{{{tag_25}}}X");
+        let (p_25, s_25) = render_ai_markdown(&input_25).unwrap();
+        assert_eq!(p_25, input_25);
+        assert!(s_25.is_empty());
+
+        let (p_valid, s_valid) =
+            render_ai_markdown("{canh bao}{cam}cảnh báo{/cam} **đậm**").unwrap();
+        assert_eq!(p_valid, "cảnh báo đậm");
+        assert_eq!(
+            s_valid,
+            vec![
+                json!({"start": 0, "len": utf16_len("cảnh báo"), "st": "c_f27806"}),
+                json!({"start": utf16_len("cảnh báo "), "len": utf16_len("đậm"), "st": "b"}),
+            ]
+        );
+
+        let kept = r##"{1,2} {x+1} {"a":1} {} {/} {   } {---} {___}"##;
+        let (p_kept, s_kept) = render_ai_markdown(kept).unwrap();
+        assert_eq!(p_kept, kept);
+        assert!(s_kept.is_empty());
+
+        let (p_esc, s_esc) = render_ai_markdown(r##"\{canh bao\}"##).unwrap();
+        assert_eq!(p_esc, "{canh bao}");
+        assert!(s_esc.is_empty());
+
+        for sample in ["{canh bao}Dạ…", "{Lưu ý}", "{ghi chu}x{/ghi chu}"] {
+            let (p_md, s_md) = render_md(sample);
+            assert_eq!(p_md, sample, "render_md: {sample}");
+            assert!(s_md.is_empty(), "render_md: {sample}");
+
+            let (p_plain, s_plain) = render(
+                sample,
+                "plain",
+                None,
+                None,
+                None,
+                false,
+                None,
+                &Style::default(),
+            )
+            .unwrap();
+            assert_eq!(p_plain, sample, "plain: {sample}");
+            assert!(s_plain.is_empty(), "plain: {sample}");
+        }
+
+        // Lỗi 1: cặp có ký hiệu `{x+1}...{/x+1}` chỉ xóa trên đường tin thường, đường AI giữ nguyên
+        let expr_pair = "Mở {x+1}, đóng {/x+1}";
+        let (p_ai_expr, s_ai_expr) = render_ai_markdown(expr_pair).unwrap();
+        assert_eq!(p_ai_expr, expr_pair);
+        assert!(s_ai_expr.is_empty());
+        let (p_user_expr, s_user_expr) = render_md(expr_pair);
+        assert_eq!(p_user_expr, "Mở , đóng ");
+        assert!(s_user_expr.is_empty());
+
+        // Lỗi 2: JSON chứa cụm thẻ giả bên trong chuỗi được giữ nguyên
+        let json_only = r##"{"mau":"{canh bao}"}"##;
+        let (p_json, s_json) = render_ai_markdown(json_only).unwrap();
+        assert_eq!(p_json, json_only);
+        assert!(s_json.is_empty());
+        let json_mixed = r##"{canh bao}JSON {"mau":"{canh bao}","nested":{"k":"{Lưu ý}"}} và ["{ghi chu}"]"##;
+        let (p_json_mixed, s_json_mixed) = render_ai_markdown(json_mixed).unwrap();
+        assert_eq!(
+            p_json_mixed,
+            r##"JSON {"mau":"{canh bao}","nested":{"k":"{Lưu ý}"}} và ["{ghi chu}"]"##
+        );
+        assert!(s_json_mixed.is_empty());
+        assert_eq!(
+            strip_ai_fake_tags(r##"{canh bao}{"mau":"{canh bao}"}"##),
+            json_only
+        );
+
+        // Lỗi 3: Unicode tổ hợp NFD được chuẩn hóa NFC trước khi nhận diện và đếm độ dài
+        let nfd_luu_y = "{Lu\u{031B}u y\u{0301}}";
+        let (p_nfd_single, s_nfd_single) = render_ai_markdown(&format!("{nfd_luu_y}A")).unwrap();
+        assert_eq!(p_nfd_single, "A");
+        assert!(s_nfd_single.is_empty());
+        let (p_nfd_pair, s_nfd_pair) =
+            render_ai_markdown(&format!("{nfd_luu_y}A{{/Lu\u{031B}u y\u{0301}}}")).unwrap();
+        assert_eq!(p_nfd_pair, "A");
+        assert!(s_nfd_pair.is_empty());
+        assert_eq!(strip_ai_fake_tags(&format!("{nfd_luu_y}A")), "A");
+
+        let nfd_24 = "e\u{0302}\u{0323}".repeat(24);
+        let (p_nfd_24, s_nfd_24) = render_ai_markdown(&format!("{{{nfd_24}}}X")).unwrap();
+        assert_eq!(p_nfd_24, "X");
+        assert!(s_nfd_24.is_empty());
+        let nfd_25 = "e\u{0302}\u{0323}".repeat(25);
+        let input_nfd_25 = format!("{{{nfd_25}}}X");
+        let (p_nfd_25, s_nfd_25) = render_ai_markdown(&input_nfd_25).unwrap();
+        assert_eq!(p_nfd_25, input_nfd_25);
+        assert!(s_nfd_25.is_empty());
+
+        let (p_user_nfd_md, _) = render_md(nfd_luu_y);
+        assert_eq!(p_user_nfd_md, nfd_luu_y);
+        let (p_user_nfd_plain, _) = render(
+            nfd_luu_y,
+            "plain",
+            None,
+            None,
+            None,
+            false,
+            None,
+            &Style::default(),
+        )
+        .unwrap();
+        assert_eq!(p_user_nfd_plain, nfd_luu_y);
+
+        let json_bold = r##"{"mau":"**{canh bao}**"}"##;
+        let (p_json_bold, s_json_bold) = render_ai_markdown(json_bold).unwrap();
+        assert_eq!(p_json_bold, json_bold);
+        assert!(s_json_bold.is_empty());
+
+        let json_complex = r##"{canh bao}**Cấu hình** {"mau":"**{canh bao}**","tag":"{cam}x{/cam}","esc":"a\\*b","icon":":ok:"}"##;
+        let (p_json_complex, s_json_complex) = render_ai_markdown(json_complex).unwrap();
+        assert_eq!(
+            p_json_complex,
+            r##"Cấu hình {"mau":"**{canh bao}**","tag":"{cam}x{/cam}","esc":"a\\*b","icon":":ok:"}"##
+        );
+        assert_eq!(
+            s_json_complex,
+            vec![json!({"start": 0, "len": utf16_len("Cấu hình"), "st": "b"})]
+        );
+
+        let json_arr = r##"["**{canh bao}**"]"##;
+        let (p_json_arr, s_json_arr) = render_ai_markdown(json_arr).unwrap();
+        assert_eq!(p_json_arr, json_arr);
+        assert!(s_json_arr.is_empty());
+
+        let json_multiline = "{\n  \"- item\": \"**{canh bao}**\",\n  \"# title\": 1\n}";
+        let (p_json_ml, s_json_ml) = render_ai_markdown(json_multiline).unwrap();
+        assert_eq!(p_json_ml, json_multiline);
+        assert!(s_json_ml.is_empty());
+
+        let json_unclosed_bold = r##"a **b {"k":"**"}"##;
+        let (p_ub, s_ub) = render_ai_markdown(json_unclosed_bold).unwrap();
+        assert_eq!(p_ub, json_unclosed_bold);
+        assert!(s_ub.is_empty());
+
+        let json_unclosed_tag = r##"{cam}a {"k":"{/cam}"}"##;
+        let (p_ut, s_ut) = render_ai_markdown(json_unclosed_tag).unwrap();
+        assert_eq!(p_ut, json_unclosed_tag);
+        assert!(s_ut.is_empty());
+    }
+
+    #[test]
+    fn use_ai_markup_strips_fake_tags_and_keeps_valid_markup() {
+        let original = r##"20°C danh sách {1,2} {"a":1}"##;
+        let ai_markup = json!(
+            r##"{canh bao}{cam}20°C{/cam} {ghi chu}**danh sách**{/ghi chu} {Lưu ý}{1,2} {"a":1}"##
+        );
+        let outcome = use_ai_markup(original, &ai_markup, None, false, false).unwrap();
+        assert!(outcome.accepted);
+        assert_eq!(outcome.text, ai_markup.as_str().unwrap());
+        assert_eq!(outcome.format, "markdown");
+        let (plain, styles) = render_with_mode(
+            &outcome.text,
+            outcome.format,
+            None,
+            None,
+            None,
+            outcome.auto_emoji,
+            None,
+            &outcome.style,
+            outcome.accepted,
+        )
+        .unwrap();
+        assert_eq!(plain, original);
+        assert_eq!(
+            styles,
+            vec![
+                json!({"start": 0, "len": utf16_len("20°C"), "st": "c_f27806"}),
+                json!({"start": utf16_len("20°C "), "len": utf16_len("danh sách"), "st": "b"}),
+            ]
+        );
+
+        // Lỗi 4: `# Giá` + `#{tim}{/tim} **Giá**` hoặc `#{canh bao} **Giá**` giữ nguyên `# ` thường, không biến thành tiêu đề
+        for heading_mk in ["#{tim}{/tim} **Giá**", "#{canh bao} **Giá**"] {
+            let h_out = use_ai_markup("# Giá", &json!(heading_mk), None, false, false).unwrap();
+            assert!(h_out.accepted, "{heading_mk}");
+            assert_eq!(h_out.format, "markdown");
+            let (h_plain, h_styles) = render_with_mode(
+                &h_out.text,
+                h_out.format,
+                None,
+                None,
+                None,
+                h_out.auto_emoji,
+                None,
+                &h_out.style,
+                h_out.accepted,
+            )
+            .unwrap();
+            assert_eq!(h_plain, "# Giá", "{heading_mk}");
+            assert_eq!(
+                h_styles,
+                vec![json!({"start": utf16_len("# "), "len": utf16_len("Giá"), "st": "b"})],
+                "{heading_mk}"
+            );
+        }
+
+        // Lỗi 1 trên use_ai_markup: `{x+1}...{/x+1}` được giữ nguyên
+        let expr_orig = "Mở {x+1}, đóng {/x+1}";
+        let expr_out = use_ai_markup(
+            expr_orig,
+            &json!("{canh bao}**Mở** {x+1}, đóng {/x+1}"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(expr_out.accepted);
+        let (expr_plain, expr_styles) = render_with_mode(
+            &expr_out.text,
+            expr_out.format,
+            None,
+            None,
+            None,
+            expr_out.auto_emoji,
+            None,
+            &expr_out.style,
+            expr_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(expr_plain, expr_orig);
+        assert_eq!(
+            expr_styles,
+            vec![json!({"start": 0, "len": utf16_len("Mở"), "st": "b"})]
+        );
+
+        // Lỗi 2 trên use_ai_markup: JSON chứa thẻ giả trong chuỗi được giữ nguyên
+        let json_orig = r##"Cấu hình {"mau":"{canh bao}"}"##;
+        let json_out = use_ai_markup(
+            json_orig,
+            &json!(r##"{canh bao}**Cấu hình** {"mau":"{canh bao}"}"##),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(json_out.accepted);
+        let (json_plain, json_styles) = render_with_mode(
+            &json_out.text,
+            json_out.format,
+            None,
+            None,
+            None,
+            json_out.auto_emoji,
+            None,
+            &json_out.style,
+            json_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(json_plain, json_orig);
+        assert_eq!(
+            json_styles,
+            vec![json!({"start": 0, "len": utf16_len("Cấu hình"), "st": "b"})]
+        );
+
+        // Lỗi 3 trên use_ai_markup: thẻ NFD được bỏ sạch
+        let nfd_orig = "Lưu ý: nóng";
+        let nfd_out = use_ai_markup(
+            nfd_orig,
+            &json!("{Lu\u{031B}u y\u{0301}}**Lưu ý:** nóng"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(nfd_out.accepted);
+        let (nfd_plain, nfd_styles) = render_with_mode(
+            &nfd_out.text,
+            nfd_out.format,
+            None,
+            None,
+            None,
+            nfd_out.auto_emoji,
+            None,
+            &nfd_out.style,
+            nfd_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(nfd_plain, nfd_orig);
+        assert_eq!(
+            nfd_styles,
+            vec![json!({"start": 0, "len": utf16_len("Lưu ý:"), "st": "b"})]
+        );
+
+        let empty_after_strip = use_ai_markup("chào", &json!("{Lưu ý}"), None, false, false).unwrap();
+        assert!(!empty_after_strip.accepted);
+        assert_eq!(empty_after_strip.text, "chào");
+
+        let user_orig = "{canh bao} Nội dung";
+        let rejected = use_ai_markup(
+            user_orig,
+            &json!("{canh bao} **Nội dung**"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.text, user_orig);
+        assert_eq!(rejected.format, "plain");
+
+        let json_bold_orig = r##"Cấu hình {"mau":"**{canh bao}**"}"##;
+        let json_bold_out = use_ai_markup(
+            json_bold_orig,
+            &json!(r##"{canh bao}**Cấu hình** {"mau":"**{canh bao}**"}"##),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(json_bold_out.accepted);
+        let (jb_plain, jb_styles) = render_with_mode(
+            &json_bold_out.text,
+            json_bold_out.format,
+            None,
+            None,
+            None,
+            json_bold_out.auto_emoji,
+            None,
+            &json_bold_out.style,
+            json_bold_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(jb_plain, json_bold_orig);
+        assert_eq!(
+            jb_styles,
+            vec![json!({"start": 0, "len": utf16_len("Cấu hình"), "st": "b"})]
+        );
+
+        let json_only_orig = r##"{"mau":"**{canh bao}**"}"##;
+        let json_only_out = use_ai_markup(
+            json_only_orig,
+            &json!(r##"{canh bao}{"mau":"**{canh bao}**"}"##),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(json_only_out.accepted);
+        let (jo_plain, jo_styles) = render_with_mode(
+            &json_only_out.text,
+            json_only_out.format,
+            None,
+            None,
+            None,
+            json_only_out.auto_emoji,
+            None,
+            &json_only_out.style,
+            json_only_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(jo_plain, json_only_orig);
+        assert!(jo_styles.is_empty());
+    }
+
+    #[test]
+    fn json_span_single_pass_handles_many_unclosed_brackets() {
+        let prefix = "[".repeat(20_000);
+        let payload = r##"{"mau":"**{canh bao}**"}"##;
+
+        let case1 = format!("{{{}{}", prefix, r##"{canh bao}{"mau":"**{canh bao}**"}"##);
+        let spans1 = find_json_byte_spans(&case1);
+        assert_eq!(spans1.len(), 1);
+        assert_eq!(&case1[spans1[0].0..spans1[0].1], payload);
+        let (p1, s1) = render_ai_markdown(&case1).unwrap();
+        assert_eq!(p1, format!("{{{prefix}{payload}"));
+        assert!(s1.is_empty());
+
+        let case2 = format!("{prefix}{payload}");
+        let (p2, s2) = render_ai_markdown(&case2).unwrap();
+        assert_eq!(p2, case2);
+        assert!(s2.is_empty());
+
+        let case3 = format!("{{{prefix}{{canh bao}}ok");
+        let (p3, s3) = render_ai_markdown(&case3).unwrap();
+        assert_eq!(p3, format!("{{{prefix}ok"));
+        assert!(s3.is_empty());
+    }
+
+    #[test]
+    fn use_ai_markup_preserves_json_when_original_markdown() {
+        let json_only = r##"{"mau":"**{canh bao}**"}"##;
+        let out = use_ai_markup(json_only, &json!(json_only), None, false, true).unwrap();
+        assert!(out.accepted);
+        assert_eq!(out.format, "markdown");
+        let (plain, styles) = render_with_mode(
+            &out.text,
+            out.format,
+            None,
+            None,
+            None,
+            out.auto_emoji,
+            None,
+            &out.style,
+            out.accepted,
+        )
+        .unwrap();
+        assert_eq!(plain, json_only);
+        assert!(styles.is_empty());
+
+        let md_orig = r##"**Cấu hình** {"mau":"**{canh bao}**"}"##;
+        let md_ai = json!(r##"{canh bao}**Cấu hình** {"mau":"**{canh bao}**"}"##);
+        let md_out = use_ai_markup(md_orig, &md_ai, None, false, true).unwrap();
+        assert!(md_out.accepted);
+        let (md_plain, md_styles) = render_with_mode(
+            &md_out.text,
+            md_out.format,
+            None,
+            None,
+            None,
+            md_out.auto_emoji,
+            None,
+            &md_out.style,
+            md_out.accepted,
+        )
+        .unwrap();
+        assert_eq!(md_plain, r##"Cấu hình {"mau":"**{canh bao}**"}"##);
+        assert_eq!(
+            md_styles,
+            vec![json!({"start": 0, "len": utf16_len("Cấu hình"), "st": "b"})]
+        );
+
+        let user_orig = "{canh bao} Nội dung";
+        let rejected = use_ai_markup(
+            user_orig,
+            &json!("{canh bao} **Nội dung**"),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.text, user_orig);
+        assert_eq!(rejected.format, "markdown");
+    }
+
+    #[test]
+    fn json_span_recovers_json_after_unclosed_quote_in_bracket() {
+        let payload = r##"{"mau":"**{canh bao}**"}"##;
+        let input = format!(r##"Ký tự ["] và mẫu {payload}"##);
+        let spans = find_json_byte_spans(&input);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&input[spans[0].0..spans[0].1], payload);
+        let (plain, styles) = render_ai_markdown(&input).unwrap();
+        assert_eq!(plain, input);
+        assert!(styles.is_empty());
+        assert_eq!(strip_ai_fake_tags(&input), input);
+
+        let unterm = r##"Ký tự ["] [1,2]"##;
+        let spans_unterm = find_json_byte_spans(unterm);
+        assert_eq!(spans_unterm.len(), 1);
+        assert_eq!(&unterm[spans_unterm[0].0..spans_unterm[0].1], "[1,2]");
+
+        let deferred = r##"{"a":"[1,2]","b":[3,4],bad"##;
+        let spans_def = find_json_byte_spans(deferred);
+        let got_def: Vec<&str> = spans_def.iter().map(|&(s, e)| &deferred[s..e]).collect();
+        assert_eq!(got_def, vec!["[1,2]", "[3,4]"]);
+
+        let repeated = format!("{}{payload}", r##"["[","##.repeat(5_000));
+        let spans_rep = find_json_byte_spans(&repeated);
+        assert_eq!(spans_rep.len(), 1);
+        assert_eq!(&repeated[spans_rep[0].0..spans_rep[0].1], payload);
     }
 }

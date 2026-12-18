@@ -100,7 +100,7 @@ async fn execute(
                 build_get_auto_delete_chat_params(),
             )
             .await?;
-            Ok(normalize_and_sync_auto_delete_chat_response(app, resp))
+            Ok(normalize_and_sync_auto_delete_chat_response(app, session_gen, resp))
         }
         "get_hidden_conversations" => {
             let hosts = resolve_hosts(app, session_gen, resolve_setting_hosts(&session)).await?;
@@ -1161,33 +1161,6 @@ async fn execute_ack_cloud_onboarding(
             .iter()
             .find_map(|k| body.get(*k).and_then(extract_viewer_key))
     });
-
-    let viewer_key = match provided_key {
-        Some(k) => k,
-        None => {
-            let auth_resp = http_get(
-                app,
-                session_gen,
-                session,
-                &hosts,
-                "/cloudmedia/keys/v1/authenticate",
-                &BTreeMap::new(),
-            )
-            .await?;
-            match extract_viewer_key(&auth_resp) {
-                Some(k) => k,
-                None => {
-                    return Err(mobile_error_response(
-                        app,
-                        session_gen,
-                        MobileError::Transport("thieu_viewer_key".into()),
-                    )
-                    .await);
-                }
-            }
-        }
-    };
-
     let ack_type = parse_optional_str(body, &["type"])?
         .or_else(|| {
             body.get("payload")
@@ -1201,16 +1174,43 @@ async fn execute_ack_cloud_onboarding(
 
     let mut params = BTreeMap::new();
     params.insert("type".to_owned(), ack_type);
-    http_get_with_headers(
-        app,
-        session_gen,
+
+    if let Some(viewer_key) = provided_key {
+        return http_get_with_headers(
+            app,
+            session_gen,
+            session,
+            &hosts,
+            "/cloudmedia/onboarding/ack/v1",
+            &params,
+            &[("cloud-viewer-key", viewer_key.as_str())],
+        )
+        .await;
+    }
+
+    let force_refresh = ["forceRefresh", "force_refresh"]
+        .iter()
+        .find(|&&k| body.get(k).is_some_and(|v| !v.is_null() && *v != ""))
+        .map(|&k| parse_bool_default(body, k, false))
+        .transpose()?
+        .unwrap_or(false);
+    let client = match app.zalo.mobile.http_client() {
+        Ok(c) => c,
+        Err(e) => return Err(mobile_error_response(app, session_gen, e).await),
+    };
+    match crate::mobile::cloud_sync::call_zcloud_get_hosts(
+        &client,
         session,
         &hosts,
         "/cloudmedia/onboarding/ack/v1",
         &params,
-        &[("cloud-viewer-key", viewer_key.as_str())],
+        force_refresh,
     )
     .await
+    {
+        Ok(val) => Ok(val),
+        Err(e) => Err(mobile_error_response(app, session_gen, e).await),
+    }
 }
 
 async fn resolve_read_later_label_id(
@@ -2457,189 +2457,14 @@ fn parse_suggest_meta_json(body: &Value, msg_obj: Option<&Value>) -> Result<Stri
     }
 }
 
-fn parse_nonneg_ttl_scalar(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        return if n >= 0 { Some(n) } else { None };
-    }
-    if let Some(u) = val.as_u64() {
-        return i64::try_from(u).ok();
-    }
-    if let Some(s) = val.as_str()
-        && let Ok(n) = s.trim().parse::<i64>()
-    {
-        return if n >= 0 { Some(n) } else { None };
-    }
-    None
-}
-
-fn extract_ttl_entry_ms(val: &Value) -> Option<i64> {
-    if let Some(ttl) = parse_nonneg_ttl_scalar(val) {
-        return Some(ttl);
-    }
-    val.get("ttl")
-        .or_else(|| val.get("duration"))
-        .and_then(parse_nonneg_ttl_scalar)
-}
-
-fn extract_ttl_entry_ts(val: &Value) -> Option<f64> {
-    let raw = ["ts", "updatedAt", "updateTime"]
-        .iter()
-        .find_map(|&k| val.get(k))
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_i64().map(|n| n as f64))
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        })
-        .filter(|n| n.is_finite() && *n > 0.0)?;
-    Some(if raw > 1e12 { raw / 1000.0 } else { raw })
-}
-
-fn strip_conv_prefix(raw: &str, is_group: bool) -> &str {
-    let trimmed = raw.trim();
-    let bare = trimmed.strip_suffix("_0").unwrap_or(trimmed).trim();
-    let bare = if is_group {
-        bare.strip_prefix("group_").unwrap_or(bare).trim()
-    } else {
-        bare
-    };
-    let rest = if is_group {
-        bare.strip_prefix('g').or_else(|| bare.strip_prefix('G'))
-    } else {
-        bare.strip_prefix('u').or_else(|| bare.strip_prefix('U'))
-    };
-    match rest {
-        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            digits
-        }
-        _ => bare,
-    }
-}
-
-fn remap_auto_delete_container(
-    obj: &mut Map<String, Value>,
-    id_map: &crate::mobile::id_map::IdMapStore,
-    sync_entries: &mut Vec<(&str, String, i64, Option<f64>)>,
-) -> bool {
-    let mut has_container = false;
-    for (bucket_key, kind_str, id_kind) in [
-        ("oneone", "user", IdKind::User),
-        ("group", "group", IdKind::Group),
-    ] {
-        if let Some(Value::Object(bucket)) = obj.get_mut(bucket_key) {
-            has_container = true;
-            let is_group = matches!(id_kind, IdKind::Group);
-            let taken = std::mem::take(bucket);
-            let mut remapped = Map::with_capacity(taken.len());
-            for (raw_key, val) in taken {
-                let bare = strip_conv_prefix(&raw_key, is_group);
-                let canon = id_map.canonical_id(id_kind, bare);
-                if let Some(ttl_ms) = extract_ttl_entry_ms(&val) {
-                    sync_entries.push((
-                        kind_str,
-                        canon.clone(),
-                        ttl_ms,
-                        extract_ttl_entry_ts(&val),
-                    ));
-                }
-                remapped.insert(canon, val);
-            }
-            *bucket = remapped;
-        }
-    }
-
-    if let Some(Value::Array(items)) = obj.get_mut("convers") {
-        has_container = true;
-        for item in items.iter_mut() {
-            let remapped_entry = {
-                let Some(item_obj) = item.as_object_mut() else {
-                    continue;
-                };
-                let raw_id = ["destId", "thread_id", "id"].iter().find_map(|&k| {
-                    item_obj.get(k).and_then(|v| {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            .or_else(|| v.as_u64().map(|n| n.to_string()))
-                    })
-                });
-                let Some(raw_id) = raw_id else {
-                    continue;
-                };
-                let is_group = item_obj.get("isGroup").is_some_and(|v| {
-                    v.as_bool() == Some(true)
-                        || v.as_i64() == Some(1)
-                        || v.as_str()
-                            .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
-                }) || item_obj.get("destType").is_some_and(|v| {
-                    v.as_i64() == Some(2) || v.as_str().is_some_and(|s| s.trim() == "2")
-                }) || item_obj.get("type").is_some_and(|v| {
-                    v.as_i64() == Some(1)
-                        || v.as_str().is_some_and(|s| {
-                            s.trim().eq_ignore_ascii_case("group") || s.trim() == "1"
-                        })
-                }) || raw_id.starts_with('g')
-                    || raw_id.starts_with('G');
-                let (kind_str, id_kind) = if is_group {
-                    ("group", IdKind::Group)
-                } else {
-                    ("user", IdKind::User)
-                };
-                let bare = strip_conv_prefix(&raw_id, is_group);
-                let canon = id_map.canonical_id(id_kind, bare);
-                for id_key in ["destId", "thread_id", "id"] {
-                    if item_obj.contains_key(id_key) {
-                        item_obj.insert(id_key.to_owned(), json!(canon));
-                    }
-                }
-                (kind_str, canon)
-            };
-            if let Some(ttl_ms) = extract_ttl_entry_ms(item) {
-                let ts = extract_ttl_entry_ts(item);
-                sync_entries.push((remapped_entry.0, remapped_entry.1, ttl_ms, ts));
-            }
-        }
-    } else if obj.contains_key("oneone") || obj.contains_key("group") {
-        let mut convers = Vec::new();
-        for (bucket_key, is_group_num) in [("oneone", 0_u64), ("group", 1_u64)] {
-            if let Some(Value::Object(bucket)) = obj.get(bucket_key) {
-                for (canon_id, val) in bucket {
-                    let ttl_ms = extract_ttl_entry_ms(val).unwrap_or(0).max(0) as u64;
-                    convers.push(json!({
-                        "destId": canon_id,
-                        "isGroup": is_group_num,
-                        "ttl": ttl_ms,
-                    }));
-                }
-            }
-        }
-        obj.insert("convers".to_owned(), Value::Array(convers));
-    }
-    has_container
-}
-
-fn normalize_and_sync_auto_delete_chat_response(app: &App, mut resp: Value) -> Value {
-    if let Some(ec) = resp
-        .get("error_code")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
-        && ec != 0_i64
-    {
-        return resp;
-    }
+fn normalize_and_sync_auto_delete_chat_response(
+    app: &App,
+    session_gen: u64,
+    resp: Value,
+) -> Value {
     let id_map = app.zalo.mobile.id_map();
-    let now = crate::auth::now();
-    let mut sync_entries: Vec<(&str, String, i64, Option<f64>)> = Vec::new();
-    let mut has_container = false;
-    if let Some(obj) = resp.as_object_mut() {
-        let top_has = remap_auto_delete_container(obj, id_map.as_ref(), &mut sync_entries);
-        let data_has = if let Some(Value::Object(data_obj)) = obj.get_mut("data") {
-            remap_auto_delete_container(data_obj, id_map.as_ref(), &mut sync_entries)
-        } else {
-            false
-        };
-        has_container = top_has || data_has;
-    }
+    let (resp, has_container, sync_entries) =
+        normalize_auto_delete_chat_response(resp, id_map.as_ref());
     if has_container
         && let Ok(ingress) = app
             .zalo
@@ -2647,6 +2472,7 @@ fn normalize_and_sync_auto_delete_chat_response(app: &App, mut resp: Value) -> V
             .configure_chat(&app.zalo.dir, app.zalo.hooks.clone())
         && let Ok(changed) = ingress.store.sync_conversation_ttl_snapshot(&sync_entries)
     {
+        let now = crate::auth::now();
         for (kind_str, canon_id, new_ttl) in changed {
             app.zalo.events.publish_for(
                 ingress.own_uid(),
@@ -2659,6 +2485,7 @@ fn normalize_and_sync_auto_delete_chat_response(app: &App, mut resp: Value) -> V
                 }),
             );
         }
+        app.zalo.mobile.mark_auto_delete_synced(session_gen);
     }
     resp
 }

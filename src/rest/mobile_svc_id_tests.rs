@@ -1047,6 +1047,8 @@ async fn mobile_svc_personal_translates_pc_ids_and_rejects_unmapped() {
     let replies = vec![
         FakeSocketReply::Json(json!({ "error_code": 0, "data": { "ok": true } })),
         FakeSocketReply::Json(json!({ "error_code": 0, "data": { "ok": true } })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": [{ "uid": MOB_UID_A, "dpn": "Ban A" }] })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": [{ "uid": MOB_UID_B, "dpn": "Ban B" }] })),
     ];
     let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
     let probe = sample_mobile_session(100);
@@ -1076,19 +1078,36 @@ async fn mobile_svc_personal_translates_pc_ids_and_rejects_unmapped() {
 
     let (c, _, r) = send(&app, "POST", "/api/svc/get_user_info", &cookie, json!({"user_id": [format!("{PC_UID_A}_0")]}).to_string()).await;
     assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["changed_profiles"][PC_UID_A]["displayName"], "Ban A");
+    assert_eq!(r["data"]["changed_profiles"][PC_UID_A]["userId"], PC_UID_A);
+    assert!(r["data"]["changed_profiles"].get(MOB_UID_A.to_string().as_str()).is_none());
+
+    let (c, _, r) = send(&app, "POST", "/api/svc/get_user_info", &cookie, json!({"ids": [PC_UID_B]}).to_string()).await;
+    assert_eq!(c, 200, "{r}");
+    assert_eq!(r["data"]["changed_profiles"][PC_UID_B]["displayName"], "Ban B");
 
     let calls = fake_sock.recorded.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 4);
     assert_eq!(&calls[0].body[0..4], &MOB_UID_A.to_le_bytes());
     assert!(contains_i32_le(&calls[1].body, MOB_UID_B));
+    assert_eq!(calls[2].cmd, 394);
+    assert_eq!(calls[2].sub_cmd, 1);
+    assert_eq!(calls[2].body.len(), 21);
+    assert!(contains_i32_le(&calls[2].body, MOB_UID_A));
+    assert_eq!(calls[3].cmd, 394);
+    assert_eq!(calls[3].sub_cmd, 1);
+    assert_eq!(calls[3].body.len(), 21);
+    assert!(contains_i32_le(&calls[3].body, MOB_UID_B));
     drop(calls);
 
-    assert_eq!(http_calls.lock().unwrap().len(), 1);
+    assert_eq!(http_calls.lock().unwrap().len(), 0);
     assert_unmapped_409(&app, &cookie, "block_user", json!({"user_id": PC_UID_UNMAPPED})).await;
     assert_unmapped_409(&app, &cookie, "change_friend_alias", json!({"friend_id": PC_UID_UNMAPPED, "alias": "X"})).await;
     assert_unmapped_409(&app, &cookie, "get_user_info", json!({"user_id": [PC_UID_UNMAPPED]})).await;
-    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 2);
-    assert_eq!(http_calls.lock().unwrap().len(), 1);
+    assert_unmapped_409(&app, &cookie, "get_user_info", json!({"ids": [PC_UID_UNMAPPED]})).await;
+    assert_unmapped_409(&app, &cookie, "get_user_info", json!({"uid": PC_UID_UNMAPPED})).await;
+    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 4);
+    assert_eq!(http_calls.lock().unwrap().len(), 0);
     fake_sock.peer.abort();
 }
 

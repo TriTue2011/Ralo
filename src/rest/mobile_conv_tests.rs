@@ -2130,3 +2130,202 @@ async fn mobile_conv_get_auto_delete_chat_clears_absent_threads_to_zero_and_emit
 
     fake_sock.peer.abort();
 }
+
+#[tokio::test]
+async fn mobile_conv_auto_delete_sync_startup_12h_window_and_logout_reset() {
+    use crate::{
+        events::EventHub,
+        mobile::{
+            MobileRuntime,
+            constants::AUTO_DELETE_SYNC_TTL_MS,
+            conv_ops::build_get_auto_delete_chat_params,
+            session::{MobileSessionStore, MobileStateFile},
+        },
+        webhooks::Webhooks,
+    };
+
+    const PC_GID: &str = "8156436988918976359";
+    const PC_UID: &str = "7156436988918976359";
+
+    let root = Fixture::new();
+    let id_map = IdMapStore::open(&root.0);
+    id_map
+        .upsert_manual(IdKind::Group, PC_GID, "901", None, 1_700_000_000.0)
+        .unwrap();
+    id_map
+        .upsert_manual(IdKind::User, PC_UID, "201", None, 1_700_000_000.0)
+        .unwrap();
+
+    let replies = vec![
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "group": { "901": 86_400_000_i64 },
+                "oneone": { "201": { "ttl": 604_800_000_i64, "ts": 1_730_538_900_000_i64 } }
+            }
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "group": {},
+                "oneone": { "201": 604_800_000_i64 }
+            }
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "group": {},
+                "oneone": { "201": 604_800_000_i64 }
+            }
+        })),
+    ];
+
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    MobileSessionStore::new(&root.0)
+        .save(&MobileStateFile {
+            device: None,
+            session: Some(session),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let events = Arc::new(EventHub::default());
+    let sub = events.subscribe(Some("100".to_owned())).unwrap();
+    let rt = MobileRuntime::new(
+        root.0.clone(),
+        root.0.join("proxy.json"),
+        Arc::clone(&events),
+        Some("100".to_owned()),
+    );
+    rt.set_chat_hooks(Webhooks::open(&root.0, &json!({})));
+
+    // 1. Lần 1: đồng bộ 2061/0 (5B LE), ghi Store & phát SSE auto_delete_ttl.
+    assert!(rt.sync_auto_delete_chat(false).await.unwrap());
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!((recorded[0].cmd, recorded[0].sub_cmd), (2061, 0));
+        assert_eq!(recorded[0].body, build_get_auto_delete_chat_params());
+        assert_eq!(recorded[0].body.len(), 5);
+    }
+
+    let store = Store::open(&root.0, "100").unwrap();
+    assert_eq!(store.get_conversation_ttl("group", PC_GID), Ok(Some(86_400_000)));
+    assert_eq!(store.get_conversation_ttl("user", PC_UID), Ok(Some(604_800_000)));
+
+    let mut ttl_events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while ttl_events.len() < 2 {
+            let ev = sub.next().await;
+            if ev["type"] == "auto_delete_ttl" {
+                ttl_events.push(ev);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ttl_events.iter().any(|ev| {
+        ev["thread_type"] == "group" && ev["thread_id"] == PC_GID && ev["ttl"] == 86_400_000_i64
+    }));
+    assert!(ttl_events.iter().any(|ev| {
+        ev["thread_type"] == "user" && ev["thread_id"] == PC_UID && ev["ttl"] == 604_800_000_i64
+    }));
+
+    // 2. Lần 2 gọi ngay: bị chặn bởi cửa sổ 12h.
+    assert!(!rt.sync_auto_delete_chat(false).await.unwrap());
+    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 1);
+
+    // 3. Quá cửa sổ 12h: gửi 2061/0 lần 2, reset hội thoại vắng mặt về 0.
+    let (cur_gen, _) = rt.session_with_gen().unwrap();
+    let old_ms = (crate::auth::now() * 1000.0) as i64 - AUTO_DELETE_SYNC_TTL_MS - 1_000;
+    rt.set_auto_delete_sync_timestamps_for_test(cur_gen, old_ms, 0);
+    assert!(rt.sync_auto_delete_chat(false).await.unwrap());
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!((recorded[1].cmd, recorded[1].sub_cmd), (2061, 0));
+    }
+    assert_eq!(store.get_conversation_ttl("group", PC_GID), Ok(Some(0)));
+    assert_eq!(store.get_conversation_ttl("user", PC_UID), Ok(Some(604_800_000)));
+
+    let reset_ev = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ev = sub.next().await;
+            if ev["type"] == "auto_delete_ttl" {
+                break ev;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reset_ev["thread_type"], "group");
+    assert_eq!(reset_ev["thread_id"], PC_GID);
+    assert_eq!(reset_ev["ttl"], 0_i64);
+
+    // 4. force = true vượt cửa sổ 12h.
+    assert!(rt.sync_auto_delete_chat(true).await.unwrap());
+    assert_eq!(fake_sock.recorded.lock().unwrap().len(), 3);
+
+    // 5. logout() reset state và dừng mọi tác vụ nền.
+    rt.logout().await.unwrap();
+    assert_eq!(rt.background_task_count(), 0);
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn mobile_conv_ack_cloud_onboarding_caches_and_respects_force_refresh() {
+    let mut session = sample_mobile_session(109);
+    let capture = ConvHttpCapture {
+        zcid: session.zcid.clone(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .fallback(fake_conv_http_handler)
+            .with_state(capture.clone()),
+    )
+    .await;
+
+    let base = format!("http://{}", fake.addr);
+    session.mfetch_host = base.clone();
+    session.service_hosts.insert("zcloud".into(), base);
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    for payload in ["{}", "{}", r#"{"forceRefresh":true}"#] {
+        let (code, _, resp) = send(
+            &app,
+            "POST",
+            "/api/svc/ack_cloud_onboarding",
+            &cookie,
+            payload,
+        )
+        .await;
+        assert_eq!(code, 200, "{payload}: {resp}");
+        assert_eq!(resp["data"]["acked"], true, "{payload}: {resp}");
+    }
+
+    let calls = capture.calls.lock().unwrap();
+    let paths: Vec<&str> = calls.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/cloudmedia/keys/v1/authenticate",
+            "/cloudmedia/onboarding/ack/v1",
+            "/cloudmedia/onboarding/ack/v1",
+            "/cloudmedia/keys/v1/authenticate",
+            "/cloudmedia/onboarding/ack/v1",
+        ]
+    );
+    for idx in [1_usize, 2, 4] {
+        assert_eq!(
+            calls[idx].headers.get("cloud-viewer-key").map(String::as_str),
+            Some("vk_fetched_123"),
+            "call {idx} missing cloud-viewer-key"
+        );
+    }
+}

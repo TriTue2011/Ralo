@@ -242,6 +242,13 @@ impl RuntimeCore {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct AutoDeleteSyncState {
+    session_gen: u64,
+    last_synced_ms: i64,
+    last_attempt_ms: i64,
+}
+
 pub(crate) struct MobileRuntimeInner {
     dir: PathBuf,
     store: MobileSessionStore,
@@ -279,6 +286,8 @@ pub(crate) struct MobileRuntimeInner {
     captcha_pending: Mutex<Option<CaptchaPending>>,
     service_map_sync_lock: tokio::sync::Mutex<()>,
     last_service_map_attempt_ms: Mutex<i64>,
+    auto_delete_sync_lock: tokio::sync::Mutex<()>,
+    auto_delete_sync_state: Mutex<AutoDeleteSyncState>,
     #[cfg(test)]
     service_map_mirrors_override: Mutex<Option<Vec<String>>>,
 }
@@ -553,6 +562,8 @@ impl MobileRuntime {
                 telemetry: Mutex::new(MobileTelemetry::new()),
                 service_map_sync_lock: tokio::sync::Mutex::new(()),
                 last_service_map_attempt_ms: Mutex::new(0),
+                auto_delete_sync_lock: tokio::sync::Mutex::new(()),
+                auto_delete_sync_state: Mutex::new(AutoDeleteSyncState::default()),
                 #[cfg(test)]
                 service_map_mirrors_override: Mutex::new(None),
             }),
@@ -1183,12 +1194,13 @@ impl MobileRuntime {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        {
+        let expected_gen: u64 = {
             let core = self.inner.core.lock().unwrap();
             if core.reconnect_stopped || core.file.session.as_ref().is_none_or(|s| s.is_expired()) {
                 return;
             }
-        }
+            core.session_gen
+        };
         if self
             .inner
             .retention_task
@@ -1205,6 +1217,7 @@ impl MobileRuntime {
         let Some(inbox) = self.file_inbox(dir, endpoints) else { return; };
         let store = Arc::clone(&ingress.store);
         let valid = Arc::clone(&self.inner.chat_valid);
+        let rt_weak: Weak<MobileRuntimeInner> = Arc::downgrade(&self.inner);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let mut ticker = tokio::time::interval(Duration::from_secs(300));
@@ -1227,6 +1240,11 @@ impl MobileRuntime {
                     }
                 })
                 .await;
+                if !cfg!(test)
+                    && let Some(rt_inner) = rt_weak.upgrade()
+                {
+                    let _ = sync_auto_delete_chat_inner(&rt_inner, expected_gen, false).await;
+                }
             }
         });
         if let Some(prev) = self.inner.retention_task.lock().unwrap().replace(handle) {
@@ -2277,6 +2295,7 @@ impl MobileRuntime {
             core.reconnect_stopped = true;
             core.connected = false;
             core.auto_reconciled_gen = None;
+            *self.inner.auto_delete_sync_state.lock().unwrap() = AutoDeleteSyncState::default();
             self.inner.chat_valid.store(false, std::sync::atomic::Ordering::Release);
             let old_calls = self.inner.call_service.lock().unwrap().take();
             if let Some(task) = self.inner.reconnect_task.lock().unwrap().take() { task.abort(); }
@@ -2338,6 +2357,7 @@ impl MobileRuntime {
             core.reconnect_stopped = true;
             core.connected = false;
             core.auto_reconciled_gen = None;
+            *self.inner.auto_delete_sync_state.lock().unwrap() = AutoDeleteSyncState::default();
             core.notifications.clear();
             core.pending_challenge = None;
             core.last_error = None;
@@ -2345,6 +2365,7 @@ impl MobileRuntime {
             core.file.session = None;
             if let Some(uid) = old_uid {
                 cloud_sync::clear_cloud_viewer_cache_for_uid(&uid.to_string());
+                chat::clear_chat_theme_catalog_cache_for_uid(uid);
             }
             if !core.mobile_uid_pinned {
                 core.expected_mobile_uid = None;
@@ -2355,6 +2376,9 @@ impl MobileRuntime {
             let old_calls = self.inner.call_service.lock().unwrap().take();
             *self.inner.file_inbox.lock().unwrap() = None;
             self.inner.contacts_cache.clear();
+            self.inner.contact_book.clear();
+            *self.inner.captcha_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.inner.last_service_map_attempt_ms.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             self.inner.reconnect_supervisor.lock().unwrap().trip("logged_out");
             if let Some(h) = self.inner.reconnect_task.lock().unwrap().take() {
                 h.abort();
@@ -2402,6 +2426,22 @@ impl MobileRuntime {
         sub_cmd: i8,
         params: Vec<u8>,
     ) -> Result<SocketCommandResponse, MobileError> {
+        self.send_socket_command_with_meta_timeout(
+            cmd,
+            sub_cmd,
+            params,
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
+    pub async fn send_socket_command_with_meta_timeout(
+        &self,
+        cmd: i16,
+        sub_cmd: i8,
+        params: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<SocketCommandResponse, MobileError> {
         self.ensure_connected().await?;
         let ActiveSocket {
             session_gen: sock_gen,
@@ -2415,7 +2455,7 @@ impl MobileRuntime {
             .clone()
             .ok_or_else(|| MobileError::Transport("Socket chưa sẵn sàng".into()))?;
 
-        match sock.send_command(cmd, sub_cmd, &params, Duration::from_secs(15)).await {
+        match sock.send_command(cmd, sub_cmd, &params, timeout).await {
             Ok(value) => Ok(SocketCommandResponse {
                 session_gen: sock_gen,
                 zcid: sock_zcid,
@@ -2458,7 +2498,7 @@ impl MobileRuntime {
                     }) = retry_active
                     {
                         match retry_sock
-                            .send_command(cmd, sub_cmd, &params, Duration::from_secs(15))
+                            .send_command(cmd, sub_cmd, &params, timeout)
                             .await
                         {
                             Ok(value) => {
@@ -2524,6 +2564,44 @@ impl MobileRuntime {
             .session_with_gen()
             .ok_or_else(|| MobileError::SafetyGate("Chưa đăng nhập phiên Điện thoại".into()))?;
         sync_service_map_inner(&self.inner, expected_gen, force).await
+    }
+
+    pub async fn sync_auto_delete_chat(&self, force: bool) -> Result<bool, MobileError> {
+        let (expected_gen, _) = self
+            .session_with_gen()
+            .ok_or_else(|| MobileError::SafetyGate("Chưa đăng nhập phiên Điện thoại".into()))?;
+        sync_auto_delete_chat_inner(&self.inner, expected_gen, force).await
+    }
+
+    pub fn mark_auto_delete_synced(&self, expected_gen: u64) {
+        let still_valid = {
+            let core = self.inner.core.lock().unwrap();
+            core.session_gen == expected_gen
+                && !core.reconnect_stopped
+                && core.file.session.as_ref().is_some_and(|s| !s.is_expired())
+        };
+        if !still_valid {
+            return;
+        }
+        let now = now_ms();
+        let mut st = self.inner.auto_delete_sync_state.lock().unwrap();
+        st.session_gen = expected_gen;
+        st.last_synced_ms = now;
+        st.last_attempt_ms = now;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_delete_sync_timestamps_for_test(
+        &self,
+        session_gen: u64,
+        last_synced_ms: i64,
+        last_attempt_ms: i64,
+    ) {
+        *self.inner.auto_delete_sync_state.lock().unwrap() = AutoDeleteSyncState {
+            session_gen,
+            last_synced_ms,
+            last_attempt_ms,
+        };
     }
 
     pub async fn ensure_service_map_ready(
@@ -3339,6 +3417,7 @@ impl MobileRuntime {
                     } else if session.uid > 0 {
                         core.expected_mobile_uid = Some(session.uid);
                     }
+                    let prev_uid = core.file.session.as_ref().map(|s| s.uid);
                     core.session_gen = core.session_gen.wrapping_add(1);
                     core.file.device = Some(device);
                     core.file.session = Some(session.clone());
@@ -3347,11 +3426,19 @@ impl MobileRuntime {
                     core.reconnect_stopped = false;
                     core.connected = false;
                     core.auto_reconciled_gen = None;
+                    *self.inner.auto_delete_sync_state.lock().unwrap() =
+                        AutoDeleteSyncState::default();
                     core.last_error = None;
                     core.pending_challenge = None;
                     core.notifications.clear();
                     self.inner.chat_valid.store(true, std::sync::atomic::Ordering::Release);
                     *self.inner.file_inbox.lock().unwrap() = None;
+                    if prev_uid.is_some_and(|u| u != session.uid) {
+                        self.inner.contacts_cache.clear();
+                        self.inner.contact_book.clear();
+                    }
+                    *self.inner.captcha_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *self.inner.last_service_map_attempt_ms.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                     if session.uid > 0 {
                         self.inner.contact_book.set_own_mobile_uid(&session.uid.to_string());
                     }
@@ -3523,6 +3610,7 @@ async fn mark_session_expired_inner(
         core.reconnect_stopped = true;
         core.connected = false;
         core.auto_reconciled_gen = None;
+        *inner.auto_delete_sync_state.lock().unwrap() = AutoDeleteSyncState::default();
         core.last_error = Some(clean_reason);
         core.file.updated_at_ms = now_ms();
         inner
@@ -3763,6 +3851,128 @@ async fn sync_service_map_inner(
             }
             s.apply_service_map(merged_map, synced_at);
             core.file.updated_at_ms = synced_at;
+        }
+    }
+    Ok(true)
+}
+
+async fn sync_auto_delete_chat_inner(
+    inner: &Arc<MobileRuntimeInner>,
+    expected_gen: u64,
+    force: bool,
+) -> Result<bool, MobileError> {
+    let _sync_guard = inner.auto_delete_sync_lock.lock().await;
+    {
+        let core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen
+            || core.reconnect_stopped
+            || !core.file.session.as_ref().is_some_and(|s| !s.is_expired())
+        {
+            return Ok(false);
+        }
+    }
+    let existing_ingress = inner.chat_ingress.lock().unwrap().clone();
+    let ingress = match existing_ingress {
+        Some(ing) => ing,
+        None => {
+            let hooks = inner.chat_hooks.lock().unwrap().clone();
+            let Some(hooks) = hooks else {
+                return Ok(false);
+            };
+            match (MobileRuntime {
+                inner: Arc::clone(inner),
+            })
+            .configure_chat(&inner.dir, hooks)
+            {
+                Ok(ing) => ing,
+                Err(_) => return Ok(false),
+            }
+        }
+    };
+    let now = now_ms();
+    {
+        let mut st = inner.auto_delete_sync_state.lock().unwrap();
+        if st.session_gen != expected_gen {
+            *st = AutoDeleteSyncState {
+                session_gen: expected_gen,
+                last_synced_ms: 0,
+                last_attempt_ms: 0,
+            };
+        }
+        if !force {
+            if st.last_synced_ms > 0
+                && now.saturating_sub(st.last_synced_ms) < AUTO_DELETE_SYNC_TTL_MS
+            {
+                return Ok(false);
+            }
+            if st.last_attempt_ms > 0
+                && now.saturating_sub(st.last_attempt_ms) < AUTO_DELETE_SYNC_RETRY_BACKOFF_MS
+            {
+                return Ok(false);
+            }
+        }
+        st.last_attempt_ms = now;
+    }
+
+    let resp = MobileRuntime {
+        inner: Arc::clone(inner),
+    }
+    .send_socket_command_with_meta(
+        conv_ops::CMD_AUTO_DELETE_GET,
+        conv_ops::SUBCMD_AUTO_DELETE_GET,
+        conv_ops::build_get_auto_delete_chat_params(),
+    )
+    .await?;
+
+    if resp.session_gen != expected_gen {
+        return Ok(false);
+    }
+    {
+        let core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
+            return Ok(false);
+        }
+    }
+
+    let (_, has_container, sync_entries) =
+        conv_ops::normalize_auto_delete_chat_response(resp.value, inner.id_map.as_ref());
+    if !has_container {
+        return Ok(false);
+    }
+
+    let store = Arc::clone(&ingress.store);
+    let changed = tokio::task::spawn_blocking(move || {
+        store.sync_conversation_ttl_snapshot(&sync_entries)
+    })
+    .await
+    .map_err(|e| MobileError::Transport(format!("Lỗi tác vụ đồng bộ tự xoá: {e}")))?
+    .map_err(|e| MobileError::Storage(format!("Lỗi lưu snapshot tự xoá: {e}")))?;
+
+    {
+        let core = inner.core.lock().unwrap();
+        if core.session_gen != expected_gen || core.reconnect_stopped {
+            return Ok(false);
+        }
+    }
+
+    let event_now = crate::auth::now();
+    for (kind_str, canon_id, new_ttl) in changed {
+        inner.events.publish_for(
+            ingress.own_uid(),
+            json!({
+                "type": "auto_delete_ttl",
+                "thread_type": kind_str,
+                "thread_id": canon_id,
+                "ttl": new_ttl,
+                "at": event_now,
+            }),
+        );
+    }
+
+    {
+        let mut st = inner.auto_delete_sync_state.lock().unwrap();
+        if st.session_gen == expected_gen {
+            st.last_synced_ms = now_ms();
         }
     }
     Ok(true)
@@ -4195,6 +4405,7 @@ fn start_background_for_gen(inner: &Arc<MobileRuntimeInner>, expected_gen: u64) 
                     maybe_spawn_initial_reconcile(&rt);
                     if !cfg!(test) {
                         log_service_map_sync("nền", &sync_service_map_inner(&rt, expected_gen, false).await);
+                        let _ = sync_auto_delete_chat_inner(&rt, expected_gen, false).await;
                     }
                 }
             }
@@ -4261,6 +4472,9 @@ fn schedule_reconnect_if_allowed_locked(
                     };
                     if still_same {
                         maybe_spawn_initial_reconcile(&rt);
+                        if !cfg!(test) {
+                            let _ = sync_auto_delete_chat_inner(&rt, expected_gen, false).await;
+                        }
                     }
                     return;
                 }
@@ -4997,6 +5211,128 @@ mod tests {
         assert_eq!(snap_b.len(), 1);
         assert_eq!(snap_b[0]["fid"], 9002);
         assert_eq!(snap_b[0]["body"], "for_B_only");
+    }
+
+    #[tokio::test]
+    async fn logout_clears_contact_book_and_session_caches_across_sessions_a_to_b() {
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        );
+
+        let dev_a = MobileDeviceIdentity::generate_new().unwrap();
+        let mut sess_a = test_session(100_000_001, &dev_a.zcid);
+        sess_a.send_to_me_id = 100_000_901;
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_a,
+            &LoginOutcome::Authenticated { session: sess_a },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let book = rt.contact_book();
+        book.update_contacts(&json!({
+            "friends": {
+                "rows": [
+                    {
+                        "id": "f_a1",
+                        "name": "Bạn A",
+                        "avatar": "https://example.invalid/a.png"
+                    }
+                ]
+            },
+            "groups": {
+                "rows": [
+                    {
+                        "id": "g_a1",
+                        "name": "Nhóm A"
+                    }
+                ]
+            }
+        }));
+        book.remember_profile("u_a99", "Hồ sơ bí mật A");
+        book.remember_meta("oa_a1", crate::zalo::contacts::ContactMeta::oa());
+        *rt.inner.captcha_pending.lock().unwrap() = Some(CaptchaPending {
+            challenge: login::CaptchaChallenge {
+                url: "https://captcha.example.invalid/verify".into(),
+                session_token: "cap_tok_a".into(),
+            },
+            cookies: vec![("c".into(), "v".into())],
+            created_at: crate::auth::now(),
+        });
+        *rt.inner.last_service_map_attempt_ms.lock().unwrap() = 1_700_000_000_000;
+
+        assert!(book.ready());
+        assert_eq!(book.send2me_id(), "100000901");
+        assert!(book.friend_ids().is_some_and(|s| s.contains("f_a1")));
+        assert!(book.group_ids().is_some_and(|s| s.contains("g_a1")));
+        assert_eq!(book.name("user", "f_a1").as_deref(), Some("Bạn A"));
+        assert_eq!(book.name("group", "g_a1").as_deref(), Some("Nhóm A"));
+        assert_eq!(book.name("user", "u_a99").as_deref(), Some("Hồ sơ bí mật A"));
+        assert_eq!(
+            book.avatar("f_a1").as_deref(),
+            Some("https://example.invalid/a.png")
+        );
+        assert_eq!(
+            book.meta("oa_a1"),
+            Some(crate::zalo::contacts::ContactMeta::oa())
+        );
+        assert!(rt.captcha_pending().is_some());
+        assert_eq!(
+            *rt.inner.last_service_map_attempt_ms.lock().unwrap(),
+            1_700_000_000_000
+        );
+
+        rt.logout().await.unwrap();
+
+        assert!(!book.ready());
+        assert!(book.friend_ids().is_none());
+        assert!(book.group_ids().is_none());
+        assert!(book.name("user", "f_a1").is_none());
+        assert!(book.name("group", "g_a1").is_none());
+        assert!(book.name("user", "u_a99").is_none());
+        assert!(book.avatar("f_a1").is_none());
+        assert!(book.meta("oa_a1").is_none());
+        assert!(book.send2me_id().is_empty());
+        assert!(rt.captcha_pending().is_none());
+        assert_eq!(*rt.inner.last_service_map_attempt_ms.lock().unwrap(), 0);
+
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let mut sess_b = test_session(200_000_002, &dev_b.zcid);
+        sess_b.send_to_me_id = 200_000_902;
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_b,
+            &LoginOutcome::Authenticated { session: sess_b },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(book.send2me_id(), "200000902");
+        assert!(!book.ready());
+        assert!(book.friend_ids().is_none());
+        assert!(book.group_ids().is_none());
+        assert!(book.name("user", "f_a1").is_none());
+        assert!(book.name("group", "g_a1").is_none());
+        assert!(book.name("user", "u_a99").is_none());
+        assert!(book.avatar("f_a1").is_none());
+        assert!(book.meta("oa_a1").is_none());
+        assert!(book.meta("100000901").is_none());
+        assert_eq!(
+            book.canonicalize_user_id("100000001", "200000002"),
+            "100000001"
+        );
+        assert!(rt.captcha_pending().is_none());
+        assert_eq!(*rt.inner.last_service_map_attempt_ms.lock().unwrap(), 0);
     }
 
     #[tokio::test]

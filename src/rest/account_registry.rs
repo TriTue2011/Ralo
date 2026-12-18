@@ -79,6 +79,10 @@ pub(super) fn gate_action(path: &str, pending: bool) -> Option<&str> {
         Some("send_link")
     } else if path.starts_with("/api/thread/") && path.ends_with("/sendcontact") {
         Some("send_contact")
+    } else if path.starts_with("/api/thread/") && path.ends_with("/sendlocation") {
+        Some("send_location")
+    } else if path == "/api/voice2text" || path.starts_with("/api/voice2text/") {
+        Some("voice2text")
     } else if path == "/api/stickers/search" {
         Some("search_sticker")
     } else if path == "/api/stickers/recommended" {
@@ -105,7 +109,11 @@ pub(super) fn gate_action(path: &str, pending: bool) -> Option<&str> {
         Some("contacts_profiles")
     } else if path == "/api/timeline" || path.starts_with("/api/timeline/") {
         Some("timeline")
-    } else if path.starts_with("/api/mobile/") && path != "/api/mobile/status" && !pending {
+    } else if path.starts_with("/api/mobile/")
+        && path != "/api/mobile/status"
+        && !path.starts_with("/api/mobile/qr_login/")
+        && !pending
+    {
         Some("mobile")
     } else if path.starts_with("/api/svc/") {
         path.strip_prefix("/api/svc/")
@@ -248,6 +256,9 @@ mod tests {
         assert_eq!(gate_action("/api/thread/42/sendvoice", false), Some("send_voice"));
         assert_eq!(gate_action("/api/thread/42/sendlink", false), Some("send_link"));
         assert_eq!(gate_action("/api/thread/42/sendcontact", false), Some("send_contact"));
+        assert_eq!(gate_action("/api/thread/42/sendlocation", false), Some("send_location"));
+        assert_eq!(gate_action("/api/voice2text", false), Some("voice2text"));
+        assert_eq!(gate_action("/api/voice2text/abc", false), Some("voice2text"));
 
         assert_eq!(gate_action("/api/stickers/search", false), Some("search_sticker"));
         assert_eq!(gate_action("/api/stickers/recommended", false), Some("get_recommended_stickers"));
@@ -267,6 +278,8 @@ mod tests {
         assert_eq!(gate_action("/api/timeline/feed", false), Some("timeline"));
 
         assert_eq!(gate_action("/api/mobile/status", false), None);
+        assert_eq!(gate_action("/api/mobile/qr_login/decode", false), None);
+        assert_eq!(gate_action("/api/mobile/qr_login/confirm", false), None);
         assert_eq!(gate_action("/api/mobile/login", false), Some("mobile"));
         assert_eq!(gate_action("/api/mobile/login", true), None);
 

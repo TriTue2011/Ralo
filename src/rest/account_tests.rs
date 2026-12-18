@@ -1137,6 +1137,8 @@ fn mobile_route_gate_invariant_covers_all_rest_routes() {
         "send_voice",
         "send_link",
         "send_contact",
+        "send_location",
+        "voice2text",
         "contacts",
         "contacts_profiles",
         "receive_media",

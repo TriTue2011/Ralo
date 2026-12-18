@@ -1005,3 +1005,166 @@ async fn zcloud_minus_205_retries_at_most_once_and_family_also_refreshes() {
         vec!["vk-fam-1".to_owned(), "vk-fam-1".to_owned(), "vk-fam-2".to_owned()]
     );
 }
+
+#[tokio::test]
+async fn multistep_viewer_cache_does_not_reuse_across_relogin_same_uid_device() {
+    #[derive(Clone, Default)]
+    struct ReloginMsState {
+        cloud_key_calls: Arc<AtomicUsize>,
+        family_key_calls: Arc<AtomicUsize>,
+        cloud_headers: Arc<Mutex<Vec<String>>>,
+        family_headers: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn fake_relogin_ms(State(state): State<ReloginMsState>, request: Request) -> Response {
+        let cloud_hdr = request
+            .headers()
+            .get("cloud-viewer-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let family_hdr = request
+            .headers()
+            .get("zfamily-viewer-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let path = request.uri().path().to_owned();
+
+        if path == "/api/getCloudViewerKey" {
+            let n = state.cloud_key_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let (vk, raw_key) = if n == 1 {
+                ("vk-ms-cloud-1", ZCLOUD_RAW_KEY)
+            } else {
+                ("vk-ms-cloud-2", ZFAMILY_RAW_KEY)
+            };
+            return Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(SESSION_KEY, &json!({
+                    "error_code": 0,
+                    "data": {"viewer_key": vk, "enk": STANDARD.encode(raw_key)}
+                }))
+                .unwrap()
+            }))
+            .into_response();
+        }
+        if path == "/api/getFamilyViewerKey" {
+            let n = state.family_key_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let (vk, raw_key) = if n == 1 {
+                ("vk-ms-fam-1", ZFAMILY_RAW_KEY)
+            } else {
+                ("vk-ms-fam-2", ZCLOUD_RAW_KEY)
+            };
+            return Json(json!({
+                "error_code": 0,
+                "data": crypto::session_encrypt(SESSION_KEY, &json!({
+                    "error_code": 0,
+                    "data": {"viewer_key": vk, "enk": STANDARD.encode(raw_key)}
+                }))
+                .unwrap()
+            }))
+            .into_response();
+        }
+
+        if path.starts_with("/zfamily/") {
+            assert!(cloud_hdr.is_none());
+            let vk = family_hdr.unwrap_or_default();
+            state.family_headers.lock().unwrap().push(vk.clone());
+            let raw_key = match vk.as_str() {
+                "vk-ms-fam-1" => ZFAMILY_RAW_KEY,
+                "vk-ms-fam-2" => ZCLOUD_RAW_KEY,
+                _ => panic!("unexpected family viewer key: {vk}"),
+            };
+            let encrypted_reply = pc_zcloud_encrypt(&STANDARD.encode(raw_key), &json!({"ok_path": path}));
+            return Json(json!({"error_code": 0, "data": encrypted_reply})).into_response();
+        }
+
+        assert!(family_hdr.is_none());
+        let vk = cloud_hdr.unwrap_or_default();
+        state.cloud_headers.lock().unwrap().push(vk.clone());
+        let raw_key = match vk.as_str() {
+            "vk-ms-cloud-1" => ZCLOUD_RAW_KEY,
+            "vk-ms-cloud-2" => ZFAMILY_RAW_KEY,
+            _ => panic!("unexpected cloud viewer key: {vk}"),
+        };
+        let encrypted_reply = pc_zcloud_encrypt(&STANDARD.encode(raw_key), &json!({"ok_path": path}));
+        Json(json!({"error_code": 0, "data": encrypted_reply})).into_response()
+    }
+
+    let state = ReloginMsState::default();
+    let fake = FakeZalo::spawn(Router::new().fallback(any(fake_relogin_ms)).with_state(state.clone())).await;
+
+    let root1 = Fixture::new();
+    write_private_atomic(
+        &root1.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "cookie-ms-1",
+            "uid": "relogin-same-uid-ms",
+            "client": "pc",
+            "device_id": "relogin-same-dev-ms",
+            "zpw_enk": SESSION_KEY,
+            "service_map": {
+                "zcloud": [format!("http://{}", fake.addr)],
+                "zfamily": [format!("http://{}", fake.addr)],
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app1 = router_with_endpoints(
+        root1.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie1 = login_ok(&app1).await;
+
+    let cloud1 = send(&app1, "POST", "/api/svc/get_cloud_info", &cookie1, "{}").await;
+    assert_eq!(cloud1.0, 200, "{}", cloud1.2);
+    assert_eq!(cloud1.2["ok"], true);
+    let fam1 = send(&app1, "POST", "/api/svc/get_family_profile", &cookie1, "{}").await;
+    assert_eq!(fam1.0, 200, "{}", fam1.2);
+    assert_eq!(fam1.2["ok"], true);
+    assert_eq!(state.cloud_key_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.family_key_calls.load(Ordering::SeqCst), 1);
+
+    // Đăng nhập lại cùng uid và device_id nhưng cookie/phiên mới -> phải xin viewer key mới.
+    let root2 = Fixture::new();
+    write_private_atomic(
+        &root2.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "cookie-ms-2",
+            "uid": "relogin-same-uid-ms",
+            "client": "pc",
+            "device_id": "relogin-same-dev-ms",
+            "zpw_enk": SESSION_KEY,
+            "service_map": {
+                "zcloud": [format!("http://{}", fake.addr)],
+                "zfamily": [format!("http://{}", fake.addr)],
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app2 = router_with_endpoints(
+        root2.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie2 = login_ok(&app2).await;
+
+    let cloud2 = send(&app2, "POST", "/api/svc/get_cloud_info", &cookie2, "{}").await;
+    assert_eq!(cloud2.0, 200, "{}", cloud2.2);
+    assert_eq!(cloud2.2["ok"], true);
+    let fam2 = send(&app2, "POST", "/api/svc/get_family_profile", &cookie2, "{}").await;
+    assert_eq!(fam2.0, 200, "{}", fam2.2);
+    assert_eq!(fam2.2["ok"], true);
+
+    assert_eq!(state.cloud_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.family_key_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *state.cloud_headers.lock().unwrap(),
+        vec!["vk-ms-cloud-1".to_owned(), "vk-ms-cloud-2".to_owned()]
+    );
+    assert_eq!(
+        *state.family_headers.lock().unwrap(),
+        vec!["vk-ms-fam-1".to_owned(), "vk-ms-fam-2".to_owned()]
+    );
+
+    super::super::svc::clear_viewer_caches_for_uid("relogin-same-uid-ms");
+}

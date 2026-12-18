@@ -202,7 +202,9 @@ class TestAiMcpToolsContract(unittest.TestCase):
             "call_tool",
             "chat_with_tools",
             "MAX_TOOL_ROUNDS",
+            "dung_kb",
             "dung_cong_cu",
+            "phai_chon_it_nhat_mot_nguon",
             "mcp_server_ids",
             "ai_mcp_secrets.json",
             "doi_url_can_nhap_lai_khoa",
@@ -215,7 +217,9 @@ class TestAiMcpToolsContract(unittest.TestCase):
         ui_src = (ROOT / "static" / "zalo" / "ai-autoreply.js").read_text(encoding="utf-8")
         for token in (
             "ai-ar-mcp-servers",
+            "dung_kb",
             "dung_cong_cu",
+            "phai_chon_it_nhat_mot_nguon",
             "mcp_server_ids",
             "https://mcp.example.com/mcp",
         ):

@@ -945,7 +945,7 @@ fn render_rich_text(raw_msg_in:&str,body:&Value)->Result<(String,Option<Vec<Valu
     let zalo_emoji_present=body.get("zalo_emoji").is_some_and(|v|!v.is_null()&&*v!=false&&v.as_str().is_none_or(|s|!s.trim().is_empty()));
     let need_render=fmt!="plain"||emphasis.is_some()||has_styles||emoji_present||zalo_emoji_present||rich_text::style_is_active(&style_parsed)||auto_emoji;
     let (message,styles)=if need_render {
-        match rich_text::render(&raw_msg,&fmt,emphasis,body.get("styles"),body.get("emoji"),auto_emoji,body.get("zalo_emoji"),&style_parsed) {
+        match rich_text::render_with_mode(&raw_msg,&fmt,emphasis,body.get("styles"),body.get("emoji"),auto_emoji,body.get("zalo_emoji"),&style_parsed,ai_used) {
             Ok((rendered,list))=>(rendered,if list.is_empty(){None}else{Some(list)}),
             Err(e)=>return Err(bad(&e)),
         }
@@ -1159,6 +1159,18 @@ pub(super) async fn sendlink(State(app):State<Arc<App>>,Path(id):Path<String>,re
             .await
         }
         Err(e)=>upstream_for_ttl(e,had_explicit_ttl),
+    }
+}
+pub(super) async fn sendlocation(State(app): State<Arc<App>>, Path(id): Path<String>, request: Request) -> Response {
+    if app.zalo.mode() == crate::accounts::SessionMode::Mobile {
+        return mobile_sendlocation(&app, id, request).await;
+    }
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    match super::account_mode::require(app.zalo.mode(), "send_location") {
+        Ok(()) => error(StatusCode::NOT_IMPLEMENTED, "chua_ho_tro"),
+        Err(e) => e,
     }
 }
 pub(super) async fn sendcontact(State(app):State<Arc<App>>,Path(id):Path<String>,request:Request)->Response {
@@ -2705,6 +2717,213 @@ async fn mobile_sendlink(app: &App, id: String, request: Request) -> Response {
             send_json_response(value)
         }
         Err(e) => mobile_upstream_error(e),
+    }
+}
+
+fn parse_coord(
+    body: &Value,
+    keys: &[&str],
+    min: f64,
+    max: f64,
+    err_msg: &str,
+) -> Result<f64, Response> {
+    for k in keys {
+        if let Some(val) = body.get(*k).filter(|v| !v.is_null()) {
+            let parsed = val
+                .as_f64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+            return match parsed {
+                Some(v) if v.is_finite() && (min..=max).contains(&v) => Ok(v),
+                _ => Err(bad(err_msg)),
+            };
+        }
+    }
+    Err(bad(err_msg))
+}
+
+async fn mobile_sendlocation(app: &App, id: String, request: Request) -> Response {
+    if !authenticated(app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    let body = match body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match mobile_sendlocation_body(app, id, body).await {
+        Ok(v) => send_json_response(v),
+        Err(e) => e,
+    }
+}
+
+pub(super) async fn mobile_sendlocation_body(app: &App, id: String, body: Value) -> Result<Value, Response> {
+    let kind = match kind(&body) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let is_group = kind == "group";
+    let lat = match parse_coord(&body, &["lat", "latitude"], -90.0_f64, 90.0_f64, "lat khong hop le (-90..=90)") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let lon = match parse_coord(&body, &["lon", "lng", "longitude"], -180.0_f64, 180.0_f64, "lon khong hop le (-180..=180)") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    for key in ["title", "desc", "description", "address", "thumb", "thumbnail"] {
+        if let Err(e) = text(&body, key) {
+            return Err(e);
+        }
+    }
+    let title = text(&body, "title").unwrap_or("").trim();
+    let desc = ["desc", "description", "address"]
+        .iter()
+        .find_map(|k| {
+            let t = text(&body, k).unwrap_or("").trim();
+            if t.is_empty() { None } else { Some(t) }
+        })
+        .unwrap_or("");
+    let thumb = ["thumbnail", "thumb"]
+        .iter()
+        .find_map(|k| {
+            let t = text(&body, k).unwrap_or("").trim();
+            if t.is_empty() { None } else { Some(t) }
+        })
+        .unwrap_or("");
+    let recall_after = match recall::parse_after(body.get("recall_after")) {
+        Ok(v) => v,
+        Err(e) => return Err(bad(e)),
+    };
+    let ralo = match parse_ralo_auto_delete_spec(&body) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let ralo_now = crate::auth::now();
+    let ralo_at: Option<f64> = if ralo.seconds > 0_u64 {
+        Some(ralo_now + ralo.seconds as f64)
+    } else {
+        None
+    };
+    let ttl_arg = match explicit_ttl_given(&body) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let (canonical, tid) = match resolve_mobile_target(app, is_group, &id) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let ingress = match app.zalo.mobile.configure_chat(&app.zalo.dir, app.zalo.hooks.clone()) {
+        Ok(v) => v,
+        Err(_) => return Err(error(StatusCode::UNAUTHORIZED, "chua_dang_nhap")),
+    };
+    let (wire_ttl, effective_ttl) =
+        resolve_mobile_send_ttl(app, &ingress, is_group, &canonical, &id, ttl_arg);
+    let mut desc_owned = desc.to_owned();
+    let mut inline_notice: Option<String> = None;
+    let mut need_followup = false;
+    if ralo.notify_time
+        && let Some(at) = ralo_at
+    {
+        if !desc.is_empty() {
+            let line = format_inline_delete_notice(&app.zalo.dir, ralo_now as i64, at as i64);
+            desc_owned = format!("{desc}\n{line}");
+            inline_notice = Some(line);
+        } else {
+            need_followup = true;
+        }
+    }
+    match app
+        .zalo
+        .mobile
+        .send_location(is_group, tid, lat, lon, title, &desc_owned, thumb, wire_ttl)
+        .await
+    {
+        Ok((cid, ack)) => {
+            let mid = if ack.global_msg_id > 0 && ack.global_msg_id != cid {
+                ack.global_msg_id.to_string()
+            } else {
+                String::new()
+            };
+            let fallback_title = format!("{lat:.6}, {lon:.6}");
+            let eff_title = if !title.is_empty() {
+                title
+            } else {
+                fallback_title.as_str()
+            };
+            let mut loc_params = json!({
+                "lat": lat,
+                "lon": lon,
+            });
+            if !title.is_empty() {
+                loc_params["locationName"] = json!(title);
+            }
+            if !desc_owned.is_empty() {
+                loc_params["address"] = json!(&desc_owned);
+            }
+            let mut raw = json!({
+                "msgId": &mid,
+                "cliMsgId": cid.to_string(),
+                "uidFrom": ingress.own_uid(),
+                "idTo": &canonical,
+                "ts": cid,
+                "msgType": "chat.location.new",
+                "content": {
+                    "title": eff_title,
+                    "description": desc_owned,
+                    "thumb": thumb,
+                    "action": "chat.location.new",
+                    "params": loc_params,
+                }
+            });
+            if effective_ttl.applied_ms > 0_u64 {
+                raw["ttl"] = json!(effective_ttl.applied_ms);
+            }
+            let mut value = mobile_record_with_recall(
+                app,
+                &ingress,
+                kind,
+                &canonical,
+                raw,
+                cid,
+                &mid,
+                ack.global_msg_id,
+                recall_after,
+                ralo_at,
+                &ralo.mode,
+            )
+            .await;
+            if let Some(line) = inline_notice {
+                value["ralo_bao_gio_xoa"] = json!({
+                    "text": line,
+                    "note_msg_id": Value::Null,
+                    "job": Value::Null,
+                });
+            } else if need_followup
+                && let Some(at) = ralo_at
+                && value.get("ralo_auto_delete_status").and_then(Value::as_str) != Some("failed")
+            {
+                let note_text = format_followup_delete_notice(
+                    &app.zalo.dir,
+                    ralo_now as i64,
+                    at as i64,
+                );
+                value["ralo_bao_gio_xoa"] = send_mobile_delete_time_note(
+                    app,
+                    &ingress,
+                    kind,
+                    &canonical,
+                    tid,
+                    wire_ttl,
+                    effective_ttl.applied_ms,
+                    at,
+                    &ralo.mode,
+                    note_text,
+                )
+                .await;
+            }
+            attach_effective_ttl_fields(&mut value, effective_ttl, is_group);
+            Ok(value)
+        }
+        Err(e) => Err(mobile_upstream_error(e)),
     }
 }
 

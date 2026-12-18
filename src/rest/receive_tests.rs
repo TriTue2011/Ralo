@@ -1447,3 +1447,132 @@ async fn ralo_auto_delete_keep_rest_api_isolation_and_visibility() {
     assert_eq!(file_rows[0]["msg_id"], "m-ralo-del-a");
     assert_eq!(file_rows[0]["ralo_deleted"], true);
 }
+
+#[tokio::test]
+async fn history_after_and_since_filter_local_messages_and_validate() {
+    let upstream = FakeZalo::spawn(Router::new().fallback(|| async { Json(envelope(&json!({}))) })).await;
+    let root = Fixture::new();
+    let store = crate::store::Store::open(&root.0, "one").unwrap();
+    for (id, at) in [
+        ("m1", 1700000010.0_f64),
+        ("m2", 1700000020.0_f64),
+        ("m3", 1700000030.0_f64),
+    ] {
+        store
+            .record(
+                "group",
+                "g-after",
+                &json!({
+                    "id": id,
+                    "sender_id": "fake-peer",
+                    "sender_name": "Nguoi Gui",
+                    "text": id,
+                    "time": at,
+                    "is_self": false,
+                    "raw": {"msgId": id, "uidFrom": "fake-peer", "idTo": "g-after", "ts": (at * 1000.0_f64) as i64}
+                }),
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let session: Session = serde_json::from_value(json!({
+        "uid": "one",
+        "zpw_sek": "fake-cookie",
+        "zpw_enk": fake_key(),
+        "device_id": "device-one",
+        "client": "pc",
+        "poll_msg_urls": [format!("http://{}/poll", upstream.addr)]
+    }))
+    .unwrap();
+    SessionStore::new(&root.0).save(&session).unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0"), ("ZALO_PC_CONTACTS_WARM_DELAY_MS", "60000")]).unwrap(),
+        ZaloEndpoints::loopback(upstream.addr),
+    );
+    let cookie = login_ok(&app).await;
+
+    let (code, _, res) = send(
+        &app,
+        "GET",
+        "/api/thread/g-after/history?type=group&after=1700000010",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(res["source"], "db");
+    assert_eq!(res["has_more"], false);
+    assert_eq!(res["returned"], 2);
+    let ids: Vec<&str> = res["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["m2", "m3"]);
+
+    let (code, _, res) = send(
+        &app,
+        "GET",
+        "/api/thread/g-after/history?type=group&since=1700000020",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let ids: Vec<&str> = res["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["m3"]);
+
+    let (code, _, res) = send(
+        &app,
+        "GET",
+        "/api/thread/g-after/history?type=group&after=1700000020000",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let ids: Vec<&str> = res["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["m3"]);
+
+    let (code, _, res) = send(
+        &app,
+        "GET",
+        "/api/thread/g-after/history?type=group&after=1700000030",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(res["returned"], 0);
+    assert_eq!(res["messages"], json!([]));
+
+    let (code, _, res) = send(
+        &app,
+        "GET",
+        "/api/thread/g-after/history?type=group&after=1700000010&count=1",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(res["returned"], 1);
+    assert_eq!(res["has_more"], true);
+    assert_eq!(res["messages"][0]["id"], "m3");
+
+    for bad in ["abc", "-1", "NaN"] {
+        let path = format!("/api/thread/g-after/history?type=group&after={bad}");
+        assert_eq!(send(&app, "GET", &path, &cookie, "").await.0, 400);
+    }
+}

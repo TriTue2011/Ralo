@@ -2640,3 +2640,104 @@ async fn pc_group_management_settings_pending_rename_and_permission_err() {
     let own = send(&app, "POST", "/api/svc/get_own_id", &cookie, "{}").await;
     assert_eq!(own.0, 200, "{}", own.2);
 }
+
+#[tokio::test]
+async fn viewer_key_cache_does_not_reuse_across_relogin_same_uid_device() {
+    let cloud_hits = Arc::new(AtomicUsize::new(0));
+    let family_hits = Arc::new(AtomicUsize::new(0));
+    let cloud_hits_srv = cloud_hits.clone();
+    let family_hits_srv = family_hits.clone();
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route(
+                "/api/getCloudViewerKey",
+                get(move |request: Request| {
+                    let hits = cloud_hits_srv.clone();
+                    async move {
+                        let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+                        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                        let body = decode_request_params(&q, &[], true);
+                        assert_eq!(body, json!({}));
+                        let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        Json(native_envelope(json!({"key": format!("cloud-v{n}")})))
+                    }
+                }),
+            )
+            .route(
+                "/api/getFamilyViewerKey",
+                get(move |request: Request| {
+                    let hits = family_hits_srv.clone();
+                    async move {
+                        let url = reqwest::Url::parse(&format!("http://fake.invalid{}", request.uri())).unwrap();
+                        let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                        let body = decode_request_params(&q, &[], true);
+                        assert_eq!(body, json!({}));
+                        let n = hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        Json(native_envelope(json!({"key": format!("fam-v{n}")})))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root1 = Fixture::new();
+    write_private_atomic(
+        &root1.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "cookie-session-1",
+            "zpw_enk": NATIVE_KEY,
+            "uid": "relogin-same-uid-native",
+            "client": "pc",
+            "device_id": "relogin-same-dev",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app1 = router_with_endpoints(
+        root1.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie1 = login_ok(&app1).await;
+
+    let c1 = send(&app1, "POST", "/api/svc/get_cloud_viewer_key", &cookie1, "{}").await;
+    assert_eq!(c1.0, 200, "{}", c1.2);
+    assert_eq!(c1.2["data"], json!({"key": "cloud-v1"}));
+    assert_eq!(cloud_hits.load(Ordering::Relaxed), 1);
+
+    let f1 = send(&app1, "POST", "/api/svc/get_family_viewer_key", &cookie1, "{}").await;
+    assert_eq!(f1.0, 200, "{}", f1.2);
+    assert_eq!(f1.2["data"], json!({"key": "fam-v1"}));
+    assert_eq!(family_hits.load(Ordering::Relaxed), 1);
+
+    // Đăng nhập lại cùng uid và device_id nhưng cookie/phiên mới -> không dùng lại cache cũ.
+    let root2 = Fixture::new();
+    write_private_atomic(
+        &root2.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "zpw_sek": "cookie-session-2",
+            "zpw_enk": NATIVE_KEY,
+            "uid": "relogin-same-uid-native",
+            "client": "pc",
+            "device_id": "relogin-same-dev",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app2 = router_with_endpoints(
+        root2.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(fake.addr),
+    );
+    let cookie2 = login_ok(&app2).await;
+
+    let c2 = send(&app2, "POST", "/api/svc/get_cloud_viewer_key", &cookie2, "{}").await;
+    assert_eq!(c2.0, 200, "{}", c2.2);
+    assert_eq!(c2.2["data"], json!({"key": "cloud-v2"}));
+    assert_eq!(cloud_hits.load(Ordering::Relaxed), 2);
+
+    let f2 = send(&app2, "POST", "/api/svc/get_family_viewer_key", &cookie2, "{}").await;
+    assert_eq!(f2.0, 200, "{}", f2.2);
+    assert_eq!(f2.2["data"], json!({"key": "fam-v2"}));
+    assert_eq!(family_hits.load(Ordering::Relaxed), 2);
+
+    super::super::svc::clear_viewer_caches_for_uid("relogin-same-uid-native");
+}

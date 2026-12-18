@@ -12,7 +12,7 @@ async fn catalog_auth_unknown_deferred_validation_and_wire_methods(){
         assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,400,"{action}");
     }
     assert!(state.calls.lock().unwrap().is_empty());
-    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),328);
+    let all:Vec<_>=include_str!("svc_actions.txt").split_whitespace().collect();assert_eq!(all.len(),329);
     for (action,input,path) in [("get_auto_delete_chat",json!({}),"/api/conv/autodelete/getConvers")]{
         // Máy chủ giả (send_tests::fake) tự trả getConvers mà KHÔNG ghi vào calls — vì mọi lượt gửi giờ tra ttl «tin tự xoá» của hội thoại
         // qua đường này. Kiểm bằng kết quả: lấy đúng dữ liệu máy giả trả cho `path` ({"convers":[]}).
@@ -459,6 +459,29 @@ async fn add_reaction_none_removes_own_reaction_with_rtype_minus_one() {
         assert_eq!(info["rType"], -1);
         assert_eq!(info["rIcon"], "");
     }
+}
+
+#[tokio::test]
+async fn add_reaction_angry_face_uses_pipe_icon_matching_rich_text() {
+    let (app, _root, _fake, state, cookie) = setup().await;
+
+    let res = send(
+        &app,
+        "POST",
+        "/api/svc/add_reaction",
+        &cookie,
+        r#"{"thread_id":"fake-peer","msg_id":"fake-gmid","cli_msg_id":"456","icon":"angry_face"}"#,
+    )
+    .await;
+    assert_eq!(res.0, 200, "{}", res.2);
+
+    let calls = state.calls.lock().unwrap();
+    let (method, path, body) = calls.last().unwrap();
+    assert_eq!(method, "POST");
+    assert_eq!(path, "/api/message/reaction");
+    let info: Value = serde_json::from_str(body["react_list"][0]["message"].as_str().unwrap()).unwrap();
+    assert_eq!(info["rType"], 47);
+    assert_eq!(info["rIcon"], ">-|");
 }
 
 #[tokio::test]

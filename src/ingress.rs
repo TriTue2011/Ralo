@@ -1323,6 +1323,25 @@ pub(crate) fn message_mentions_uid(msg: &Value, uid: &str) -> bool {
     false
 }
 
+fn extract_raw_mentions(raw: &Value) -> Value {
+    if let Some(arr) = raw["mentions"].as_array().filter(|a| !a.is_empty()) {
+        return Value::Array(arr.clone());
+    }
+    let info = &raw["mentionInfo"];
+    if let Some(arr) = info.as_array().filter(|a| !a.is_empty()) {
+        return Value::Array(arr.clone());
+    }
+    if let Some(s) = info.as_str() {
+        if let Some(parsed) = serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            return parsed;
+        }
+    }
+    Value::Null
+}
+
 pub(crate) fn is_friend_request_message(msg: &Value) -> bool {
     let msg_type = first(&msg["raw"], &["msgType", "type"]).to_ascii_lowercase();
     let content = parsed(&msg["raw"]["content"]);
@@ -1933,11 +1952,7 @@ fn normalize_raw_message(
     } else {
         Value::Null
     };
-    let mentions = if raw["mentions"].is_array() {
-        raw["mentions"].clone()
-    } else {
-        Value::Null
-    };
+    let mentions = extract_raw_mentions(&raw);
     let ttl = parse_i64_field(&raw, "ttl")
         .filter(|n| *n > 0)
         .or_else(|| parse_i64_field(&raw, "msgTtl").filter(|n| *n > 0));
@@ -3521,6 +3536,29 @@ mod tests {
         assert_eq!(msgs[0]["reply_to"], json!({"owner":"fake-binh","text":"Tin gốc","global_msg_id":"g9","client_id":"c9"}));
         assert!(msgs[1]["mentions"].is_null(), "{}", msgs[1]);
         assert!(msgs[1]["reply_to"].is_null(), "{}", msgs[1]);
+    }
+
+    #[test]
+    fn messages_extracts_mention_info_json_string_and_ignores_empty() {
+        let mention_info = json!([{"uid":"u1","pos":0,"len":5,"type":0}]).to_string();
+        let override_mentions = json!([{"uid":"u2","pos":0,"len":4,"type":0}]);
+        let data = json!({"groupMsgs":[
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"mi-1","content":{"msg":"@User hi"},
+                "mentionInfo": mention_info},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"mi-2","content":{"msg":"empty"},
+                "mentionInfo": "[]"},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"mi-3","content":{"msg":"bad json"},
+                "mentionInfo": "{invalid"},
+            {"uidFrom":"fake-peer","idTo":"fake-group","msgId":"mi-4","content":{"msg":"@Override hi"},
+                "mentions": override_mentions,
+                "mentionInfo": json!([{"uid":"u1","pos":0,"len":5,"type":0}]).to_string()}
+        ]});
+        let msgs = messages(&data, "fake-own");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["mentions"], json!([{"uid":"u1","pos":0,"len":5,"type":0}]));
+        assert_eq!(msgs[1]["mentions"], Value::Null);
+        assert_eq!(msgs[2]["mentions"], Value::Null);
+        assert_eq!(msgs[3]["mentions"], override_mentions);
     }
 
     #[test]

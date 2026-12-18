@@ -474,6 +474,7 @@
   "send_bank_card": "co_tac_dung_chua_kiem",
   "send_delivered_event": "noi_san",
   "send_friend_request": "co_tac_dung_chua_kiem",
+  "send_location": "moi_lam",
   "send_report": "moi_lam",
   "send_request_group_call": "moi_lam",
   "send_request_voice_call": "noi_san",

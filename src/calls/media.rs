@@ -50,6 +50,11 @@ pub struct VideoSourceInfo {
     pub level: u8,
     pub restarts: u32,
     pub pli_restarts: u32,
+    pub reason: Option<&'static str>,
+    pub target_level: Option<u8>,
+    pub target_kbps: Option<u32>,
+    pub target_fps: Option<u32>,
+    pub target_tier: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

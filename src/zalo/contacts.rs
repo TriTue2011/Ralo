@@ -8,6 +8,7 @@ pub mod profile_names;
 pub mod profile_sync;
 pub use profile_names::{FILENAME as PROFILE_NAMES_FILE, ProfileNames, find_name as find_profile_name};
 pub use profile_sync::ProfileSync;
+pub(crate) use profiles::attach_name_aliases;
 
 pub const PLACEHOLDER_STRANGER: &str = "Người lạ";
 pub const PLACEHOLDER_USER: &str = "Người dùng Ralo";
@@ -390,6 +391,21 @@ pub struct ContactBook(std::sync::RwLock<BookInner>);
 
 impl ContactBook {
     pub fn ready(&self) -> bool { self.0.read().unwrap().ready }
+
+    /// Xoá toàn bộ dữ liệu danh bạ/hồ sơ gắn với phiên đăng nhập hiện tại
+    /// (khi đăng xuất / đổi tài khoản), đồng thời giữ nguyên hook cấu trúc `ensurer` và `id_map`.
+    pub fn clear(&self) {
+        let mut inner = self.0.write().unwrap_or_else(|e| e.into_inner());
+        inner.ready = false;
+        inner.synced_at = 0.0;
+        inner.send2me_id.clear();
+        inner.own_mobile_uid.clear();
+        inner.friends.clear();
+        inner.groups.clear();
+        inner.profiles.clear();
+        inner.avatars.clear();
+        inner.meta.clear();
+    }
 
     pub fn set_ensurer(&self, ensurer: Arc<dyn Fn(&[String]) + Send + Sync>) {
         self.0.write().unwrap().ensurer = Some(ensurer);
@@ -989,6 +1005,7 @@ fn friend_rows(raw:&Value, send2me_id:&str)->Vec<Value> {
             }
             let meta=classify_contact_meta(orig,is_send2me,false);
             let mut row=json!({"id":id,"name":name,"avatar":first(item,&["avatar","avt","fullAvt"])});
+            profiles::attach_name_aliases(&mut row, item, &name);
             meta.attach_to_value(&mut row);
             Some(row)
         }
@@ -1005,15 +1022,20 @@ fn group_row(id:&str,info:&Value)->Value {
     let members:Vec<String>=info["topMember"].as_array().into_iter().flatten().map(member_id).filter(|s|!s.is_empty()).collect();
     let top_members:Vec<Value>=info["topMember"].as_array().into_iter().flatten().filter_map(|v|profiles::profile(v,"")).take(20).collect();
     let mut ids=members.clone();
+    let mut truncated=false;
     for key in ["memberIds","currentMems","memVerList"] {
         for v in info[key].as_array().into_iter().flatten() {
             let mid=member_id(v);let mid=if key=="memVerList"{mid.split('_').next().unwrap_or("").to_owned()}else{mid};
-            if !mid.is_empty()&&!ids.contains(&mid)&&ids.len()<5000{ids.push(mid);}
+            if !mid.is_empty()&&!ids.contains(&mid){
+                if ids.len()<5000{ids.push(mid);}else{truncated=true;}
+            }
         }
     }
-    let count=info["totalMember"].as_u64().or_else(||info["totalMember"].as_str()?.parse().ok()).filter(|n|*n>0)
-        .unwrap_or_else(||info["memberIds"].as_array().filter(|v|!v.is_empty()).or_else(||info["currentMems"].as_array()).map_or(members.len(),Vec::len) as u64);
-    json!({"id":id,"name":first(info,&["name","groupName","title","displayName"]),"avatar":first(info,&["avt","avatar","fullAvt"]),"members":members,"member_ids":ids,"member_count":count,"top_members":top_members})
+    let explicit_count=info["totalMember"].as_u64().or_else(||info["totalMember"].as_str()?.parse::<u64>().ok()).filter(|n|*n>0);
+    let count=explicit_count.unwrap_or_else(||info["memberIds"].as_array().filter(|v|!v.is_empty()).or_else(||info["currentMems"].as_array()).map_or(members.len(),Vec::len) as u64);
+    let has_full_member_source=["memberIds","currentMems","memVerList"].iter().any(|k|info[*k].as_array().is_some_and(|v|!v.is_empty()));
+    let member_ids_complete=!ids.is_empty()&&has_full_member_source&&!truncated&&explicit_count.map_or(true,|c|(ids.len() as u64)>=c);
+    json!({"id":id,"name":first(info,&["name","groupName","title","displayName"]),"avatar":first(info,&["avt","avatar","fullAvt"]),"members":members,"member_ids":ids,"member_count":count,"member_ids_complete":member_ids_complete,"top_members":top_members})
 }
 
 #[cfg(test)]

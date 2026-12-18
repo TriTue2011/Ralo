@@ -295,6 +295,16 @@ pub fn build_add_user_to_group_params(
     uids: &[i32],
     phones: &[String],
 ) -> Result<Vec<u8>, MobileError> {
+    build_add_user_to_group_params_with_types(gid, uids, &[], phones)
+}
+
+/// `cmd = 238, sub_cmd = 5` (`tfd.java:9-88`, `rfd.java:4-49`) với mảng `member_types` (`i16`, mặc định `0`).
+pub fn build_add_user_to_group_params_with_types(
+    gid: i32,
+    uids: &[i32],
+    member_types: &[i16],
+    phones: &[String],
+) -> Result<Vec<u8>, MobileError> {
     let phones_json = if phones.is_empty() {
         "[]".to_owned()
     } else {
@@ -309,8 +319,9 @@ pub fn build_add_user_to_group_params(
     for &uid in uids {
         buf.write_i32(uid);
     }
-    for _ in uids {
-        buf.write_i16(0);
+    for idx in 0..uids.len() {
+        let member_type = member_types.get(idx).copied().unwrap_or(0_i16);
+        buf.write_i16(member_type);
     }
     buf.write_str_i32(&phones_json)?
         .write_u8(0)
@@ -1345,5 +1356,22 @@ mod tests {
         assert_eq!(detail["setting"]["lockSendMsg"], 1);
         assert_eq!(detail["extraInfo"]["mentionAll"], 2);
         assert_eq!(detail["member_count"], 5);
+    }
+
+    #[test]
+    fn add_user_to_group_encodes_member_types() {
+        let default_pkt = build_add_user_to_group_params(10, &[101, 102], &[]).unwrap();
+        let empty_types_pkt =
+            build_add_user_to_group_params_with_types(10, &[101, 102], &[], &[]).unwrap();
+        assert_eq!(empty_types_pkt, default_pkt);
+
+        let p: usize = 9 + br#"{"src":0}"#.len() + 2 + 4 + 2 + 4 + 4 + 4;
+        let explicit_pkt =
+            build_add_user_to_group_params_with_types(10, &[101, 102], &[0, 3], &[]).unwrap();
+        assert_eq!(&explicit_pkt[p..p + 4], &[0, 0, 3, 0]);
+
+        let short_pkt =
+            build_add_user_to_group_params_with_types(10, &[101, 102], &[2], &[]).unwrap();
+        assert_eq!(&short_pkt[p..p + 4], &[2, 0, 0, 0]);
     }
 }

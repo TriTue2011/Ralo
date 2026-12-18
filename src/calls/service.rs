@@ -14,6 +14,15 @@ const CODEC: &str = "[{\"dynamicFptime\":0,\"frmPtime\":20,\"name\":\"opus/16000
 const MAX_INCOMING_AGE: f64 = 120.0;
 static CALL_COUNTER:AtomicU32=AtomicU32::new(0);
 
+fn video_tier_label(w: u64, h: u64) -> &'static str {
+    let short = w.min(h);
+    if short >= 720 { "720p" }
+    else if short >= 540 { "540p" }
+    else if short >= 360 { "360p" }
+    else if short > 0 { "240p" }
+    else { "-" }
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallEvent {
@@ -1282,11 +1291,17 @@ impl CallService {
                 let h = c["video_h"].as_u64().unwrap_or(0);
                 let fps = c["video_fps"].as_u64().unwrap_or(0);
                 let kbps = c["video_kbps"].as_u64().map_or_else(|| "-".to_owned(), |k| k.to_string());
+                let tier = video_tier_label(w, h);
+                let reason = c["video_reason"].as_str().unwrap_or("-");
+                let target_tier = c["video_target_tier"].as_str().unwrap_or("-");
+                let target_kbps = c["video_target_kbps"].as_u64().map_or_else(|| "-".to_owned(), |k| k.to_string());
+                let target_fps = c["video_target_fps"].as_u64().map_or_else(|| "-".to_owned(), |f| f.to_string());
+                let target_level = c["video_target_level"].as_u64().map_or_else(|| "-".to_owned(), |l| l.to_string());
                 self.trace.note(
                     call_id,
                     "video_source",
                     &format!(
-                        "mode={mode} w={w} h={h} fps={fps} kbps={kbps} video_tx={} video_frames_tx={} video_keyframes_tx={} rtcp_blocks={} rtcp_loss={} rtcp_nack={} rtcp_pli={} rtcp_jitter={} level={} restarts={} pli_restarts={}",
+                        "mode={mode} w={w} h={h} fps={fps} kbps={kbps} video_tx={} video_frames_tx={} video_keyframes_tx={} rtcp_blocks={} rtcp_loss={} rtcp_nack={} rtcp_pli={} rtcp_jitter={} level={} restarts={} pli_restarts={} tier={tier} reason={reason} target_tier={target_tier} target_kbps={target_kbps} target_fps={target_fps} target_level={target_level}",
                         c["video_tx"].as_u64().unwrap_or(0),
                         c["video_frames_tx"].as_u64().unwrap_or(0),
                         c["video_keyframes_tx"].as_u64().unwrap_or(0),
@@ -3618,11 +3633,17 @@ impl CallService {
                     } => {
                         let mode = if info.passthrough { "passthrough" } else { "transcode" };
                         let kbps = info.kbps.map_or_else(|| "-".to_owned(), |k| k.to_string());
+                        let tier = video_tier_label(u64::from(info.width), u64::from(info.height));
+                        let reason = info.reason.unwrap_or("-");
+                        let target_tier = info.target_tier.unwrap_or("-");
+                        let target_kbps = info.target_kbps.map_or_else(|| "-".to_owned(), |k| k.to_string());
+                        let target_fps = info.target_fps.map_or_else(|| "-".to_owned(), |f| f.to_string());
+                        let target_level = info.target_level.map_or_else(|| "-".to_owned(), |l| l.to_string());
                         service.trace.note(
                             call_id,
                             "video_source",
                             &format!(
-                                "mode={mode} w={} h={} fps={} kbps={kbps} video_tx={tx_packets} video_frames_tx={tx_frames} video_keyframes_tx={tx_keyframes} rtcp_blocks={rtcp_blocks} rtcp_loss={rtcp_loss} rtcp_nack={rtcp_nack} rtcp_pli={rtcp_pli} rtcp_jitter={rtcp_jitter} level={} restarts={} pli_restarts={}",
+                                "mode={mode} w={} h={} fps={} kbps={kbps} video_tx={tx_packets} video_frames_tx={tx_frames} video_keyframes_tx={tx_keyframes} rtcp_blocks={rtcp_blocks} rtcp_loss={rtcp_loss} rtcp_nack={rtcp_nack} rtcp_pli={rtcp_pli} rtcp_jitter={rtcp_jitter} level={} restarts={} pli_restarts={} tier={tier} reason={reason} target_tier={target_tier} target_kbps={target_kbps} target_fps={target_fps} target_level={target_level}",
                                 info.width, info.height, info.fps, info.level, info.restarts, info.pli_restarts,
                             ),
                         );

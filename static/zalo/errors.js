@@ -54,6 +54,18 @@
     loi_giai_ma_cloud: "Không giải mã được dữ liệu lịch sử Cloud từ máy chủ.",
     loi_tai_lich_su_cloud: "Không tải được lịch sử Cloud từ máy chủ. Vui lòng thử lại.",
     phien_dien_thoai_chua_san_sang: "Phiên Điện thoại chưa sẵn sàng. Vui lòng đăng nhập lại.",
+    chi_ho_tro_phien_dien_thoai: "Tính năng này chỉ hỗ trợ ở phiên Điện thoại.",
+    qr_khong_duoc_rong: "Nội dung mã QR không được để trống.",
+    qr_phai_la_chuoi: "Dữ liệu mã QR không hợp lệ.",
+    qr_qua_dai: "Nội dung mã QR vượt quá độ dài cho phép.",
+    qr_khong_dung_dinh_dang: "Mã QR không đúng định dạng đăng nhập.",
+    qr_token_khong_duoc_rong: "Thiếu mã xác nhận phiên QR.",
+    qr_token_phai_la_chuoi: "Mã xác nhận phiên QR không hợp lệ.",
+    qr_token_qua_dai: "Mã xác nhận phiên QR vượt quá độ dài cho phép.",
+    qr_token_khong_hop_le: "Mã xác nhận phiên QR không hợp lệ hoặc đã hết hạn.",
+    dong_y_phai_la_bool: "Giá trị xác nhận đăng nhập không hợp lệ.",
+    chua_ho_tro_giai_ma_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ giải mã QR đăng nhập máy tính.",
+    chua_ho_tro_xac_nhan_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ xác nhận QR đăng nhập máy tính.",
   });
   const BARE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
   const HAS_VI_ACCENT_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/;

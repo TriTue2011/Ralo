@@ -64,8 +64,9 @@ fn capability_flags(action: &str) -> [bool; 3] {
         | "send_contact"
         | "sync_retry"
         | "receive_media"
+        | "voice2text"
         | "thread" => [true, true, true],
-        "timeline" | "mobile" => [false, false, true],
+        "timeline" | "mobile" | "send_location" => [false, false, true],
         "get_settings" | "update_settings"
         | "get_block_list" | "block_user" | "unblock_user"
         | "get_alias_list" | "change_friend_alias" | "remove_friend_alias"
@@ -96,8 +97,9 @@ fn capability_flags(action: &str) -> [bool; 3] {
         | "get_cloud_settings" | "get_usage_my_cloud" | "get_usage_z_cloud" | "get_family_usage"
         | "submit_cloud_media_ext_info" | "get_list_bank" | "send_bank_card"
         | "find_user_by_username" | "upload_product_photo" => [true, true, true],
-        // "change_account_avatar" (cmd=162/6, rq4.java:390-398) and "change_group_avatar" (cmd=230/1, rq4.java:433-442)
-        // stay false (501 chua_ho_tro_dien_thoai) because upload framing & atomic avatar apply live inside JNI libznetwork.so.
+        // "change_account_avatar" (cmd=162/6, rq4.java:358-366) and "change_group_avatar" (cmd=230/1, rq4.java:401-410)
+        // stay false (501 chua_ho_tro_dien_thoai): APK uses RequestUploadPacket -> JNI libznetwork.so (framing not in repo),
+        // whereas Ralo's upload-config uses iOS uploadFeature (0..4, NOT the Android urr enum) with no avatar apply endpoint.
         // Đợt 4 — Miền A: Nhóm (34 actions)
         "get_group_list_v3" | "get_e2ee_group_list" | "get_group_info_v2"
         | "get_extra_group_info" | "get_group_members_info" | "get_group_link"
@@ -326,7 +328,12 @@ pub(super) fn require(mode: SessionMode, action: &str) -> Result<(), Response> {
         }
     }
     let (code, message) = if mode != SessionMode::Mobile {
-        ("chi_che_do_dien_thoai", "Tường nhà chỉ có ở chế độ Điện thoại")
+        let msg = if action == "timeline" {
+            "Tường nhà chỉ có ở chế độ Điện thoại"
+        } else {
+            "Tính năng này chỉ có ở chế độ Điện thoại"
+        };
+        ("chi_che_do_dien_thoai", msg)
     } else {
         ("chua_ho_tro_dien_thoai", "Chưa hỗ trợ ở chế độ Điện thoại")
     };
@@ -383,6 +390,7 @@ pub(super) async fn get(State(app): State<Arc<App>>, Path(uid): Path<String>, he
         "send_photo",
         "send_file",
         "send_voice",
+        "voice2text",
         "receive_media",
     ].into_iter().map(capability));
     Json(json!({"uid": uid, "mode": mode, "pc": {"logged_in": runtime.summary().0},

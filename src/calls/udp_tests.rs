@@ -1083,6 +1083,11 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
         level: 0,
         restarts: 0,
         pli_restarts: 0,
+        reason: None,
+        target_level: None,
+        target_kbps: None,
+        target_fps: None,
+        target_tier: None,
     };
     let (video_tx, active_gen) = media
         .with(call_id, |s| {

@@ -1373,7 +1373,11 @@ test("5. Thanh trên khung chat & Nút + trên máy tính", async () => {
   );
 
   findButtonByText(pop, "Quét mã QR").click();
-  assert.match(env.byId.get("toast").textContent, /chưa hỗ trợ/i);
+  const qrDlg = env.doc.getElementById("qr-scan-dlg");
+  assert.ok(qrDlg);
+  assert.equal(typeof qrDlg._close, "function");
+  qrDlg._close(false);
+  assert.equal(env.doc.getElementById("qr-scan-dlg"), null);
 
   plusBtn.click();
   pop = env.doc.querySelector(".pop");

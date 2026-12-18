@@ -228,7 +228,12 @@ async fn svc_boundary_auth_types_and_upstream_error_codes() {
     }
     send(&app,"POST","/api/zalo/logout",&cookie,"{}").await;
     for action in include_str!("svc_actions.txt").split_whitespace() {
-        assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,401,"{action}");
+        let expected_status = if crate::rest::account_mode::supports(crate::accounts::SessionMode::Pc, action) {
+            401
+        } else {
+            501
+        };
+        assert_eq!(send(&app,"POST",&format!("/api/svc/{action}"),&cookie,"{}").await.0,expected_status,"{action}");
     }
 }
 

@@ -1,10 +1,12 @@
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,12 +20,18 @@ use reqwest::Url;
 
 use crate::{
     ai::{
-        kb::{Category, CategorySourceInput, KbSourceConfig, KbSourceKind, KbStore, OnlineSyncStatus},
+        kb::{
+            Category, CategorySourceInput, DocMeta, KbSourceConfig, KbSourceKind, KbStore,
+            MAX_ONLINE_TOTAL_BYTES, OnlineCategoryState, OnlineSyncError, OnlineSyncStatus,
+        },
         online_convert::{
             ConvertOutcome, convert_by_content_type, convert_html_to_markdown,
             rewrite_public_doc_url,
         },
-        online_sync::{OnlineSyncOptions, should_run_scheduled_sync, sync_online_category},
+        online_sync::{
+            OnlineSyncOptions, compute_round_retry_wait_ms, is_retryable_http_status,
+            parse_retry_after_value, should_run_scheduled_sync, sync_online_category,
+        },
     },
     net_guard,
     test_support::Fixture,
@@ -1127,4 +1135,1381 @@ async fn robots_sitemap_directive_to_sitemap_index_nested() {
         expected.iter().map(String::as_str).collect::<Vec<_>>()
     );
     assert!(!urls.iter().any(|u| u.contains("/blocked/secret")));
+}
+
+#[tokio::test]
+async fn retry_502_then_200_succeeds_and_clears_error() {
+    let requests = Arc::new(AtomicUsize::new(0_usize));
+    let requests_c = Arc::clone(&requests);
+
+    let server = LocalMockServer::spawn(Router::new().route(
+        "/flaky",
+        get(move || {
+            let requests_c = Arc::clone(&requests_c);
+            async move {
+                let n = requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                if n == 0_usize {
+                    (StatusCode::BAD_GATEWAY, "temporary upstream error").into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body><h1>Trang Flaky</h1><p>Thông tin sản phẩm dự phòng đã khôi phục thành công sau lỗi tạm thời.</p></body></html>",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/flaky", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Retry Flaky", true, &url);
+
+    let status = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 2_usize);
+    assert_eq!(status.error_count, 0_usize);
+    assert!(status.recent_errors.is_empty());
+    assert_eq!(status.page_count, 1_usize);
+
+    let res = kb.retrieve(
+        "sản phẩm dự phòng khôi phục thành công",
+        &[cat.id],
+        true,
+        0.25_f64,
+    );
+    assert!(res.grounded);
+    assert!(
+        res.chunks
+            .iter()
+            .any(|c| c.text.contains("khôi phục thành công"))
+    );
+}
+
+#[tokio::test]
+async fn retry_502_always_keeps_old_doc_and_records_attempts() {
+    let fail_mode = Arc::new(AtomicBool::new(false));
+    let fail_mode_c = Arc::clone(&fail_mode);
+    let requests = Arc::new(AtomicUsize::new(0_usize));
+    let requests_c = Arc::clone(&requests);
+
+    let server = LocalMockServer::spawn(Router::new().route(
+        "/steady",
+        get(move || {
+            let fail_mode_c = Arc::clone(&fail_mode_c);
+            let requests_c = Arc::clone(&requests_c);
+            async move {
+                requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                if fail_mode_c.load(Ordering::SeqCst) {
+                    (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body><h1>Tài liệu ổn định</h1><p>Dữ liệu hướng dẫn bảo hành thiết bị phiên bản cũ cần được giữ lại.</p></body></html>",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/steady", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Keep Old On 502", true, &url);
+
+    let st1 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st1.page_count, 1_usize);
+    assert_eq!(st1.error_count, 0_usize);
+
+    requests.store(0_usize, Ordering::SeqCst);
+    fail_mode.store(true, Ordering::SeqCst);
+
+    let st2 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 3_usize);
+    assert_eq!(st2.error_count, 1_usize);
+    assert_eq!(st2.recent_errors.len(), 1_usize);
+    assert_eq!(st2.recent_errors[0].code, "http_loi");
+    assert_eq!(st2.recent_errors[0].message, "HTTP 502");
+    assert_eq!(st2.recent_errors[0].attempts, 3_u32);
+    assert!(st2.recent_errors[0].kept_old_at > 0_u64);
+    assert_eq!(st2.page_count, 1_usize);
+
+    let res = kb.retrieve(
+        "hướng dẫn bảo hành thiết bị phiên bản cũ",
+        &[cat.id],
+        true,
+        0.25_f64,
+    );
+    assert!(res.grounded);
+    assert!(
+        res.chunks
+            .iter()
+            .any(|c| c.text.contains("bảo hành thiết bị phiên bản cũ"))
+    );
+}
+
+#[tokio::test]
+async fn no_retry_on_404_and_other_4xx() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let count_404 = Arc::new(AtomicUsize::new(0_usize));
+    let count_403 = Arc::new(AtomicUsize::new(0_usize));
+    let count_400 = Arc::new(AtomicUsize::new(0_usize));
+    let c404 = Arc::clone(&count_404);
+    let c403 = Arc::clone(&count_403);
+    let c400 = Arc::clone(&count_400);
+
+    let sitemap_body = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{addr}/gone-404</loc></url>
+  <url><loc>http://{addr}/forbid-403</loc></url>
+  <url><loc>http://{addr}/bad-400</loc></url>
+</urlset>"##
+    );
+
+    let router = Router::new()
+        .route(
+            "/sitemap.xml",
+            get(move || {
+                let sitemap_body = sitemap_body.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        sitemap_body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/gone-404",
+            get(move || {
+                let c404 = Arc::clone(&c404);
+                async move {
+                    c404.fetch_add(1_usize, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        )
+        .route(
+            "/forbid-403",
+            get(move || {
+                let c403 = Arc::clone(&c403);
+                async move {
+                    c403.fetch_add(1_usize, Ordering::SeqCst);
+                    StatusCode::FORBIDDEN
+                }
+            }),
+        )
+        .route(
+            "/bad-400",
+            get(move || {
+                let c400 = Arc::clone(&c400);
+                async move {
+                    c400.fetch_add(1_usize, Ordering::SeqCst);
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let _server = LocalMockServer { addr, task };
+
+    let root = Fixture::new();
+    let (kb, cat) = setup_local_online_kb(&root.0, "No Retry 4xx", true, &format!("http://{addr}/"));
+
+    let status = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(count_404.load(Ordering::SeqCst), 1_usize);
+    assert_eq!(count_403.load(Ordering::SeqCst), 1_usize);
+    assert_eq!(count_400.load(Ordering::SeqCst), 1_usize);
+    assert_eq!(status.error_count, 3_usize);
+    assert_eq!(status.recent_errors.len(), 3_usize);
+    assert!(status.recent_errors.iter().all(|e| e.attempts == 1_u32));
+}
+
+#[tokio::test]
+async fn retry_429_respects_and_caps_retry_after() {
+    // Subcase A: 429 with Retry-After: 1 then 200
+    {
+        let requests = Arc::new(AtomicUsize::new(0_usize));
+        let requests_c = Arc::clone(&requests);
+
+        let server = LocalMockServer::spawn(Router::new().route(
+            "/limited-a",
+            get(move || {
+                let requests_c = Arc::clone(&requests_c);
+                async move {
+                    let n = requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                    if n == 0_usize {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(header::RETRY_AFTER, "1")],
+                            "slow down",
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            "<html><body><h1>Subcase A</h1><p>Nội dung phản hồi hợp lệ sau khi chờ retry after một giây.</p></body></html>",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let root = Fixture::new();
+        let url = format!("http://{}/limited-a", server.addr);
+        let (kb, cat) = setup_local_online_kb(&root.0, "Retry 429 A", true, &url);
+
+        let opts = OnlineSyncOptions {
+            retry_delay_ms: 0_u64,
+            retry_max_delay_ms: 2_000_u64,
+            retry_max_total_ms: 10_000_u64,
+            ..OnlineSyncOptions::for_local_test()
+        };
+        let started = Instant::now();
+        let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2_usize);
+        assert_eq!(status.error_count, 0_usize);
+        assert!(elapsed >= Duration::from_millis(850_u64));
+    }
+
+    // Subcase B: 429 with Retry-After: 9999 capped to 200ms then 200
+    {
+        let requests = Arc::new(AtomicUsize::new(0_usize));
+        let requests_c = Arc::clone(&requests);
+
+        let server = LocalMockServer::spawn(Router::new().route(
+            "/limited-b",
+            get(move || {
+                let requests_c = Arc::clone(&requests_c);
+                async move {
+                    let n = requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                    if n == 0_usize {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(header::RETRY_AFTER, "9999")],
+                            "slow down hard",
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            "<html><body><h1>Subcase B</h1><p>Nội dung phản hồi hợp lệ sau khi giới hạn thời gian chờ.</p></body></html>",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let root = Fixture::new();
+        let url = format!("http://{}/limited-b", server.addr);
+        let (kb, cat) = setup_local_online_kb(&root.0, "Retry 429 B", true, &url);
+
+        let opts = OnlineSyncOptions {
+            retry_delay_ms: 0_u64,
+            retry_max_delay_ms: 200_u64,
+            retry_max_total_ms: 5_000_u64,
+            ..OnlineSyncOptions::for_local_test()
+        };
+        let started = Instant::now();
+        let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2_usize);
+        assert_eq!(status.error_count, 0_usize);
+        assert!(elapsed >= Duration::from_millis(150_u64));
+        assert!(elapsed < Duration::from_millis(1_500_u64));
+    }
+}
+
+#[tokio::test]
+async fn retry_budget_exhausted_stops_retrying_and_records_error() {
+    let requests = Arc::new(AtomicUsize::new(0_usize));
+    let requests_c = Arc::clone(&requests);
+
+    let server = LocalMockServer::spawn(Router::new().route(
+        "/budget",
+        get(move || {
+            let requests_c = Arc::clone(&requests_c);
+            async move {
+                requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                (StatusCode::BAD_GATEWAY, "always down")
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/budget", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Budget Exhausted", true, &url);
+
+    let opts = OnlineSyncOptions {
+        retry_delay_ms: 500_u64,
+        retry_max_delay_ms: 500_u64,
+        retry_max_total_ms: 100_u64,
+        ..OnlineSyncOptions::for_local_test()
+    };
+    let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+        .await
+        .unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1_usize);
+    assert_eq!(status.error_count, 1_usize);
+    assert_eq!(status.recent_errors.len(), 1_usize);
+    assert_eq!(status.recent_errors[0].attempts, 1_u32);
+}
+
+#[test]
+fn online_sync_error_json_compat_and_helpers() {
+    let legacy_json = r##"{"url":"https://example.com/p","message":"HTTP 502","code":"http_loi","at":1700000000}"##;
+    let parsed: OnlineSyncError = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.attempts, 0_u32);
+    assert_eq!(parsed.kept_old_at, 0_u64);
+
+    let roundtrip = serde_json::to_string(&parsed).unwrap();
+    assert!(!roundtrip.contains("attempts"));
+    assert!(!roundtrip.contains("kept_old_at"));
+
+    let with_retry = OnlineSyncError {
+        url: "https://example.com/p".to_owned(),
+        message: "HTTP 502".to_owned(),
+        code: "http_loi".to_owned(),
+        at: 1_700_000_000_u64,
+        attempts: 3_u32,
+        kept_old_at: 1_699_990_000_u64,
+    };
+    let serialized = serde_json::to_string(&with_retry).unwrap();
+    assert!(serialized.contains("\"attempts\":3"));
+    assert!(serialized.contains("\"kept_old_at\":1699990000"));
+
+    for code in [408_u16, 429_u16, 500_u16, 502_u16, 503_u16, 504_u16] {
+        assert!(is_retryable_http_status(code), "expected {code} retryable");
+    }
+    for code in [
+        200_u16, 304_u16, 400_u16, 401_u16, 403_u16, 404_u16, 405_u16, 410_u16, 422_u16,
+    ] {
+        assert!(
+            !is_retryable_http_status(code),
+            "expected {code} non-retryable"
+        );
+    }
+
+    assert_eq!(parse_retry_after_value("5", 1_000_u64), Some(5_u64));
+    assert_eq!(parse_retry_after_value(" 120 ", 1_000_u64), Some(120_u64));
+    assert_eq!(parse_retry_after_value("-1", 1_000_u64), None);
+    assert_eq!(parse_retry_after_value("abc", 1_000_u64), None);
+    assert_eq!(
+        parse_retry_after_value("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_400_u64),
+        Some(80_u64)
+    );
+
+    assert_eq!(
+        compute_round_retry_wait_ms(std::iter::empty(), 30_000_u64, 120_000_u64),
+        0_u64
+    );
+    assert_eq!(
+        compute_round_retry_wait_ms([None, None], 30_000_u64, 120_000_u64),
+        30_000_u64
+    );
+    assert_eq!(
+        compute_round_retry_wait_ms([Some(45_u64)], 30_000_u64, 120_000_u64),
+        45_000_u64
+    );
+    assert_eq!(
+        compute_round_retry_wait_ms([Some(9_999_u64)], 30_000_u64, 120_000_u64),
+        120_000_u64
+    );
+    assert_eq!(
+        compute_round_retry_wait_ms([None, Some(60_u64), Some(5_u64)], 30_000_u64, 120_000_u64),
+        60_000_u64
+    );
+}
+
+#[tokio::test]
+async fn retry_root_502_then_200_without_sitemap_discovers_and_keeps_child_links() {
+    let root_reqs = Arc::new(AtomicUsize::new(0_usize));
+    let child_reqs = Arc::new(AtomicUsize::new(0_usize));
+    let fail_once = Arc::new(AtomicBool::new(false));
+
+    let root_reqs_c = Arc::clone(&root_reqs);
+    let child_reqs_c = Arc::clone(&child_reqs);
+    let fail_once_c = Arc::clone(&fail_once);
+
+    let server = LocalMockServer::spawn(
+        Router::new()
+            .route(
+                "/",
+                get(move || {
+                    let root_reqs_c = Arc::clone(&root_reqs_c);
+                    let fail_once_c = Arc::clone(&fail_once_c);
+                    async move {
+                        root_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        if fail_once_c.swap(false, Ordering::SeqCst) {
+                            (StatusCode::BAD_GATEWAY, "temporary root error").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                r##"<html><body><h1>Trang chủ</h1><p>Giới thiệu danh mục sản phẩm chính hãng và tài liệu hướng dẫn.</p><a href="/child">Trang con</a></body></html>"##,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/child",
+                get(move || {
+                    let child_reqs_c = Arc::clone(&child_reqs_c);
+                    async move {
+                        child_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            "<html><body><h1>Trang con</h1><p>Nội dung hướng dẫn chi tiết cho trang con bằng tiếng Việt đầy đủ thông tin.</p></body></html>",
+                        )
+                            .into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Retry Root Links", true, &url);
+
+    let st1 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st1.discovery_mode, "single_and_links");
+    assert_eq!(st1.page_count, 2_usize);
+    assert_eq!(st1.error_count, 0_usize);
+
+    root_reqs.store(0_usize, Ordering::SeqCst);
+    child_reqs.store(0_usize, Ordering::SeqCst);
+    fail_once.store(true, Ordering::SeqCst);
+
+    let st2 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st2.discovery_mode, "single_and_links");
+    assert_eq!(st2.error_count, 0_usize);
+    assert_eq!(st2.page_count, 2_usize);
+    assert_eq!(st2.removed_count, 0_usize);
+    assert_eq!(root_reqs.load(Ordering::SeqCst), 2_usize);
+    assert_eq!(child_reqs.load(Ordering::SeqCst), 1_usize);
+
+    let docs = kb.list_docs(&cat.id).unwrap();
+    assert!(docs.iter().any(|d| d.source_url.ends_with("/child")));
+}
+
+#[tokio::test]
+async fn retry_502_reserves_old_doc_bytes_near_storage_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let include_b = Arc::new(AtomicBool::new(false));
+    let fail_a = Arc::new(AtomicBool::new(false));
+
+    let include_b_c = Arc::clone(&include_b);
+    let fail_a_c = Arc::clone(&fail_a);
+
+    let body_a = format!(
+        "<html><body><h1>Trang A</h1><p>{}</p></body></html>",
+        "Thông tin kỹ thuật chi tiết thiết bị mạng doanh nghiệp. ".repeat(35_usize)
+    );
+    let body_b = format!(
+        "<html><body><h1>Trang B</h1><p>{}</p></body></html>",
+        "Nội dung hướng dẫn cấu hình hệ thống mới bổ sung. ".repeat(20_usize)
+    );
+
+    let router = Router::new()
+        .route(
+            "/sitemap.xml",
+            get(move || {
+                let include_b_c = Arc::clone(&include_b_c);
+                async move {
+                    let b_entry = if include_b_c.load(Ordering::SeqCst) {
+                        format!("<url><loc>http://{addr}/b</loc></url>")
+                    } else {
+                        String::new()
+                    };
+                    let xml = format!(
+                        r##"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{addr}/a</loc></url>
+  {b_entry}
+</urlset>"##
+                    );
+                    (
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        xml,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/a",
+            get(move || {
+                let fail_a_c = Arc::clone(&fail_a_c);
+                let body_a = body_a.clone();
+                async move {
+                    if fail_a_c.load(Ordering::SeqCst) {
+                        (StatusCode::BAD_GATEWAY, "upstream 502").into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            body_a,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/b",
+            get(move || {
+                let body_b = body_b.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        body_b,
+                    )
+                }
+            }),
+        );
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let _server = LocalMockServer { addr, task };
+
+    let root = Fixture::new();
+    let (kb, cat) = setup_local_online_kb(&root.0, "Near Limit", true, &format!("http://{addr}/"));
+
+    let _st1 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs1 = kb.list_docs(&cat.id).unwrap();
+    assert_eq!(docs1.len(), 1_usize);
+    let doc_a_id = docs1[0].id.clone();
+    let doc_a_bytes = docs1[0].size_bytes;
+    assert!(doc_a_bytes > 1_000_usize);
+
+    let filler_cat = kb
+        .create_category_with_source(
+            "Filler Online KB",
+            true,
+            "filler",
+            Some("online-filler"),
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Online),
+                source_config: Some(KbSourceConfig {
+                    online_url: "https://placeholder.example/".to_owned(),
+                    online_auth_type: "none".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            0_u16,
+        )
+        .unwrap();
+
+    kb.commit_online_sync(
+        &filler_cat.id,
+        vec![DocMeta {
+            id: "doc_filler".to_owned(),
+            category_id: filler_cat.id.clone(),
+            filename: "filler.txt".to_owned(),
+            size_bytes: MAX_ONLINE_TOTAL_BYTES - doc_a_bytes - 50_usize,
+            chunk_count: 1_usize,
+            uploaded_at: 1_u64,
+            source_url: "https://placeholder.example/".to_owned(),
+            title: "Filler".to_owned(),
+        }],
+        HashMap::new(),
+        Vec::new(),
+        OnlineCategoryState::default(),
+    )
+    .unwrap();
+
+    fail_a.store(true, Ordering::SeqCst);
+    include_b.store(true, Ordering::SeqCst);
+
+    let st2 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs2 = kb.list_docs(&cat.id).unwrap();
+
+    assert_eq!(st2.removed_count, 0_usize);
+    assert_eq!(docs2.len(), 1_usize);
+    assert_eq!(docs2[0].id, doc_a_id);
+    assert!(
+        st2.recent_errors
+            .iter()
+            .any(|e| e.code == "http_loi" && e.kept_old_at > 0_u64)
+    );
+    assert!(st2.recent_errors.iter().any(|e| e.code == "kho_du_lieu_day"));
+}
+
+#[tokio::test]
+async fn retry_fetch_is_bounded_by_remaining_retry_budget() {
+    let requests = Arc::new(AtomicUsize::new(0_usize));
+    let requests_c = Arc::clone(&requests);
+
+    let server = LocalMockServer::spawn(Router::new().route(
+        "/slow-retry",
+        get(move || {
+            let requests_c = Arc::clone(&requests_c);
+            async move {
+                let n = requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                if n == 0_usize {
+                    (StatusCode::BAD_GATEWAY, "temporary error").into_response()
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3_u64)).await;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body><h1>Slow Retry</h1><p>Phản hồi chậm sau khi đã hết ngân sách thời gian thử lại.</p></body></html>",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/slow-retry", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Bounded Retry", true, &url);
+
+    let opts = OnlineSyncOptions {
+        page_timeout_s: 10_u64,
+        retry_max_rounds: 2_usize,
+        retry_delay_ms: 50_u64,
+        retry_max_delay_ms: 50_u64,
+        retry_max_total_ms: 300_u64,
+        ..OnlineSyncOptions::for_local_test()
+    };
+
+    let started = Instant::now();
+    let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(elapsed < Duration::from_millis(1_500_u64));
+    assert_eq!(status.error_count, 1_usize);
+    assert_eq!(status.page_count, 0_usize);
+    assert_eq!(status.recent_errors.len(), 1_usize);
+    assert_eq!(status.recent_errors[0].code, "ai_het_gio");
+}
+
+#[tokio::test]
+async fn retry_pending_items_not_counted_in_progress_error_count() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let flaky_reqs = Arc::new(AtomicUsize::new(0_usize));
+    let flaky_reqs_c = Arc::clone(&flaky_reqs);
+
+    let sitemap_body = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{addr}/ok</loc></url>
+  <url><loc>http://{addr}/flaky</loc></url>
+</urlset>"##
+    );
+
+    let router = Router::new()
+        .route(
+            "/sitemap.xml",
+            get(move || {
+                let sitemap_body = sitemap_body.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        sitemap_body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/ok",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body><h1>Trang OK</h1><p>Tài liệu hợp lệ phản hồi ngay lập tức không có lỗi.</p></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/flaky",
+            get(move || {
+                let flaky_reqs_c = Arc::clone(&flaky_reqs_c);
+                async move {
+                    let n = flaky_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                    if n < 2_usize {
+                        (StatusCode::BAD_GATEWAY, "flaky 502").into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            "<html><body><h1>Trang Flaky</h1><p>Tài liệu đã khôi phục thành công ở lần thử lại thứ hai.</p></body></html>",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let _server = LocalMockServer { addr, task };
+
+    let root = Fixture::new();
+    let (kb, cat) = setup_local_online_kb(&root.0, "Pending Progress", true, &format!("http://{addr}/"));
+
+    let opts = OnlineSyncOptions {
+        retry_max_rounds: 2_usize,
+        retry_delay_ms: 300_u64,
+        retry_max_delay_ms: 300_u64,
+        retry_max_total_ms: 5_000_u64,
+        ..OnlineSyncOptions::for_local_test()
+    };
+
+    let kb_c = Arc::clone(&kb);
+    let cat_id_c = cat.id.clone();
+    let handle = tokio::spawn(async move { sync_online_category(kb_c, &cat_id_c, 0_u16, opts).await });
+
+    let mut saw_waiting_snapshot = false;
+    let mut saw_between_rounds_snapshot = false;
+    let poll_start = Instant::now();
+    while !handle.is_finished() {
+        assert!(poll_start.elapsed() < Duration::from_secs(5_u64));
+        let snap = kb.online_state_snapshot(&cat.id);
+        if snap.status.syncing && snap.status.page_count == 1_usize {
+            assert_eq!(snap.status.error_count, 0_usize);
+            let req_count = flaky_reqs.load(Ordering::SeqCst);
+            if req_count == 1_usize {
+                saw_waiting_snapshot = true;
+            } else if req_count == 2_usize {
+                saw_between_rounds_snapshot = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10_u64)).await;
+    }
+
+    assert!(saw_waiting_snapshot);
+    assert!(saw_between_rounds_snapshot);
+    let status = handle.await.unwrap().unwrap();
+    assert_eq!(status.error_count, 0_usize);
+    assert_eq!(status.page_count, 2_usize);
+}
+
+#[tokio::test]
+async fn retry_reserved_page_retries_after_storage_limit_and_recovers_on_304() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let include_b = Arc::new(AtomicBool::new(false));
+    let phase_two = Arc::new(AtomicBool::new(false));
+    let a_reqs = Arc::new(AtomicUsize::new(0_usize));
+    let saw_inm = Arc::new(AtomicBool::new(false));
+
+    let include_b_c = Arc::clone(&include_b);
+    let phase_two_c = Arc::clone(&phase_two);
+    let a_reqs_c = Arc::clone(&a_reqs);
+    let saw_inm_c = Arc::clone(&saw_inm);
+
+    let body_a = format!(
+        "<html><body><h1>Trang A</h1><p>{}</p></body></html>",
+        "Thông tin kỹ thuật chi tiết thiết bị mạng doanh nghiệp. ".repeat(35_usize)
+    );
+    let body_b = format!(
+        "<html><body><h1>Trang B</h1><p>{}</p></body></html>",
+        "Nội dung hướng dẫn cấu hình hệ thống mới bổ sung. ".repeat(20_usize)
+    );
+
+    let router = Router::new()
+        .route(
+            "/sitemap.xml",
+            get(move || {
+                let include_b_c = Arc::clone(&include_b_c);
+                async move {
+                    let b_entry = if include_b_c.load(Ordering::SeqCst) {
+                        format!("<url><loc>http://{addr}/b</loc></url>")
+                    } else {
+                        String::new()
+                    };
+                    let xml = format!(
+                        r##"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{addr}/a</loc></url>
+  {b_entry}
+</urlset>"##
+                    );
+                    (
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        xml,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/a",
+            get(move |headers: HeaderMap| {
+                let phase_two_c = Arc::clone(&phase_two_c);
+                let a_reqs_c = Arc::clone(&a_reqs_c);
+                let saw_inm_c = Arc::clone(&saw_inm_c);
+                let body_a = body_a.clone();
+                async move {
+                    if phase_two_c.load(Ordering::SeqCst) {
+                        let n = a_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        if n == 0_usize {
+                            (StatusCode::BAD_GATEWAY, "upstream 502").into_response()
+                        } else if headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("\"v1-a\"")
+                        {
+                            saw_inm_c.store(true, Ordering::SeqCst);
+                            StatusCode::NOT_MODIFIED.into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "missing etag").into_response()
+                        }
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                                (header::ETAG, "\"v1-a\""),
+                            ],
+                            body_a,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/b",
+            get(move || {
+                let body_b = body_b.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        body_b,
+                    )
+                }
+            }),
+        );
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let _server = LocalMockServer { addr, task };
+
+    let root = Fixture::new();
+    let (kb, cat) = setup_local_online_kb(&root.0, "Near Limit 304", true, &format!("http://{addr}/"));
+
+    let _st1 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs1 = kb.list_docs(&cat.id).unwrap();
+    assert_eq!(docs1.len(), 1_usize);
+    let doc_a_id = docs1[0].id.clone();
+    let doc_a_bytes = docs1[0].size_bytes;
+    assert!(doc_a_bytes > 1_000_usize);
+
+    let filler_cat = kb
+        .create_category_with_source(
+            "Filler Online KB",
+            true,
+            "filler",
+            Some("online-filler"),
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Online),
+                source_config: Some(KbSourceConfig {
+                    online_url: "https://placeholder.example/".to_owned(),
+                    online_auth_type: "none".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            0_u16,
+        )
+        .unwrap();
+
+    kb.commit_online_sync(
+        &filler_cat.id,
+        vec![DocMeta {
+            id: "doc_filler".to_owned(),
+            category_id: filler_cat.id.clone(),
+            filename: "filler.txt".to_owned(),
+            size_bytes: MAX_ONLINE_TOTAL_BYTES - doc_a_bytes - 50_usize,
+            chunk_count: 1_usize,
+            uploaded_at: 1_u64,
+            source_url: "https://placeholder.example/".to_owned(),
+            title: "Filler".to_owned(),
+        }],
+        HashMap::new(),
+        Vec::new(),
+        OnlineCategoryState::default(),
+    )
+    .unwrap();
+
+    include_b.store(true, Ordering::SeqCst);
+    phase_two.store(true, Ordering::SeqCst);
+    a_reqs.store(0_usize, Ordering::SeqCst);
+
+    let st2 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs2 = kb.list_docs(&cat.id).unwrap();
+
+    assert_eq!(a_reqs.load(Ordering::SeqCst), 2_usize);
+    assert!(saw_inm.load(Ordering::SeqCst));
+    assert_eq!(st2.removed_count, 0_usize);
+    assert_eq!(st2.unchanged_count, 1_usize);
+    assert_eq!(st2.error_count, 1_usize);
+    assert_eq!(docs2.len(), 1_usize);
+    assert_eq!(docs2[0].id, doc_a_id);
+    assert!(!st2.recent_errors.iter().any(|e| e.code == "http_loi"));
+    assert!(st2.recent_errors.iter().any(|e| e.code == "kho_du_lieu_day"));
+}
+
+#[tokio::test]
+async fn retry_root_502_502_200_still_retries_discovered_child_502_200() {
+    let root_reqs = Arc::new(AtomicUsize::new(0_usize));
+    let child_reqs = Arc::new(AtomicUsize::new(0_usize));
+
+    let root_reqs_c = Arc::clone(&root_reqs);
+    let child_reqs_c = Arc::clone(&child_reqs);
+
+    let server = LocalMockServer::spawn(
+        Router::new()
+            .route(
+                "/",
+                get(move || {
+                    let root_reqs_c = Arc::clone(&root_reqs_c);
+                    async move {
+                        let n = root_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        if n < 2_usize {
+                            (StatusCode::BAD_GATEWAY, "temporary root error").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                r##"<html><body><h1>Trang chủ</h1><p>Giới thiệu danh mục sản phẩm chính hãng và tài liệu hướng dẫn.</p><a href="/child">Trang con</a></body></html>"##,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/child",
+                get(move || {
+                    let child_reqs_c = Arc::clone(&child_reqs_c);
+                    async move {
+                        let n = child_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        if n == 0_usize {
+                            (StatusCode::BAD_GATEWAY, "temporary child error").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                "<html><body><h1>Trang con</h1><p>Nội dung hướng dẫn chi tiết cho trang con bằng tiếng Việt đầy đủ thông tin.</p></body></html>",
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Retry Root And Child", true, &url);
+
+    let opts = OnlineSyncOptions {
+        retry_max_rounds: 2_usize,
+        retry_delay_ms: 0_u64,
+        retry_max_delay_ms: 50_u64,
+        retry_max_total_ms: 5_000_u64,
+        ..OnlineSyncOptions::for_local_test()
+    };
+
+    let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+        .await
+        .unwrap();
+
+    assert_eq!(status.discovery_mode, "single_and_links");
+    assert_eq!(status.error_count, 0_usize);
+    assert_eq!(status.page_count, 2_usize);
+    assert_eq!(root_reqs.load(Ordering::SeqCst), 3_usize);
+    assert_eq!(child_reqs.load(Ordering::SeqCst), 2_usize);
+
+    let docs = kb.list_docs(&cat.id).unwrap();
+    assert!(docs.iter().any(|d| d.source_url.ends_with("/child")));
+}
+
+#[tokio::test]
+async fn retry_timeout_during_rate_limiter_wait_does_not_increment_attempts() {
+    let requests = Arc::new(AtomicUsize::new(0_usize));
+    let requests_c = Arc::clone(&requests);
+
+    let server = LocalMockServer::spawn(Router::new().route(
+        "/limited",
+        get(move || {
+            let requests_c = Arc::clone(&requests_c);
+            async move {
+                requests_c.fetch_add(1_usize, Ordering::SeqCst);
+                (StatusCode::BAD_GATEWAY, "temporary error")
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let url = format!("http://{}/limited", server.addr);
+    let (kb, cat) = setup_local_online_kb(&root.0, "Rate Limited Retry", true, &url);
+
+    let opts = OnlineSyncOptions {
+        min_interval_ms: 800_u64,
+        page_timeout_s: 10_u64,
+        retry_max_rounds: 2_usize,
+        retry_delay_ms: 10_u64,
+        retry_max_delay_ms: 10_u64,
+        retry_max_total_ms: 150_u64,
+        ..OnlineSyncOptions::for_local_test()
+    };
+
+    let started = Instant::now();
+    let status = sync_online_category(Arc::clone(&kb), &cat.id, 0_u16, opts)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    let server_hits = requests.load(Ordering::SeqCst);
+    assert_eq!(server_hits, 1_usize);
+    assert_eq!(status.error_count, 1_usize);
+    assert_eq!(status.recent_errors.len(), 1_usize);
+    assert_eq!(status.recent_errors[0].attempts, 1_u32);
+    assert_eq!(
+        status.recent_errors[0].attempts,
+        u32::try_from(server_hits).unwrap()
+    );
+    assert_eq!(status.recent_errors[0].code, "http_loi");
+    assert!(elapsed < Duration::from_millis(3_500_u64));
+}
+
+#[tokio::test]
+async fn retry_reserved_page_keeps_old_doc_when_200_exceeds_storage_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let include_b = Arc::new(AtomicBool::new(false));
+    let phase_two = Arc::new(AtomicBool::new(false));
+    let a_reqs = Arc::new(AtomicUsize::new(0_usize));
+
+    let include_b_c = Arc::clone(&include_b);
+    let phase_two_c = Arc::clone(&phase_two);
+    let a_reqs_c = Arc::clone(&a_reqs);
+
+    let body_a_v1 = format!(
+        "<html><body><h1>Trang A</h1><p>Phiên bản gốc ổn định của tài liệu A. {}</p></body></html>",
+        "Thông tin kỹ thuật chi tiết thiết bị mạng doanh nghiệp. ".repeat(35_usize)
+    );
+    let body_a_v2_large = format!(
+        "<html><body><h1>Trang A v2</h1><p>Nội dung mới vượt trần dung lượng kho online. {}</p></body></html>",
+        "Thông tin kỹ thuật mở rộng vượt quá giới hạn dung lượng kho online. ".repeat(80_usize)
+    );
+    let body_b = format!(
+        "<html><body><h1>Trang B</h1><p>{}</p></body></html>",
+        "Nội dung hướng dẫn cấu hình hệ thống mới bổ sung. ".repeat(20_usize)
+    );
+
+    let router = Router::new()
+        .route(
+            "/sitemap.xml",
+            get(move || {
+                let include_b_c = Arc::clone(&include_b_c);
+                async move {
+                    let b_entry = if include_b_c.load(Ordering::SeqCst) {
+                        format!("<url><loc>http://{addr}/b</loc></url>")
+                    } else {
+                        String::new()
+                    };
+                    let xml = format!(
+                        r##"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>http://{addr}/a</loc></url>
+  {b_entry}
+</urlset>"##
+                    );
+                    (
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        xml,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/a",
+            get(move || {
+                let phase_two_c = Arc::clone(&phase_two_c);
+                let a_reqs_c = Arc::clone(&a_reqs_c);
+                let body_a_v1 = body_a_v1.clone();
+                let body_a_v2_large = body_a_v2_large.clone();
+                async move {
+                    if phase_two_c.load(Ordering::SeqCst) {
+                        let n = a_reqs_c.fetch_add(1_usize, Ordering::SeqCst);
+                        if n == 0_usize {
+                            (StatusCode::BAD_GATEWAY, "upstream 502").into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [
+                                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                                    (header::ETAG, "\"v2-a\""),
+                                ],
+                                body_a_v2_large,
+                            )
+                                .into_response()
+                        }
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                                (header::ETAG, "\"v1-a\""),
+                            ],
+                            body_a_v1,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/b",
+            get(move || {
+                let body_b = body_b.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        body_b,
+                    )
+                }
+            }),
+        );
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let _server = LocalMockServer { addr, task };
+
+    let root = Fixture::new();
+    let (kb, cat) = setup_local_online_kb(&root.0, "Near Limit 200", true, &format!("http://{addr}/"));
+
+    let _st1 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs1 = kb.list_docs(&cat.id).unwrap();
+    assert_eq!(docs1.len(), 1_usize);
+    let doc_a_id = docs1[0].id.clone();
+    let doc_a_bytes = docs1[0].size_bytes;
+    assert!(doc_a_bytes > 1_000_usize);
+    let doc_a_path = kb.kb_dir().join(&cat.id).join(format!("{doc_a_id}.txt"));
+    let old_text_a = std::fs::read_to_string(&doc_a_path).unwrap();
+    assert!(old_text_a.contains("Phiên bản gốc ổn định của tài liệu A"));
+
+    let filler_cat = kb
+        .create_category_with_source(
+            "Filler Online KB",
+            true,
+            "filler",
+            Some("online-filler"),
+            CategorySourceInput {
+                source_type: Some(KbSourceKind::Online),
+                source_config: Some(KbSourceConfig {
+                    online_url: "https://placeholder.example/".to_owned(),
+                    online_auth_type: "none".to_owned(),
+                    ..KbSourceConfig::default()
+                }),
+                auth_token: None,
+                clear_auth: false,
+            },
+            0_u16,
+        )
+        .unwrap();
+
+    kb.commit_online_sync(
+        &filler_cat.id,
+        vec![DocMeta {
+            id: "doc_filler".to_owned(),
+            category_id: filler_cat.id.clone(),
+            filename: "filler.txt".to_owned(),
+            size_bytes: MAX_ONLINE_TOTAL_BYTES - doc_a_bytes - 50_usize,
+            chunk_count: 1_usize,
+            uploaded_at: 1_u64,
+            source_url: "https://placeholder.example/".to_owned(),
+            title: "Filler".to_owned(),
+        }],
+        HashMap::new(),
+        Vec::new(),
+        OnlineCategoryState::default(),
+    )
+    .unwrap();
+
+    include_b.store(true, Ordering::SeqCst);
+    phase_two.store(true, Ordering::SeqCst);
+    a_reqs.store(0_usize, Ordering::SeqCst);
+
+    let st2 = sync_online_category(
+        Arc::clone(&kb),
+        &cat.id,
+        0_u16,
+        OnlineSyncOptions::for_local_test(),
+    )
+    .await
+    .unwrap();
+    let docs2 = kb.list_docs(&cat.id).unwrap();
+    let url_a = format!("http://{addr}/a");
+
+    assert_eq!(a_reqs.load(Ordering::SeqCst), 2_usize);
+    assert_eq!(st2.removed_count, 0_usize);
+    assert_eq!(st2.page_count, 1_usize);
+    assert_eq!(st2.error_count, 2_usize);
+    assert_eq!(docs2.len(), 1_usize);
+    assert_eq!(docs2[0].id, doc_a_id);
+    assert_eq!(docs2[0].size_bytes, doc_a_bytes);
+
+    let after_text_a = std::fs::read_to_string(&doc_a_path).unwrap();
+    assert_eq!(after_text_a, old_text_a);
+    assert!(!after_text_a.contains("Nội dung mới vượt trần dung lượng kho online"));
+
+    let snap2 = kb.online_state_snapshot(&cat.id);
+    assert_eq!(
+        snap2.pages.get(&url_a).map(|p| p.etag.as_str()),
+        Some("\"v1-a\"")
+    );
+    assert!(!st2.recent_errors.iter().any(|e| e.code == "http_loi"));
+    assert!(st2.recent_errors.iter().any(|e| {
+        e.url == url_a
+            && e.code == "kho_du_lieu_day"
+            && e.attempts == 2_u32
+            && e.kept_old_at > 0_u64
+    }));
+
+    let res_a = kb.retrieve(
+        "phiên bản gốc ổn định của tài liệu a",
+        &[cat.id.clone()],
+        true,
+        0.25_f64,
+    );
+    assert!(res_a.grounded);
+    assert!(
+        res_a
+            .chunks
+            .iter()
+            .any(|c| c.text.contains("Phiên bản gốc ổn định của tài liệu A"))
+    );
 }

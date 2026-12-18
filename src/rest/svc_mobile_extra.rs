@@ -24,7 +24,8 @@ use super::super::{
 use crate::mobile::{
     biz_catalog::*,
     cloud_sync::*,
-    constants::{ERR_FEMC_INVALID_SESSION, ERR_SESSION_EXPIRED},
+    constants::{DEFAULT_DEVICE_TYPE, ERR_FEMC_INVALID_SESSION, ERR_SESSION_EXPIRED},
+    contacts::{CMD_SINGLE_PROFILE, SUBCMD_SINGLE_PROFILE, build_single_profile_socket_params},
     crypto::extract_zcid_identity,
     login::MobileError,
     personal::{
@@ -298,6 +299,8 @@ async fn handle_upload_attachment(
 
     let upload_kind = if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         ChatUploadKind::Photo
+    } else if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "3gp") {
+        ChatUploadKind::Video
     } else if matches!(ext.as_str(), "aac" | "m4a" | "ogg" | "amr" | "mp3" | "wav") {
         ChatUploadKind::Voice
     } else {
@@ -360,6 +363,9 @@ async fn handle_upload_attachment(
         });
     } else {
         entry["fileUrl"] = json!(uploaded.url);
+        if matches!(upload_kind, ChatUploadKind::Video) && !uploaded.thumb_url.is_empty() {
+            entry["thumbUrl"] = json!(uploaded.thumb_url);
+        }
         if !uploaded.m4a_url.is_empty() {
             entry["m4aUrl"] = json!(uploaded.m4a_url);
         }
@@ -1005,17 +1011,12 @@ async fn execute(
         // Extended Profile, Avatar, Bio, Language & QR
         // -------------------------------------------------------------------
         "fetch_account_info" => {
-            let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(&session))?;
-            let client = mobile_http_client(app, session_gen).await?;
-            let mut params = BTreeMap::new();
-            params.insert("id".to_owned(), session.uid.to_string());
-            params.insert("avatarSize".to_owned(), "240".to_owned());
-            params.insert("method".to_owned(), "getProfile".to_owned());
-            params.insert("fromProfilePage".to_owned(), "1".to_owned());
-            let raw = http_res(
+            let raw = fetch_single_profile_prefer_socket(
                 app,
                 session_gen,
-                http_get_signed_hosts(&client, &session, &hosts, "/api/contact/getProfile?", &params).await,
+                &session,
+                session.uid,
+                "240",
             )
             .await?;
             let data = normalize_my_profile(&raw, session.uid);
@@ -1103,19 +1104,8 @@ async fn execute(
         }
         "get_full_avatar" => {
             let uid = parse_positive_i64(body, &["friendId", "friend_id", "user_id", "uid"])?;
-            let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(&session))?;
-            let client = mobile_http_client(app, session_gen).await?;
-            let mut params = BTreeMap::new();
-            params.insert("id".to_owned(), uid.to_string());
-            params.insert("avatarSize".to_owned(), "480".to_owned());
-            params.insert("method".to_owned(), "getProfile".to_owned());
-            params.insert("fromProfilePage".to_owned(), "1".to_owned());
-            let raw = http_res(
-                app,
-                session_gen,
-                http_get_signed_hosts(&client, &session, &hosts, "/api/contact/getProfile?", &params).await,
-            )
-            .await?;
+            let raw =
+                fetch_single_profile_prefer_socket(app, session_gen, &session, uid, "480").await?;
             let full_avt = extract_full_avatar_url(&raw);
             Ok(json!({ "friend_id": uid.to_string(), "full_avatar": full_avt, "avatar": full_avt, "raw": raw }))
         }
@@ -1477,6 +1467,60 @@ async fn scan_catalog_for_product(
         last_id = next_last;
     }
     Ok(None)
+}
+
+async fn fetch_single_profile_prefer_socket(
+    app: &App,
+    session_gen: u64,
+    session: &MobileSession,
+    uid: i64,
+    avatar_size: &str,
+) -> Result<Value, Response> {
+    if let Some(uid_u32) = u32::try_from(uid).ok().filter(|&u| u > 0)
+    {
+        let params = build_single_profile_socket_params(
+            uid_u32 as i32,
+            0,
+            DEFAULT_DEVICE_TYPE,
+        );
+        match socket_call_checked(
+            app,
+            session_gen,
+            CMD_SINGLE_PROFILE,
+            SUBCMD_SINGLE_PROFILE,
+            params,
+        )
+        .await
+        {
+            Ok(v) => return Ok(v),
+            Err((err_gen, err))
+                if matches!(
+                    err,
+                    MobileError::SessionExpired { .. }
+                        | MobileError::Server {
+                            code: ERR_SESSION_EXPIRED | ERR_FEMC_INVALID_SESSION,
+                            ..
+                        }
+                ) =>
+            {
+                return Err(mobile_error_response(app, err_gen, err).await);
+            }
+            Err(_) => {}
+        }
+    }
+    let hosts = resolve_hosts_sync(app, session_gen, resolve_tapi_hosts(session))?;
+    let client = mobile_http_client(app, session_gen).await?;
+    let mut params = BTreeMap::new();
+    params.insert("id".to_owned(), uid.to_string());
+    params.insert("avatarSize".to_owned(), avatar_size.to_owned());
+    params.insert("method".to_owned(), "getProfile".to_owned());
+    params.insert("fromProfilePage".to_owned(), "1".to_owned());
+    http_res(
+        app,
+        session_gen,
+        http_get_signed_hosts(&client, session, &hosts, "/api/contact/getProfile?", &params).await,
+    )
+    .await
 }
 
 async fn handle_sync_profiles(

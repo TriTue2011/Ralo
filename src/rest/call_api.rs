@@ -483,9 +483,16 @@ pub(super) async fn client_trace(State(app): State<Arc<App>>, request: Request) 
 
 pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
+    let is_client = super::client_guard::is_ralo_client(request.headers());
     let path = request.uri().path().to_owned();
     let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let mut body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
+    if is_client {
+        if let Err(code) = super::client_guard::validate_client_call_payload(&body) {
+            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::FORBIDDEN, Some(code), "");
+            return error(StatusCode::FORBIDDEN, code);
+        }
+    }
     if let Some(kind) = body.get("type").filter(|value| !value.is_null()).and_then(Value::as_str) {
         if !matches!(kind, "user"|"video"|"group") {
             trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
@@ -540,7 +547,7 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
             body["callee_id"] = json!(canonical);
         }
     }
-    let settings = match call_options(&app, &body) {
+    let settings = match call_options_for(&app, &body, is_client) {
         Ok(settings) => settings,
         Err(error) => {
             trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
@@ -552,7 +559,9 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
         if value.get("ended_reason").is_none() {
             if let Some(id) = value["call_id"].as_u64().filter(|id| calls.active_call(Some(*id as u32)).is_some()) {
                 calls.remember_devices(id as u32, settings);
-                calls.auto_media_devices(id as u32);
+                if !is_client {
+                    calls.auto_media_devices(id as u32);
+                }
             }
         }
     }
@@ -572,12 +581,19 @@ pub(super) async fn request(State(app): State<Arc<App>>, request: Request) -> Re
 
 pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Response {
     let caller = caller_kind(&app, request.headers());
+    let is_client = super::client_guard::is_ralo_client(request.headers());
     let path = request.uri().path().to_owned();
     let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
+    if is_client {
+        if let Err(code) = super::client_guard::validate_client_call_payload(&body) {
+            trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::FORBIDDEN, Some(code), "");
+            return error(StatusCode::FORBIDDEN, code);
+        }
+    }
     let call_id = match id_traced(&app.zalo.trace, &body, caller, &path) { Ok(id) => id, Err(error) => return error };
     let existing = existing_call_id_calls(&calls, call_id);
-    let settings = match call_options(&app, &body) {
+    let settings = match call_options_for(&app, &body, is_client) {
         Ok(settings) => settings,
         Err(error) => {
             trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
@@ -597,7 +613,9 @@ pub(super) async fn answer(State(app): State<Arc<App>>, request: Request) -> Res
         if value["already"] != true {
             if let Some(id) = value["call_id"].as_u64().filter(|id| calls.active_call(Some(*id as u32)).is_some()) {
                 calls.remember_devices(id as u32, settings);
-                calls.auto_media_devices(id as u32);
+                if !is_client {
+                    calls.auto_media_devices(id as u32);
+                }
             }
         }
     }
@@ -702,6 +720,7 @@ pub(super) async fn media(State(app): State<Arc<App>>, request: Request) -> Resp
 async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) -> Response {
     let upgrade = forced == Some("upgrade");
     let caller = caller_kind(&app, request.headers());
+    let is_client = super::client_guard::is_ralo_client(request.headers());
     let path = request.uri().path().to_owned();
     let calls = match call_service_traced(&app, &request, caller, &path, None) { Ok(calls) => calls, Err(error) => return error };
     let mut body = match body_traced(&app.zalo.trace, request, caller, &path).await { Ok(body) => body, Err(error) => return error };
@@ -732,6 +751,20 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("target_khong_hop_le"), "");
         return error(StatusCode::BAD_REQUEST, "target_khong_hop_le");
     }
+    if is_client {
+        if let Err(code) = super::client_guard::validate_client_media_command(action, target, forced, &body) {
+            trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::FORBIDDEN, Some(code), "");
+            return error(StatusCode::FORBIDDEN, code);
+        }
+        if upgrade
+            && matches!(action, "request" | "accept")
+            && body
+                .get("camera_url")
+                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            body["camera_url"] = json!("off");
+        }
+    }
     for key in ["source", "ha_device", "mode"] {
         if let Err(error) = send::text(&body, key) {
             trace_rest_call(&app.zalo.trace, existing, caller, &path, StatusCode::BAD_REQUEST, Some("loi_cau_hinh"), "");
@@ -744,8 +777,28 @@ async fn media_command(app: Arc<App>, request: Request, forced: Option<&str>) ->
         return business(code);
     };
     let call_id = call.call_id.parse::<u32>().unwrap();
-    let defaults = app.devices.get(app.zalo.summary().3);
+    let defaults = if is_client {
+        crate::calls::devices::defaults_personal()
+    } else {
+        app.devices.get(app.zalo.summary().3)
+    };
     let mut settings = calls.call_devices(call_id, defaults.clone());
+    if is_client {
+        let cam_browser = settings
+            .get("camera_url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("browser"));
+        settings["camera_url"] = json!(if cam_browser { "browser" } else { "" });
+        settings["mic_url"] = json!("");
+        settings["speaker_url"] = json!("");
+        settings["camera_sub_url"] = json!("");
+        settings["auto_mic"] = json!(false);
+        settings["auto_video_on_request"] = json!(false);
+        if let Some(obj) = settings.as_object_mut() {
+            obj.remove("standby");
+            obj.remove("standby_loi");
+        }
+    }
     if action == "standby" {
         let got = match remember_standby(&mut settings, &body, app.devices.personal_mode) {
             Ok(got) => got,
@@ -1044,6 +1097,48 @@ fn remember_standby(settings: &mut Value, body: &Value, personal: bool) -> Resul
     if reasons.as_object().is_some_and(|values| !values.is_empty()) { settings["standby_loi"] = reasons; }
     got.sort_unstable();
     Ok(got)
+}
+
+fn call_options_for(app: &App, body: &Value, is_client: bool) -> Result<Value, Response> {
+    if !is_client {
+        return call_options(app, body);
+    }
+    let mut settings = crate::calls::devices::defaults_personal();
+    let mut patch = json!({});
+    if let Some(flag) = body["echo_guard"].as_str() {
+        patch["echo_guard"] = json!(matches!(flag.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    } else if let Some(val) = body.get("echo_guard").filter(|v| !v.is_null()) {
+        patch["echo_guard"] = val.clone();
+    }
+    for key in ["mic_gain", "speaker_gain"] {
+        if let Some(val) = body.get(key).filter(|v| !v.is_null()) {
+            patch[key] = val.clone();
+        }
+    }
+    for key in ["width", "height", "fps", "bitrate_kbps"] {
+        if let Some(val) = body
+            .get(key)
+            .filter(|v| !v.is_null())
+            .or_else(|| body.get("video").and_then(|v| v.get(key)).filter(|v| !v.is_null()))
+        {
+            if !patch["video"].is_object() {
+                patch["video"] = json!({});
+            }
+            patch["video"][key] = val.clone();
+        }
+    }
+    crate::calls::devices::merge_mode(&mut settings, &patch, true).map_err(|code| send::bad(&code))?;
+    let camera_browser = body
+        .get("camera_url")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("browser"));
+    settings["camera_url"] = json!(if camera_browser { "browser" } else { "" });
+    settings["mic_url"] = json!("");
+    settings["speaker_url"] = json!("");
+    settings["camera_sub_url"] = json!("");
+    settings["auto_mic"] = json!(false);
+    settings["auto_video_on_request"] = json!(false);
+    Ok(settings)
 }
 
 fn call_options(app: &App, body: &Value) -> Result<Value, Response> {

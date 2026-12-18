@@ -308,6 +308,40 @@ pub enum VerifyQrStatus {
     },
 }
 
+pub const QR_LOGIN_MAX_LEN: usize = 4096;
+pub const QR_TOKEN_MAX_LEN: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrLoginDeviceInfo {
+    pub ten: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loai: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vi_tri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedQrLogin {
+    pub qr_token: String,
+    pub thiet_bi: QrLoginDeviceInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_relink: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrLoginConfirmResult {
+    pub ok: bool,
+    pub dong_y: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrLoginError {
+    InvalidArgument(&'static str),
+    Unsupported(&'static str),
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct VerifyQuestionChoice {
     pub value: String,
@@ -3856,6 +3890,70 @@ fn localized_auth_error(code: Option<i32>, raw_message: Option<&str>) -> Option<
         Some(c) => format!("{trimmed} (mã {c})"),
         None => trimmed.to_owned(),
     })
+}
+
+/// Kiểm tra định dạng chuỗi QR đăng nhập PC/Web theo mẫu `^Z\d+@[...]+$`.
+pub fn is_valid_qr_login_ztoken(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('Z') else {
+        return false;
+    };
+    let Some(at_pos) = rest.find('@') else {
+        return false;
+    };
+    if at_pos == 0 {
+        return false;
+    }
+    let (digits, after_at) = rest.split_at(at_pos);
+    let token_part = &after_at[1..];
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && !token_part.is_empty()
+        && token_part
+            .bytes()
+            .all(|b| matches!(b, b'!'..=b'~') && b != b'\'' && b != b'-')
+}
+
+/// Kiểm tra token QR sau bước giải mã (không rỗng, tối đa `QR_TOKEN_MAX_LEN`, chỉ ký tự ASCII in được không khoảng trắng).
+pub fn is_valid_qr_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= QR_TOKEN_MAX_LEN
+        && raw.bytes().all(|b| matches!(b, b'!'..=b'~'))
+}
+
+/// Giải mã chuỗi QR đăng nhập PC/Web bằng phiên điện thoại.
+pub fn decode_pcweb_qr(raw_qr: &str) -> Result<DecodedQrLogin, QrLoginError> {
+    if raw_qr.is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+    }
+    if raw_qr.len() > QR_LOGIN_MAX_LEN {
+        return Err(QrLoginError::InvalidArgument("qr_qua_dai"));
+    }
+    if raw_qr.trim().is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+    }
+    if !is_valid_qr_login_ztoken(raw_qr) {
+        return Err(QrLoginError::InvalidArgument("qr_khong_dung_dinh_dang"));
+    }
+    Err(QrLoginError::Unsupported("chua_ho_tro_giai_ma_qr_dang_nhap"))
+}
+
+/// Xác nhận hoặc từ chối yêu cầu đăng nhập PC/Web bằng `qr_token` trên phiên điện thoại.
+pub fn confirm_pcweb_qr(
+    raw_token: &str,
+    _dong_y: bool,
+) -> Result<QrLoginConfirmResult, QrLoginError> {
+    if raw_token.is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_token_khong_duoc_rong"));
+    }
+    if raw_token.len() > QR_TOKEN_MAX_LEN {
+        return Err(QrLoginError::InvalidArgument("qr_token_qua_dai"));
+    }
+    if raw_token.trim().is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_token_khong_duoc_rong"));
+    }
+    if !is_valid_qr_token(raw_token) {
+        return Err(QrLoginError::InvalidArgument("qr_token_khong_hop_le"));
+    }
+    Err(QrLoginError::Unsupported("chua_ho_tro_xac_nhan_qr_dang_nhap"))
 }
 
 #[cfg(test)]

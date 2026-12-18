@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     mobile::{
         constants::*,
+        id_map::{IdKind, IdMapStore},
         login::MobileError,
         svc_common::PacketBuf,
     },
@@ -986,6 +987,193 @@ pub fn extract_viewer_key(val: &Value) -> Option<String> {
     })
 }
 
+fn parse_nonneg_ttl_scalar(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return if n >= 0 { Some(n) } else { None };
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    if let Some(s) = val.as_str()
+        && let Ok(n) = s.trim().parse::<i64>()
+    {
+        return if n >= 0 { Some(n) } else { None };
+    }
+    None
+}
+
+fn extract_ttl_entry_ms(val: &Value) -> Option<i64> {
+    if let Some(ttl) = parse_nonneg_ttl_scalar(val) {
+        return Some(ttl);
+    }
+    val.get("ttl")
+        .or_else(|| val.get("duration"))
+        .and_then(parse_nonneg_ttl_scalar)
+}
+
+fn extract_ttl_entry_ts(val: &Value) -> Option<f64> {
+    let raw = ["ts", "updatedAt", "updateTime"]
+        .iter()
+        .find_map(|&k| val.get(k))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_i64().map(|n| n as f64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|n| n.is_finite() && *n > 0.0)?;
+    Some(if raw > 1e12 { raw / 1000.0 } else { raw })
+}
+
+fn strip_conv_prefix(raw: &str, is_group: bool) -> &str {
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_suffix("_0").unwrap_or(trimmed).trim();
+    let bare = if is_group {
+        bare.strip_prefix("group_").unwrap_or(bare).trim()
+    } else {
+        bare
+    };
+    let rest = if is_group {
+        bare.strip_prefix('g').or_else(|| bare.strip_prefix('G'))
+    } else {
+        bare.strip_prefix('u').or_else(|| bare.strip_prefix('U'))
+    };
+    match rest {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits
+        }
+        _ => bare,
+    }
+}
+
+fn remap_auto_delete_container(
+    obj: &mut Map<String, Value>,
+    id_map: &IdMapStore,
+    sync_entries: &mut Vec<(&'static str, String, i64, Option<f64>)>,
+) -> bool {
+    let mut has_container = false;
+    for (bucket_key, kind_str, id_kind) in [
+        ("oneone", "user", IdKind::User),
+        ("group", "group", IdKind::Group),
+    ] {
+        if let Some(Value::Object(bucket)) = obj.get_mut(bucket_key) {
+            has_container = true;
+            let is_group = matches!(id_kind, IdKind::Group);
+            let taken = std::mem::take(bucket);
+            let mut remapped = Map::with_capacity(taken.len());
+            for (raw_key, val) in taken {
+                let bare = strip_conv_prefix(&raw_key, is_group);
+                let canon = id_map.canonical_id(id_kind, bare);
+                if let Some(ttl_ms) = extract_ttl_entry_ms(&val) {
+                    sync_entries.push((
+                        kind_str,
+                        canon.clone(),
+                        ttl_ms,
+                        extract_ttl_entry_ts(&val),
+                    ));
+                }
+                remapped.insert(canon, val);
+            }
+            *bucket = remapped;
+        }
+    }
+
+    if let Some(Value::Array(items)) = obj.get_mut("convers") {
+        has_container = true;
+        for item in items.iter_mut() {
+            let remapped_entry = {
+                let Some(item_obj) = item.as_object_mut() else {
+                    continue;
+                };
+                let raw_id = ["destId", "thread_id", "id"].iter().find_map(|&k| {
+                    item_obj.get(k).and_then(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                });
+                let Some(raw_id) = raw_id else {
+                    continue;
+                };
+                let is_group = item_obj.get("isGroup").is_some_and(|v| {
+                    v.as_bool() == Some(true)
+                        || v.as_i64() == Some(1)
+                        || v.as_str()
+                            .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+                }) || item_obj.get("destType").is_some_and(|v| {
+                    v.as_i64() == Some(2) || v.as_str().is_some_and(|s| s.trim() == "2")
+                }) || item_obj.get("type").is_some_and(|v| {
+                    v.as_i64() == Some(1)
+                        || v.as_str().is_some_and(|s| {
+                            s.trim().eq_ignore_ascii_case("group") || s.trim() == "1"
+                        })
+                }) || raw_id.starts_with('g')
+                    || raw_id.starts_with('G');
+                let (kind_str, id_kind): (&'static str, IdKind) = if is_group {
+                    ("group", IdKind::Group)
+                } else {
+                    ("user", IdKind::User)
+                };
+                let bare = strip_conv_prefix(&raw_id, is_group);
+                let canon = id_map.canonical_id(id_kind, bare);
+                for id_key in ["destId", "thread_id", "id"] {
+                    if item_obj.contains_key(id_key) {
+                        item_obj.insert(id_key.to_owned(), json!(canon));
+                    }
+                }
+                (kind_str, canon)
+            };
+            if let Some(ttl_ms) = extract_ttl_entry_ms(item) {
+                let ts = extract_ttl_entry_ts(item);
+                sync_entries.push((remapped_entry.0, remapped_entry.1, ttl_ms, ts));
+            }
+        }
+    } else if obj.contains_key("oneone") || obj.contains_key("group") {
+        let mut convers = Vec::new();
+        for (bucket_key, is_group_num) in [("oneone", 0_u64), ("group", 1_u64)] {
+            if let Some(Value::Object(bucket)) = obj.get(bucket_key) {
+                for (canon_id, val) in bucket {
+                    let ttl_ms = extract_ttl_entry_ms(val).unwrap_or(0_i64).max(0_i64) as u64;
+                    convers.push(json!({
+                        "destId": canon_id,
+                        "isGroup": is_group_num,
+                        "ttl": ttl_ms,
+                    }));
+                }
+            }
+        }
+        obj.insert("convers".to_owned(), Value::Array(convers));
+    }
+    has_container
+}
+
+pub fn normalize_auto_delete_chat_response(
+    mut resp: Value,
+    id_map: &IdMapStore,
+) -> (Value, bool, Vec<(&'static str, String, i64, Option<f64>)>) {
+    if let Some(ec) = resp
+        .get("error_code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        && ec != 0_i64
+    {
+        return (resp, false, Vec::new());
+    }
+    let mut sync_entries: Vec<(&'static str, String, i64, Option<f64>)> = Vec::new();
+    let mut has_container = false;
+    if let Some(obj) = resp.as_object_mut() {
+        let top_has = remap_auto_delete_container(obj, id_map, &mut sync_entries);
+        let data_has = if let Some(Value::Object(data_obj)) = obj.get_mut("data") {
+            remap_auto_delete_container(data_obj, id_map, &mut sync_entries)
+        } else {
+            false
+        };
+        has_container = top_has || data_has;
+    }
+    (resp, has_container, sync_entries)
+}
+
 // ---------------------------------------------------------------------------
 // 5. Unit tests
 // ---------------------------------------------------------------------------
@@ -1580,5 +1768,92 @@ mod tests {
         primary_502_handle.abort();
         primary_handle.abort();
         secondary_handle.abort();
+    }
+
+    #[test]
+    fn normalize_auto_delete_chat_response_remaps_and_rejects_error() {
+        let root = Fixture::new();
+        let id_map = IdMapStore::open(&root.0);
+        id_map
+            .upsert_manual(
+                IdKind::User,
+                "7156436988918976359",
+                "201",
+                None,
+                1_700_000_000.0,
+            )
+            .unwrap();
+        id_map
+            .upsert_manual(
+                IdKind::Group,
+                "8156436988918976359",
+                "901",
+                None,
+                1_700_000_000.0,
+            )
+            .unwrap();
+
+        let raw = json!({
+            "error_code": 0,
+            "data": {
+                "oneone": {
+                    "u201_0": { "ttl": 604_800_000, "ts": 1_730_538_900_000_i64 }
+                },
+                "group": {
+                    "group_g901_0": 86_400_000
+                }
+            }
+        });
+        let (norm, has_container, entries) = normalize_auto_delete_chat_response(raw, &id_map);
+        assert!(has_container);
+        assert_eq!(
+            norm["data"]["oneone"]["7156436988918976359"]["ttl"],
+            604_800_000
+        );
+        assert!(norm["data"]["oneone"].get("u201_0").is_none());
+        assert_eq!(
+            norm["data"]["group"]["8156436988918976359"],
+            86_400_000
+        );
+        assert!(norm["data"]["group"].get("group_g901_0").is_none());
+
+        let convers = norm["data"]["convers"].as_array().unwrap();
+        assert_eq!(convers.len(), 2);
+        assert!(convers.iter().any(|c| {
+            c["destId"] == "7156436988918976359"
+                && c["isGroup"] == 0
+                && c["ttl"] == 604_800_000
+        }));
+        assert!(convers.iter().any(|c| {
+            c["destId"] == "8156436988918976359"
+                && c["isGroup"] == 1
+                && c["ttl"] == 86_400_000
+        }));
+
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&(
+            "user",
+            "7156436988918976359".to_owned(),
+            604_800_000_i64,
+            Some(1_730_538_900.0)
+        )));
+        assert!(entries.contains(&(
+            "group",
+            "8156436988918976359".to_owned(),
+            86_400_000_i64,
+            None
+        )));
+
+        let err_raw = json!({
+            "error_code": -1,
+            "data": {
+                "oneone": { "201": 604_800_000 }
+            }
+        });
+        let (err_norm, err_has, err_entries) =
+            normalize_auto_delete_chat_response(err_raw, &id_map);
+        assert!(!err_has);
+        assert!(err_entries.is_empty());
+        assert_eq!(err_norm["error_code"], -1);
     }
 }

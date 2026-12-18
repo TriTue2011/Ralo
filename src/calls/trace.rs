@@ -661,6 +661,17 @@ pub fn safe_reason(reason: &str) -> String {
         | "resync_pending"
         | "zalo_cancelled"
         | "zalo_cancelled_in_batch"
+        | "init"
+        | "fallback_transcode"
+        | "bwe_down"
+        | "bwe_up"
+        | "bwe_loss"
+        | "bwe_rtt"
+        | "bwe_overuse"
+        | "bwe_suspend"
+        | "bwe_resume"
+        | "adapt_down"
+        | "adapt_up"
         | "error" => reason,
         "thieu callee_id" => "thieu_callee_id",
         _ => "loi_tin_hieu",
@@ -1230,7 +1241,11 @@ pub fn sanitize_detail(detail: &str) -> String {
                 // NHÃN loại người gọi API (không phải bí mật): chỉ nhận đúng các nhãn đã biết, còn lại che.
                 out.push(format!("{k}={}", if matches!(v, "none" | "bearer" | "cookie" | "ingress" | "ha" | "unknown") { v } else { "<an>" }));
             } else if matches!(low.as_str(), "reason" | "err" | "warning" | "start_error") {
-                out.push(format!("{k}={}", safe_reason(v)));
+                if low == "reason" && v == "-" {
+                    out.push(format!("{k}=-"));
+                } else {
+                    out.push(format!("{k}={}", safe_reason(v)));
+                }
             } else if low == "local_bind" {
                 let clean_bind = if v == "-" {
                     "-".into()
@@ -2031,6 +2046,24 @@ mod tests {
         for secret in ["rtsp://", "user:pass", "10.0.0.1", "/cam"] {
             assert!(!body.contains(secret), "leaked `{secret}` in:\n{body}");
         }
+        for video_reason in [
+            "init",
+            "fallback_transcode",
+            "bwe_down",
+            "bwe_up",
+            "bwe_loss",
+            "bwe_rtt",
+            "bwe_overuse",
+            "bwe_suspend",
+            "bwe_resume",
+            "adapt_down",
+            "adapt_up",
+        ] {
+            assert_eq!(safe_reason(video_reason), video_reason);
+        }
+        assert_eq!(sanitize_detail("reason=-"), "reason=-");
+        let target_line = "tier=720p reason=bwe_down target_tier=540p target_kbps=800 target_fps=24 target_level=9";
+        assert_eq!(sanitize_detail(target_line), target_line);
     }
 
     #[test]

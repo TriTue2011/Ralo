@@ -14,6 +14,8 @@ use crate::{auth::Password, net_guard, storage::write_private_atomic};
 pub mod autoreply;
 pub mod ha;
 pub mod kb;
+pub(crate) mod kb_index;
+pub(crate) mod kb_tools;
 pub mod mcp;
 pub mod online_convert;
 pub mod online_sync;

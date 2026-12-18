@@ -2,12 +2,12 @@
 // 1. Rust: GET /api/svc/status + /api/svc/status/trace (info_api.rs, svc.rs
 //    handler_summary, route trong rest.rs, contract kiem_hop_dong.py):
 //    handler wire 82 / zca 169 / native 48 / multistep 15 / legacy 6 /
-//    upload 5 / manual 3 / chua_trien_khai 0 (tong 328, khop B1),
-//    unverified 184, kiem_chung 40/24/55/71/124/3/6/5, chua kiem 250,
+//    upload 5 / manual 3 / mobile_only 1 / chua_trien_khai 0 (tong 329, khop B1),
+//    unverified 184, kiem_chung 40/24/56/71/124/3/6/5, chua kiem 251,
 //    khong lo uid/so dien thoai/cookie.
 // 2. app.js thật trong VM — renderServices hiện hộp trạng thái: đủ số đếm
 //    handler + kiểm chứng, hàng tài khoản theo nhãn (không uid), danh sách
-//    chưa kiểm chứng 250 mục.
+//    chưa kiểm chứng 251 mục.
 // 3. app.js thật trong VM — nút Xuất trace tải file
 //    ralo-tinh-trang-dich-vu.txt (text đã che, có wire: 82, không cookie);
 //    nút Làm mới gọi lại /api/svc/status.
@@ -581,7 +581,7 @@ const appCss = read("static/zalo/app.css");
 const contractPy = read("tests/contract/kiem_hop_dong.py");
 
 function buildStatusFixture() {
-  const kinds = { wire: 0, zca: 0, native: 0, multistep: 0, legacy: 0, upload: 0, manual: 0, chua_trien_khai: 0 };
+  const kinds = { wire: 0, zca: 0, native: 0, multistep: 0, legacy: 0, upload: 0, manual: 0, mobile_only: 0, chua_trien_khai: 0 };
   const unverified = [];
   for (const [action, meta] of Object.entries(svcCatalog)) {
     let kind;
@@ -592,6 +592,7 @@ function buildStatusFixture() {
     else if (meta.multistep) kind = "multistep";
     else if (meta.legacy) kind = "legacy";
     else if (meta.native) kind = "native";
+    else if (meta.mobile_only) kind = "mobile_only";
     else kind = "chua_trien_khai";
     kinds[kind] = (kinds[kind] || 0) + 1;
     if (meta.zca || meta.multistep) unverified.push(action);
@@ -623,7 +624,7 @@ function buildStatusFixture() {
 
 const TRACE_TEXT = [
   "== Ralo — tinh trang dich vu (B8) ==",
-  "handler (tong 328):",
+  "handler (tong 329):",
   "  wire: 82",
   "  zca: 169",
   "unverified (zca hoac multistep): 184",
@@ -661,11 +662,11 @@ test("1. RUST + ROUTE: /api/svc/status + /api/svc/status/trace ton tai, dung so 
   assert.ok(appJs.includes("ralo-tinh-trang-dich-vu.txt"), "app.js tai trace ve ten ralo-tinh-trang-dich-vu.txt");
   assert.ok(appCss.includes(".svc-status"), "app.css co kieu .svc-status");
   const fx = buildStatusFixture();
-  assert.equal(fx.handler.total, 328);
-  assert.deepEqual(fx.handler.handler, { wire: 82, zca: 169, native: 48, multistep: 15, legacy: 6, upload: 5, manual: 3, chua_trien_khai: 0 });
+  assert.equal(fx.handler.total, 329);
+  assert.deepEqual(fx.handler.handler, { wire: 82, zca: 169, native: 48, multistep: 15, legacy: 6, upload: 5, manual: 3, mobile_only: 1, chua_trien_khai: 0 });
   assert.equal(fx.handler.unverified_count, 184);
-  assert.deepEqual(fx.kiem_chung, { da_kiem_chung: 40, noi_san: 24, moi_lam: 55, chua_kiem_chung: 71, co_tac_dung_chua_kiem: 124, manual: 3, zalo_404_bo: 6, loi: 5 });
-  assert.equal(fx.chua_kiem_chung.length, 250);
+  assert.deepEqual(fx.kiem_chung, { da_kiem_chung: 40, noi_san: 24, moi_lam: 56, chua_kiem_chung: 71, co_tac_dung_chua_kiem: 124, manual: 3, zalo_404_bo: 6, loi: 5 });
+  assert.equal(fx.chua_kiem_chung.length, 251);
   const raw = JSON.stringify(fx);
   assert.equal(raw.includes('"uid"'), false, "fixture trang thai khong co khoa uid");
   assert.equal(raw.includes("phonenum"), false, "fixture trang thai khong co so dien thoai");
@@ -685,20 +686,22 @@ test("2. APP JS VM: renderServices hien hop tinh trang dich vu day du so dem + t
   assert.ok(txt.includes("legacy 6"), "hop hien legacy 6");
   assert.ok(txt.includes("upload 5"), "hop hien upload 5");
   assert.ok(txt.includes("manual 3"), "hop hien manual 3");
+  assert.ok(txt.includes("mobile_only 1"), "hop hien mobile_only 1");
+  assert.ok(txt.includes("chua_trien_khai 0"), "hop hien chua_trien_khai 0");
   assert.ok(txt.includes("184"), "hop hien unverified 184");
   // B8-sua1 M1 (DO truoc): nhan dong 184 khong duoc dung cum "Chưa kiểm chứng"
-  // (trung voi muc "Danh sách chưa kiểm chứng (250)" ben duoi) — phai noi ro
+  // (trung voi muc "Danh sách chưa kiểm chứng (251)" ben duoi) — phai noi ro
   // day la so dich vu TRA unverified (zca hoac multistep).
-  assert.ok(txt.includes("Trả unverified (zca hoặc multistep): 184"), "hop hien nhan unverified moi, khong nham voi danh sach 250");
-  assert.equal(txt.includes("Chưa kiểm chứng (trả unverified)"), false, "khong con nhan cu gay nham voi danh sach chua kiem 250");
+  assert.ok(txt.includes("Trả unverified (zca hoặc multistep): 184"), "hop hien nhan unverified moi, khong nham voi danh sach 251");
+  assert.equal(txt.includes("Chưa kiểm chứng (trả unverified)"), false, "khong con nhan cu gay nham voi danh sach chua kiem 251");
   assert.ok(txt.includes("Tài khoản chính"), "hop hien nhan tai khoan chinh");
   assert.ok(txt.includes("Tài khoản phụ"), "hop hien nhan tai khoan phu");
   assert.ok(txt.includes("đồng bộ: idle"), "hop hien trang thai dong bo tai khoan chinh");
   assert.ok(txt.includes("đồng bộ: logged_out"), "hop hien trang thai dong bo tai khoan phu");
-  assert.ok(txt.includes("Danh sách chưa kiểm chứng (250)"), "hop hien danh sach chua kiem 250 muc");
+  assert.ok(txt.includes("Danh sách chưa kiểm chứng (251)"), "hop hien danh sach chua kiem 251 muc");
   const lists = env.byId.get("svc-page").querySelectorAll(".svc-status-unv-list");
   assert.equal(lists.length, 1, "co 1 danh sach chua kiem");
-  assert.equal(lists[0].children.length, 250, "danh sach chua kiem co 250 muc");
+  assert.equal(lists[0].children.length, 251, "danh sach chua kiem co 251 muc");
   assert.ok(env.fetchCalls.some((c) => c.url === "/api/svc/status"), "renderServices goi /api/svc/status");
   assert.equal(txt.includes("3000"), false, "hop khong lo uid");
 });

@@ -280,7 +280,13 @@ pub(super) async fn test_autoreply(
         .unwrap_or_default();
     let reason = res
         .skip_reason
-        .or_else(|| res.retrieval.as_ref().map(|r| r.reason))
+        .or_else(|| {
+            if res.dung_cong_cu {
+                None
+            } else {
+                res.retrieval.as_ref().map(|r| r.reason)
+            }
+        })
         .unwrap_or("");
 
     Json(json!({
@@ -306,6 +312,7 @@ pub(super) async fn test_autoreply(
         "error": res.error,
         "http_status": res.http_status,
         "latency_ms": res.latency_ms,
+        "dung_kb": res.dung_kb,
         "dung_cong_cu": res.dung_cong_cu,
         "tools_used": res.tools_used,
         "tool_rounds": res.tool_rounds,

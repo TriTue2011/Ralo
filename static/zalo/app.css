@@ -643,6 +643,9 @@ input.tog:focus-visible { outline: 2px solid var(--accent-fg); outline-offset: 2
 .field label { font-size: 0.7812rem; color: var(--muted); }
 .field input, .field select { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; height: 2.5rem; padding: 0 0.75rem; border-radius: var(--r-ctl); border: 1px solid var(--line); background: var(--surface-2); color: var(--text); transition: border-color var(--dur-fast) ease-out, background var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out; }
 .field select, .fwd-box select { overflow: hidden; text-overflow: ellipsis; }
+/* 18/12: ô tích trong hàng ô nhập (webhook…) không được giãn 100% như ô chữ — làm ô URL co lại còn một nút nhỏ */
+.field-row input[type="checkbox"] { width: 1.25rem; min-width: 1.25rem; height: 1.25rem; min-height: 0; flex: none; padding: 0; accent-color: var(--accent); }
+.field-row input[type="url"], .field-row input[type="text"] { flex: 1 1 auto; min-width: 0; width: auto; }
 .field input:focus, .field select:focus { outline: none; border-color: var(--accent-fg); background: var(--surface); box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .18); }
 .field-row { display: flex; gap: 0.5rem; align-items: center; }
 .field-row input[type="text"], .field-row input[type="url"] { flex: 1; }
@@ -3564,7 +3567,12 @@ kbd.sc-kbd { display: inline-block; padding: 0.125rem 0.4375rem; border: 1px sol
 .ai-ar-toggle-row input[type="checkbox"] {
   width: 1rem;
   height: 1rem;
+  min-height: 0;
   margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   flex: none;
 }
 .ai-ar-settings-row {
@@ -4391,6 +4399,28 @@ html[data-dev="touch"] .tl-profile-opt input[type="radio"] {
 }
 .ai-ar-strict-wrap { margin-top: 0.45rem; }
 .ai-ar-strict-note { margin: 0.2rem 0 0; }
+.ai-ar-source-mode-field,
+.ai-ar-source-mode-wrap { min-width: 0; }
+.ai-ar-source-mode-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  align-items: center;
+  padding: 0.25rem 0;
+}
+.ai-ar-source-mode-list .ai-ar-toggle-row {
+  max-width: 100%;
+  min-width: 0;
+}
+.ai-ar-source-mode-list .ai-ar-toggle-row span {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.ai-ar-source-mode-err {
+  margin: 0.25rem 0 0;
+  color: var(--bad, #dc2626);
+}
+.ai-ar-source-mode-err[hidden] { display: none; }
 .ai-ar-source-mode-field.is-disabled,
 .ai-ar-mcp-wrap.is-disabled { opacity: 0.55; }
 .ai-ar-grounding-warn { color: var(--warn, #f59e0b); }
@@ -5900,3 +5930,25 @@ html:root[data-umeta="1"] .bub.bub-media > .bt .msg-ttl.msg-ttl:not(.is-expiring
 .wp-box { padding-top: 0; padding-bottom: 0; }
 .wp-box > .wp-head { position: sticky; top: 0; z-index: 3; background: inherit; padding-top: 1.25rem; }
 .wp-box > .wp-foot { position: sticky; bottom: 0; z-index: 3; background: inherit; display: grid; gap: .45rem; padding-top: .4rem; padding-bottom: 1.25rem; box-shadow: 0 -.5rem .75rem -.6rem rgba(0,0,0,.35); }
+
+/* Chế độ RaloClient: ẩn dịch vụ hội thoại và bộ chọn chế độ Web/PC/Điện thoại (AI + Tự động hoá: client được chỉnh — chủ máy 18/12) */
+html[data-ralo-client="1"] #btn-thread-svc,
+html[data-ralo-client="1"] .qrkind,
+html[data-ralo-client="1"] .qr-acc-mode,
+html[data-ralo-client="1"] #qr-add-picker,
+html[data-ralo-client="1"] .qr-add-picker { display: none !important; }
+html[data-dev="touch"] .field-row input[type="checkbox"],
+html[data-dev="touch"] .field .ai-ar-toggle-row input[type="checkbox"] { min-height: 0; }
+
+/* Hộp thoại quét mã QR bằng camera hoặc ảnh chụp */
+.qr-scan-box { width: min(25rem, calc(100vw - 1.25rem)); grid-template-rows: auto; gap: 0.75rem; }
+.qr-scan-box h2 { margin: 0; font-size: 1.125rem; }
+.qr-scan-stage { position: relative; width: 100%; aspect-ratio: 4 / 3; border-radius: var(--r-ctl); overflow: hidden; background: #0b0f16; border: 1px solid var(--line); }
+.qr-scan-video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.qr-scan-frame { position: absolute; inset: 14%; border: 2px solid var(--accent); border-radius: var(--r-ctl); box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.36); pointer-events: none; }
+.qr-scan-status { margin: 0; font-size: 0.875rem; line-height: 1.45; color: var(--muted); }
+.qr-scan-status.is-err { color: var(--bad); }
+.qr-scan-file { display: none; }
+.qr-scan-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; justify-content: flex-end; }
+.qr-scan-card { display: grid; gap: 0.5rem; padding: 0.75rem; border-radius: var(--r-ctl); border: 1px solid var(--line); background: var(--surface-2); color: var(--text); }
+.qr-scan-raw { margin: 0; padding: 0.5rem 0.625rem; border-radius: var(--r-ctl); border: 1px solid var(--line); background: var(--surface); color: var(--text); font-family: var(--mono); font-size: 0.8125rem; white-space: pre-wrap; overflow-wrap: break-word; overflow-wrap: anywhere; max-height: 10rem; overflow: auto; }

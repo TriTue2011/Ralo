@@ -2300,10 +2300,15 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         if vis.includes_all() {
-            let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
             let fetch_limit = i64::try_from(count.saturating_add(1)).unwrap_or(i64::MAX);
             let fetch_offset = i64::try_from(offset).unwrap_or(i64::MAX);
-            let raw = stmt.query_map(params![kind,thread,after,after,fetch_limit,fetch_offset], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let raw: Vec<String> = if let Some(after_ts) = after {
+                let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>? ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
+                stmt.query_map(params![kind, thread, after_ts, fetch_limit, fetch_offset], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?")?;
+                stmt.query_map(params![kind, thread, fetch_limit, fetch_offset], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?
+            };
             let more = raw.len() > count;
             let mut out: Vec<Value> = raw
                 .into_iter()
@@ -2327,8 +2332,17 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
             out.reverse();
             return Ok((out,more));
         }
-        let mut stmt = conn.prepare("SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND (? IS NULL OR ts>?) ORDER BY ts DESC,rowid DESC")?;
-        let mut rows = stmt.query(params![kind,thread,after,after])?;
+        let sql = if after.is_some() {
+            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>? ORDER BY ts DESC,rowid DESC"
+        } else {
+            "SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? ORDER BY ts DESC,rowid DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = if let Some(after_ts) = after {
+            stmt.query(params![kind, thread, after_ts])?
+        } else {
+            stmt.query(params![kind, thread])?
+        };
         let mut out: Vec<Value> = Vec::with_capacity(count.min(64));
         let mut skipped = 0_usize;
         let mut more = false;
@@ -2392,15 +2406,19 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
                 format!("?{}", args.len())
             })
             .collect();
-        args.push(match after {
-            Some(v) => rusqlite::types::Value::Real(v),
-            None => rusqlite::types::Value::Null,
-        });
-        let after_idx = args.len();
-        let sql = format!(
-            "SELECT raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND (?{after_idx} IS NULL OR ts>?{after_idx}) ORDER BY ts DESC, rowid DESC",
-            placeholders.join(",")
-        );
+        let sql = if let Some(after_ts) = after {
+            args.push(rusqlite::types::Value::Real(after_ts));
+            let after_idx = args.len();
+            format!(
+                "SELECT raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND ts>?{after_idx} ORDER BY ts DESC, rowid DESC",
+                placeholders.join(",")
+            )
+        } else {
+            format!(
+                "SELECT raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) ORDER BY ts DESC, rowid DESC",
+                placeholders.join(",")
+            )
+        };
         let book = self.contacts.lock().unwrap().clone();
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
@@ -2455,6 +2473,100 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         }
         out.reverse();
         Ok((out, more))
+    }
+
+    /// Đọc một lô lịch sử của một hoặc nhiều `thread_id` (alias cùng hội thoại) theo con trỏ khoá
+    /// `(ts, rowid)` giảm dần, tránh trôi `OFFSET` khi có tin mới chèn xen giữa các lượt đọc.
+    /// Trả `(tin đã heal theo thứ tự cũ→mới giống history_many, con trỏ (ts, rowid) cho lô cũ hơn nếu còn hàng)`.
+    /// `seen_ids` giữ các `id`/`global_msg_id` đã gặp qua các lô khi gộp nhiều alias.
+    pub fn history_many_before(
+        &self,
+        kind: &str,
+        threads: &[String],
+        batch_size: usize,
+        before: Option<(f64, i64)>,
+        seen_ids: &mut HashSet<String>,
+    ) -> Result<(Vec<Value>, Option<(f64, i64)>), Error> {
+        let uniq = dedup_threads(threads, Some(16));
+        if uniq.is_empty() || batch_size == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(uniq.len() + 4);
+        args.push(rusqlite::types::Value::Text(kind.to_owned()));
+        let placeholders: Vec<String> = uniq
+            .iter()
+            .map(|t| {
+                args.push(rusqlite::types::Value::Text(t.clone()));
+                format!("?{}", args.len())
+            })
+            .collect();
+        let cursor_clause = if let Some((before_ts, before_rowid)) = before {
+            args.push(rusqlite::types::Value::Real(before_ts));
+            let ts_idx = args.len();
+            args.push(rusqlite::types::Value::Integer(before_rowid));
+            let rowid_idx = args.len();
+            format!(" AND (ts < ?{ts_idx} OR (ts = ?{ts_idx} AND rowid < ?{rowid_idx}))")
+        } else {
+            String::new()
+        };
+        let fetch_limit = i64::try_from(batch_size.saturating_add(1)).unwrap_or(i64::MAX);
+        args.push(rusqlite::types::Value::Integer(fetch_limit));
+        let limit_idx = args.len();
+        let sql = format!(
+            "SELECT ts, rowid, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}){} ORDER BY ts DESC, rowid DESC LIMIT ?{limit_idx}",
+            placeholders.join(","),
+            cursor_clause
+        );
+        let book = self.contacts.lock().unwrap().clone();
+        let now = auth::now();
+        let raw_rows: Vec<(f64, i64, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, f64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let rows = mapped.collect::<Result<Vec<_>, rusqlite::Error>>()?;
+            rows
+        };
+        let has_more_rows = raw_rows.len() > batch_size;
+        let dedup_across_aliases = uniq.len() > 1;
+        let mut out: Vec<Value> = Vec::with_capacity(batch_size.min(64));
+        let mut last_cursor: Option<(f64, i64)> = None;
+        for (ts, rowid, s) in raw_rows.into_iter().take(batch_size) {
+            last_cursor = Some((ts, rowid));
+            let Some(v) = serde_json::from_str::<Value>(&s).ok().filter(Value::is_object) else {
+                continue;
+            };
+            let mut m = crate::ingress::heal_with_book(&v, &self.uid, book.as_deref());
+            if m["kind"].as_str() == Some("system") && book.is_some() {
+                crate::system_events::resolve_system_event_names(&mut m, &self.uid, book.as_deref());
+            }
+            if is_zalo_ttl_expired(&m, now) || is_ralo_auto_deleted(&m) {
+                continue;
+            }
+            if dedup_across_aliases {
+                let (mid, gmid) = message_dedup_ids(&m);
+                let already_seen = (!mid.is_empty() && seen_ids.contains(&mid))
+                    || (!gmid.is_empty() && seen_ids.contains(&gmid));
+                if already_seen {
+                    continue;
+                }
+                if !mid.is_empty() {
+                    seen_ids.insert(mid);
+                }
+                if !gmid.is_empty() {
+                    seen_ids.insert(gmid);
+                }
+            }
+            out.push(m);
+        }
+        out.reverse();
+        let next_cursor = if has_more_rows { last_cursor } else { None };
+        Ok((out, next_cursor))
     }
 
     /// Tìm trong lịch sử đã lưu trên máy này (cột `content` = text/file_name).
@@ -5635,6 +5747,79 @@ mod tests {
     use super::*;
     use crate::test_support::Fixture;
     fn message(id: usize, at: f64) -> Value { json!({"id":id.to_string(),"sender_id":"fake-peer","text":"fake-message","time":at,"raw":{"msgId":id.to_string()}}) }
+
+    #[test]
+    fn history_after_uses_thread_ts_index_and_returns_expected_rows() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+        store.record("group", "g1", &message(1, 100.0)).unwrap();
+        store.record("group", "g1", &message(2, 200.0)).unwrap();
+        store.record("group", "g1", &message(3, 300.0)).unwrap();
+        store.record("group", "g2", &message(4, 250.0)).unwrap();
+
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT raw_json FROM messages WHERE thread_type=? AND thread_id=? AND ts>? ORDER BY ts DESC,rowid DESC")
+                .unwrap();
+            let details = stmt
+                .query_map(params!["group", "g1", 150.0_f64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                details.iter().any(|d| d.contains("idx_messages_thread_ts") && d.contains("ts>?")),
+                "unexpected query plan: {details:?}"
+            );
+        }
+
+        for include_expired in [false, true] {
+            let vis = ExpiredVisibility::from_bool(include_expired);
+
+            let (rows_after, more_after) = store
+                .history_with_visibility("group", "g1", 10_usize, 0_usize, Some(150.0), vis)
+                .unwrap();
+            let ids_after: Vec<&str> = rows_after.iter().filter_map(|m| m["id"].as_str()).collect();
+            assert_eq!(ids_after, vec!["2", "3"]);
+            assert!(!more_after);
+
+            let (rows_after_paged, more_after_paged) = store
+                .history_with_visibility("group", "g1", 1_usize, 0_usize, Some(150.0), vis)
+                .unwrap();
+            let ids_after_paged: Vec<&str> = rows_after_paged.iter().filter_map(|m| m["id"].as_str()).collect();
+            assert_eq!(ids_after_paged, vec!["3"]);
+            assert!(more_after_paged);
+
+            let (rows_all, more_all) = store
+                .history_with_visibility("group", "g1", 10_usize, 0_usize, None, vis)
+                .unwrap();
+            let ids_all: Vec<&str> = rows_all.iter().filter_map(|m| m["id"].as_str()).collect();
+            assert_eq!(ids_all, vec!["1", "2", "3"]);
+            assert!(!more_all);
+
+            let (rows_all_paged, more_all_paged) = store
+                .history_with_visibility("group", "g1", 2_usize, 0_usize, None, vis)
+                .unwrap();
+            let ids_all_paged: Vec<&str> = rows_all_paged.iter().filter_map(|m| m["id"].as_str()).collect();
+            assert_eq!(ids_all_paged, vec!["2", "3"]);
+            assert!(more_all_paged);
+        }
+
+        let threads = vec!["g1".to_owned(), "g2".to_owned()];
+        let (many_rows, many_more) = store
+            .history_many_with_visibility(
+                "group",
+                &threads,
+                10_usize,
+                0_usize,
+                Some(150.0),
+                ExpiredVisibility::from_bool(false),
+            )
+            .unwrap();
+        let many_ts: Vec<f64> = many_rows.iter().filter_map(|m| m["time"].as_f64()).collect();
+        assert_eq!(many_ts, vec![200.0, 250.0, 300.0]);
+        assert!(!many_more);
+    }
     #[test]
     fn drive_tombstone_survives_client_then_server_snapshots() {
         for client_only in [false, true] {
@@ -7928,6 +8113,83 @@ mod tests {
         assert_eq!(after_20[0]["id"], "m4");
 
         assert_eq!(snapshot_messages(&store), before);
+    }
+
+    #[test]
+    fn history_many_before_avoids_duplicate_when_new_row_inserted_between_pages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        store.record("group", "g1", &json!({
+            "id": "t0", "sender_id": "u1", "text": "t0", "time": 1.0,
+            "raw": {"msgId": "t0"}
+        })).unwrap();
+        store.record("group", "g1", &json!({
+            "id": "p1", "kind": "photo", "sender_id": "u1", "text": "", "time": 2.0,
+            "raw": {"msgId": "p1"}
+        })).unwrap();
+        for i in 0..499_usize {
+            let id = format!("n{i}");
+            store.record("group", "g1", &json!({
+                "id": id, "sender_id": "u1", "text": id, "time": 3.0 + i as f64,
+                "raw": {"msgId": format!("n{i}")}
+            })).unwrap();
+        }
+
+        let threads = vec!["g1".to_owned()];
+        let mut seen = HashSet::new();
+        let (page1, cursor1) = store
+            .history_many_before("group", &threads, 500, None, &mut seen)
+            .unwrap();
+        assert_eq!(page1.len(), 500);
+        assert_eq!(page1[0]["id"], "p1");
+        assert!(cursor1.is_some());
+
+        store.record("group", "g1", &json!({
+            "id": "n_new", "sender_id": "u1", "text": "n_new", "time": 999.0,
+            "raw": {"msgId": "n_new"}
+        })).unwrap();
+
+        let (page2, cursor2) = store
+            .history_many_before("group", &threads, 500, cursor1, &mut seen)
+            .unwrap();
+        assert!(cursor2.is_none());
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0]["id"], "t0");
+    }
+
+    #[test]
+    fn history_many_before_deduplicates_across_aliases_across_pages() {
+        let root = Fixture::new();
+        let store = Store::open(&root.0, "fake-own").unwrap();
+
+        store.record("user", "alias-a", &json!({
+            "id": "shared-old", "global_msg_id": "g-dup", "sender_id": "alias-a", "text": "shared", "time": 1.0,
+            "raw": {"msgId": "shared-old", "globalMsgId": "g-dup"}
+        })).unwrap();
+        store.record("user", "alias-b", &json!({
+            "id": "shared-new", "global_msg_id": "g-dup", "sender_id": "alias-b", "text": "shared", "time": 2.0,
+            "raw": {"msgId": "shared-new", "globalMsgId": "g-dup"}
+        })).unwrap();
+        store.record("user", "alias-a", &json!({
+            "id": "other", "sender_id": "alias-a", "text": "other", "time": 3.0,
+            "raw": {"msgId": "other"}
+        })).unwrap();
+
+        let threads = vec!["alias-a".to_owned(), "alias-b".to_owned()];
+        let mut seen = HashSet::new();
+        let (page1, c1) = store
+            .history_many_before("user", &threads, 2, None, &mut seen)
+            .unwrap();
+        let ids1: Vec<&str> = page1.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids1, vec!["shared-new", "other"]);
+        assert!(c1.is_some());
+
+        let (page2, c2) = store
+            .history_many_before("user", &threads, 2, c1, &mut seen)
+            .unwrap();
+        assert_eq!(page2.len(), 0);
+        assert!(c2.is_none());
     }
 
     #[test]

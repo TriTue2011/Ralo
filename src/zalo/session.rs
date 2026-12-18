@@ -207,6 +207,17 @@ impl Session {
         parts.join("; ")
     }
     pub fn encryption_key(&self) -> &str { &self.zpw_enk }
+    /// Dấu vân tay ngắn (64-bit hex từ SHA-256 của `zpw_sek` + `zpw_enk`) phân tách bộ nhớ đệm
+    /// theo phiên khi cùng `uid` và `device_id` đăng nhập lại (QR) mà không lưu bí mật thô trong khoá cache.
+    pub fn session_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.zpw_sek.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.zpw_enk.as_bytes());
+        let hex = format!("{:x}", hasher.finalize());
+        hex[..16].to_owned()
+    }
     pub fn computer_name(&self) -> &str { &self.computer }
     pub fn business_categories(&self) -> &[Value] { &self.business_categories }
     pub fn send2me_id(&self) -> &str { &self.send2me_id }

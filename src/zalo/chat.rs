@@ -48,6 +48,7 @@ impl Chat {
     }
     pub fn own(&self)->String {self.session.uid_text()}
     pub fn device(&self)->&str {&self.session.device_id}
+    pub fn session_fingerprint(&self) -> String { self.session.session_fingerprint() }
     pub fn is_active(&self)->bool {self.valid.load(Ordering::Acquire)}
     pub fn client_kind(&self) -> super::qr_login::ClientKind {
         self.session

@@ -369,6 +369,21 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         counters["video_level"] = json!(src.level);
         counters["video_restarts"] = json!(src.restarts);
         counters["video_pli_restarts"] = json!(src.pli_restarts);
+        if let Some(reason) = src.reason {
+            counters["video_reason"] = json!(reason);
+        }
+        if let Some(target_level) = src.target_level {
+            counters["video_target_level"] = json!(target_level);
+        }
+        if let Some(target_kbps) = src.target_kbps {
+            counters["video_target_kbps"] = json!(target_kbps);
+        }
+        if let Some(target_fps) = src.target_fps {
+            counters["video_target_fps"] = json!(target_fps);
+        }
+        if let Some(target_tier) = src.target_tier {
+            counters["video_target_tier"] = json!(target_tier);
+        }
     }
     if let Some(reason) = stats.srtp_fail_reason {
         counters["srtp_fail_reason"] = json!(reason);
@@ -534,7 +549,7 @@ impl MediaTransport for UdpMedia {
             bind_error:None,
             per_relay:families.iter().map(|&family|RelayStats {family,..Default::default()}).collect(),
             jitter_target_ms:20,
-            bwe_kbps:300,
+            bwe_kbps:bwe::DEFAULT_INITIAL_BWE_KBPS,
             ..Default::default()
         };
         let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),
@@ -1875,12 +1890,18 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()))
             .and_then(|(g, info)| (g == active_gen).then_some(info));
-            if let Some(info) = current_info.filter(|info| info.width > 0 && info.height > 0) {
-                let changed = self.last_video_source_reported != Some((active_gen, info));
+            if let Some(raw_info) = current_info.filter(|info| info.width > 0 && info.height > 0) {
+                let changed = self.last_video_source_reported != Some((active_gen, raw_info));
                 let periodic = self
                     .last_video_stats_at
                     .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
                 if changed || periodic {
+                    let mut info = raw_info;
+                    if info.reason == Some("bwe_down") {
+                        if let Some(drop_reason) = self.bwe.last_drop_reason() {
+                            info.reason = Some(drop_reason);
+                        }
+                    }
                     let (
                         tx_packets,
                         tx_frames,
@@ -1915,7 +1936,7 @@ impl Worker {
                         rtcp_pli,
                         rtcp_jitter,
                     });
-                    self.last_video_source_reported = Some((active_gen, info));
+                    self.last_video_source_reported = Some((active_gen, raw_info));
                     self.last_video_stats_at = Some(now);
                 }
             }

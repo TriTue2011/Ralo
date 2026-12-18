@@ -10,6 +10,20 @@ pub(super) struct Entry { pub(super) row:Option<Value>,pub(super) at:Instant }
 pub(super) struct ProfileCache { pub(super) entries:HashMap<String,Entry>,pub(super) next:Option<Instant> }
 
 pub(super) fn valid_id(id:&str)->bool { !id.trim().is_empty() && id.len()<=128 && !id.chars().any(char::is_control) }
+pub(crate) fn attach_name_aliases(row: &mut Value, value: &Value, primary: &str) {
+    let Some(obj) = row.as_object_mut() else { return; };
+    for (field, keys) in [
+        ("displayName", &["displayName", "display_name", "dpn"][..]),
+        ("dName", &["dName"][..]),
+        ("zaloName", &["zaloName", "zalo_name"][..]),
+    ] {
+        let cleaned: String = first(value, keys).chars().filter(|c| !c.is_control()).take(256).collect();
+        if !cleaned.is_empty() && cleaned != primary {
+            obj.insert(field.to_owned(), json!(cleaned));
+        }
+    }
+}
+
 pub(super) fn profile(value:&Value,fallback:&str)->Option<Value> {
     let orig = value;
     let value=if value["profile"].is_object(){&value["profile"]}else{value};
@@ -28,6 +42,7 @@ pub(super) fn profile(value:&Value,fallback:&str)->Option<Value> {
     let name:String=first(value,&["displayName","dName","dpn","zaloName","name","display_name","zalo_name"]).chars().filter(|c|!c.is_control()).take(256).collect();
     let avatar:String=first(value,&["avatar","avt","fullAvt","avatarUrl"]).chars().filter(|c|!c.is_control()).take(4096).collect();
     let mut row = json!({"id":id,"name":name,"avatar":avatar});
+    attach_name_aliases(&mut row, value, &name);
     let meta = super::classify_contact_meta(orig, false, false);
     meta.attach_to_value(&mut row);
     Some(row)

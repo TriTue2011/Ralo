@@ -2326,6 +2326,11 @@ async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stat
                 level: 1,
                 restarts: 2,
                 pli_restarts: 1,
+                reason: None,
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             },
             tx_packets: 192,
             tx_frames: 1,
@@ -2342,9 +2347,56 @@ async fn video_source_event_records_calltrace_with_mode_resolution_and_rtcp_stat
     let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
     assert!(
         log.contains(
-            "stage=video_source mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420 level=1 restarts=2 pli_restarts=1"
+            "stage=video_source mode=passthrough w=1920 h=1080 fps=25 kbps=3400 video_tx=192 video_frames_tx=1 video_keyframes_tx=1 rtcp_blocks=2 rtcp_loss=5 rtcp_nack=3 rtcp_pli=1 rtcp_jitter=420 level=1 restarts=2 pli_restarts=1 tier=720p reason=-"
         ),
         "missing expected calltrace line in:\n{log}"
+    );
+    service.shutdown();
+}
+
+#[tokio::test]
+async fn video_source_event_records_target_tier_separately_from_applied_tier() {
+    let (service, media, _wire, root, _server) = setup(0, 0, false, true).await;
+    let id: u32 = 976;
+    service.handle_batch(&event("request", id));
+    service.answer(Some(id)).await.unwrap();
+
+    media.emit(
+        id,
+        MediaEvent::VideoSource {
+            info: super::super::VideoSourceInfo {
+                passthrough: false,
+                width: 1280,
+                height: 720,
+                fps: 24,
+                kbps: Some(1500),
+                level: 16,
+                restarts: 0,
+                pli_restarts: 0,
+                reason: Some("bwe_down"),
+                target_level: Some(9),
+                target_kbps: Some(800),
+                target_fps: Some(24),
+                target_tier: Some("540p"),
+            },
+            tx_packets: 120,
+            tx_frames: 24,
+            tx_keyframes: 1,
+            rtcp_blocks: 1,
+            rtcp_loss: 0,
+            rtcp_nack: 0,
+            rtcp_pli: 0,
+            rtcp_jitter: 15,
+        },
+    );
+    flush().await;
+
+    let log = std::fs::read_to_string(root.0.join(format!("calltrace/{id}.log"))).unwrap();
+    assert!(
+        log.contains(
+            "stage=video_source mode=transcode w=1280 h=720 fps=24 kbps=1500 video_tx=120 video_frames_tx=24 video_keyframes_tx=1 rtcp_blocks=1 rtcp_loss=0 rtcp_nack=0 rtcp_pli=0 rtcp_jitter=15 level=16 restarts=0 pli_restarts=0 tier=720p reason=bwe_down target_tier=540p target_kbps=800 target_fps=24 target_level=9"
+        ),
+        "missing expected target/applied video_source calltrace line in:\n{log}"
     );
     service.shutdown();
 }

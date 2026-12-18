@@ -144,7 +144,7 @@ pub(crate) fn translate_body(
                 )?;
             }
         }
-        "send_typing_event" | "undo_message" | "undo" | "send_sticker" => {
+        "send_typing_event" | "undo_message" | "undo" | "send_sticker" | "send_location" => {
             if let Some(kind) = infer_thread_kind(body, None, false, false) {
                 translate_single_keys(&ctx, body, &["thread_id"], kind, TokenOpts::default())?;
             }
@@ -221,7 +221,7 @@ pub(crate) fn translate_body(
             translate_list_keys(
                 &ctx,
                 body,
-                &["user_id"],
+                &["user_id", "ids", "uid"],
                 IdKind::User,
                 TokenOpts {
                     strip_zero_suffix: true,

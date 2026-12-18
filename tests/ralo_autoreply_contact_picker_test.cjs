@@ -546,6 +546,7 @@ describe("window.RaloAiAutoReply — Unit tests cho helper chọn danh bạ & nh
     assert.equal(fromLabel.bat, true);
     assert.equal(fromLabel.che_do, "goi_y");
     assert.equal(fromLabel.ai_source_id, "gemini");
+    assert.equal(fromLabel.dung_kb, false);
     assert.equal(fromLabel.dung_cong_cu, true);
     assert.deepEqual(toHost(fromLabel.data_scope), ["cat_1"]);
     assert.deepEqual(toHost(fromLabel.mcp_server_ids), ["mcp_1"]);
@@ -554,6 +555,8 @@ describe("window.RaloAiAutoReply — Unit tests cho helper chọn danh bạ & nh
     assert.equal(fromTen.id, "u_2");
     assert.equal(fromTen.label, "Chị Bình");
     assert.equal(fromTen.bat, false);
+    assert.equal(fromTen.dung_kb, true);
+    assert.equal(fromTen.dung_cong_cu, false);
 
     const fromName = normalizeSpecificRule({ id: "u_3", name: "Anh Cường", enabled: true });
     assert.equal(fromName.id, "u_3");
@@ -736,6 +739,7 @@ describe("UI chọn danh bạ cho nguoi_cu_the", () => {
       che_do: "goi_y",
       ai_source_id: "gemini",
       chi_noi_dung: false,
+      dung_kb: true,
       dung_cong_cu: false,
       data_scope: [],
       mcp_server_ids: [],
