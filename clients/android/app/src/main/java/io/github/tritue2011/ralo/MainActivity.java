@@ -101,34 +101,6 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
 
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(Color.parseColor("#0F172A"));
-        int padH = dp(12);
-        int padV = dp(6);
-        topBar.setPadding(padH, padV, padH, padV);
-
-        TextView titleView = new TextView(this);
-        titleView.setText(R.string.app_name);
-        titleView.setTextColor(Color.parseColor("#F8FAFC"));
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f
-        );
-        titleView.setLayoutParams(titleParams);
-
-        Button changeServerBtn = new Button(this);
-        changeServerBtn.setText(R.string.change_server);
-        changeServerBtn.setAllCaps(false);
-        changeServerBtn.setTextColor(Color.parseColor("#E2E8F0"));
-        changeServerBtn.setBackgroundColor(Color.parseColor("#1E293B"));
-        changeServerBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        changeServerBtn.setOnClickListener(v -> showSetupOverlay(savedServerUrl, null));
-
-        topBar.addView(titleView);
-        topBar.addView(changeServerBtn);
 
         webView = new WebView(this);
         LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(
@@ -136,7 +108,7 @@ public class MainActivity extends AppCompatActivity {
         );
         webView.setLayoutParams(webParams);
 
-        mainContainer.addView(topBar);
+        // 18/12 chủ máy: «không đẹp và tối ưu như Zalo» ⇒ bỏ thanh «Ralo / Đổi máy chủ» chiếm chỗ; đổi máy chủ qua nút Quay lại ở màn đầu.
         mainContainer.addView(webView);
 
         setupOverlay = new ScrollView(this);
@@ -267,6 +239,8 @@ public class MainActivity extends AppCompatActivity {
         settings.setDomStorageEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        // Cỡ chữ hệ thống lớn làm WebView phóng to cả giao diện (chữ, ảnh đại diện, hàng chat) ⇒ giữ 100% như app Zalo.
+        settings.setTextZoom(100);
 
         String baseUa = settings.getUserAgentString();
         settings.setUserAgentString((baseUa != null ? baseUa : "") + USER_AGENT_SUFFIX);
@@ -333,8 +307,17 @@ public class MainActivity extends AppCompatActivity {
                 } else if (webView.canGoBack()) {
                     webView.goBack();
                 } else {
-                    setEnabled(false);
-                    getOnBackPressedDispatcher().onBackPressed();
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setItems(new CharSequence[]{"Thoát Ralo", getString(R.string.change_server)}, (d, which) -> {
+                                if (which == 0) {
+                                    setEnabled(false);
+                                    getOnBackPressedDispatcher().onBackPressed();
+                                    setEnabled(true);
+                                } else {
+                                    showSetupOverlay(savedServerUrl, null);
+                                }
+                            })
+                            .show();
                 }
             }
         });
