@@ -5900,3 +5900,12 @@ html:root[data-umeta="1"] .bub.bub-media > .bt .msg-ttl.msg-ttl:not(.is-expiring
 .wp-box { padding-top: 0; padding-bottom: 0; }
 .wp-box > .wp-head { position: sticky; top: 0; z-index: 3; background: inherit; padding-top: 1.25rem; }
 .wp-box > .wp-foot { position: sticky; bottom: 0; z-index: 3; background: inherit; display: grid; gap: .45rem; padding-top: .4rem; padding-bottom: 1.25rem; box-shadow: 0 -.5rem .75rem -.6rem rgba(0,0,0,.35); }
+
+/* Chế độ RaloClient: ẩn AI, dịch vụ hội thoại, menu tính năng và bộ chọn chế độ Web/PC/Điện thoại */
+html[data-ralo-client="1"] #btn-ai-assist,
+html[data-ralo-client="1"] #btn-thread-svc,
+html[data-ralo-client="1"] #btn-features,
+html[data-ralo-client="1"] .qrkind,
+html[data-ralo-client="1"] .qr-acc-mode,
+html[data-ralo-client="1"] #qr-add-picker,
+html[data-ralo-client="1"] .qr-add-picker { display: none !important; }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ralo</string>
+    <string name="setup_title">Kết nối máy chủ Ralo</string>
+    <string name="setup_hint">https://ralo.example.com</string>
+    <string name="setup_connect">Kết nối</string>
+    <string name="change_server">Đổi máy chủ</string>
+    <string name="setup_warning">Lưu ý: Kết nối http:// trong mạng LAN không được mã hóa, và trình duyệt WebView chặn micro/camera (getUserMedia) trên địa chỉ không dùng https:// (trừ localhost). Hãy dùng https:// nếu cần gọi thoại/video.</string>
+    <string name="call_service_channel_name">Cuộc gọi Ralo</string>
+    <string name="call_service_title">Ralo đang giữ cuộc gọi</string>
+    <string name="call_service_text">Giữ kết nối âm thanh và cuộc gọi khi chạy nền.</string>
+</resources>

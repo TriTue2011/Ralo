@@ -33,7 +33,7 @@ const DEFAULT_CODEC: &str =
 const VIEWER_KEY_TTL: Duration = Duration::from_secs(900);
 
 static NATIVE_CALL_ID: AtomicU32 = AtomicU32::new(0);
-/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|host`; vài tài khoản × vài host).
+/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|session_fp|host`; vài tài khoản × vài host).
 const VIEWER_CACHE_MAX: usize = 128;
 static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<Value>>> =
     LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_KEY_TTL)));
@@ -1541,6 +1541,15 @@ async fn sync_profiles(receive: &Receive, body: &Value) -> Result<Value, Respons
     Ok(data)
 }
 
+fn viewer_cache_key(receive: &Receive) -> String {
+    format!(
+        "{}|{}|{}|{AUTH_HOST}",
+        receive.chat.own(),
+        receive.chat.device(),
+        receive.chat.session_fingerprint(),
+    )
+}
+
 async fn get_viewer_key(
     receive: &Receive,
     body: &Value,
@@ -1553,7 +1562,7 @@ async fn get_viewer_key(
     };
     // PC gọi viewer key trên authDomain (https://wpa.zalo.me), params rỗng — không tra
     // service map zcloud/zfamily và không thêm imei (K7, P1-11a).
-    let cache_key = format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device());
+    let cache_key = viewer_cache_key(receive);
     if !force_refresh {
         let cached = cache.lock().unwrap().get_cloned(&cache_key);
         if let Some(cached) = cached {
@@ -1952,17 +1961,17 @@ mod viewer_cache_tests {
         // Dùng uid riêng để không đụng test khác chạy song song với cache tĩnh dùng chung.
         for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
             let mut guard = cache.lock().unwrap();
-            guard.insert("vc-u1|dev|host".to_owned(), json!({"k": 1}));
-            guard.insert("vc-u1|dev2|host".to_owned(), json!({"k": 2}));
-            guard.insert("vc-u10|dev|host".to_owned(), json!({"k": 3}));
+            guard.insert("vc-u1|dev|fp1|host".to_owned(), json!({"k": 1}));
+            guard.insert("vc-u1|dev2|fp2|host".to_owned(), json!({"k": 2}));
+            guard.insert("vc-u10|dev|fp3|host".to_owned(), json!({"k": 3}));
         }
         clear_viewer_cache_for_uid("vc-u1");
         for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
             let mut guard = cache.lock().unwrap();
-            assert!(guard.get_cloned("vc-u1|dev|host").is_none());
-            assert!(guard.get_cloned("vc-u1|dev2|host").is_none());
-            assert_eq!(guard.get_cloned("vc-u10|dev|host"), Some(json!({"k": 3})));
-            guard.remove("vc-u10|dev|host");
+            assert!(guard.get_cloned("vc-u1|dev|fp1|host").is_none());
+            assert!(guard.get_cloned("vc-u1|dev2|fp2|host").is_none());
+            assert_eq!(guard.get_cloned("vc-u10|dev|fp3|host"), Some(json!({"k": 3})));
+            guard.remove("vc-u10|dev|fp3|host");
         }
     }
 }

@@ -534,7 +534,7 @@ impl MediaTransport for UdpMedia {
             bind_error:None,
             per_relay:families.iter().map(|&family|RelayStats {family,..Default::default()}).collect(),
             jitter_target_ms:20,
-            bwe_kbps:300,
+            bwe_kbps:bwe::DEFAULT_INITIAL_BWE_KBPS,
             ..Default::default()
         };
         let shared=Arc::new(Shared {stop:AtomicBool::new(false),init:AtomicBool::new(false),hold:AtomicBool::new(options.hold_media),answered:AtomicBool::new(false),flush:AtomicBool::new(false),video_active:AtomicBool::new(false),

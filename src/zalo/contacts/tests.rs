@@ -365,3 +365,83 @@ fn contact_book_add_group_and_name_work_before_ready_while_group_ids_stays_none(
     assert_eq!(book.name("group", "90001").as_deref(), Some("Nhóm Dự Án"));
     assert!(book.group_ids().is_none());
 }
+
+#[test]
+fn contact_book_clear_resets_session_data_and_preserves_hooks() {
+    let book = ContactBook::default();
+    let ensure_hits = Arc::new(AtomicUsize::new(0));
+    let ensure_hits_hook = Arc::clone(&ensure_hits);
+    book.set_ensurer(Arc::new(move |_| {
+        ensure_hits_hook.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let fix = crate::test_support::Fixture::new();
+    let id_map = Arc::new(crate::mobile::id_map::IdMapStore::open(&fix.0));
+    id_map
+        .upsert_manual(
+            crate::mobile::id_map::IdKind::User,
+            "5000000001",
+            "2002",
+            None,
+            1_700_000_000.0,
+        )
+        .unwrap();
+    book.set_id_map(id_map);
+    book.set_own_mobile_uid("1001");
+    book.set_send2me_id("s2m_a");
+    book.update_contacts(&json!({
+        "friends": {
+            "rows": [
+                {
+                    "id": "f1",
+                    "name": "Bạn Một",
+                    "avatar": "https://example.invalid/f1.png"
+                }
+            ]
+        },
+        "groups": {
+            "rows": [
+                {
+                    "id": "g1",
+                    "name": "Nhóm Một"
+                }
+            ]
+        }
+    }));
+    book.remember_profile("u99", "Secret Name");
+    book.remember_meta("oa1", ContactMeta::oa());
+
+    assert!(book.ready());
+    assert!(book.synced_at() > 0.0);
+    assert!(book.friend_ids().is_some_and(|s| s.contains("f1")));
+    assert!(book.group_ids().is_some_and(|s| s.contains("g1")));
+    assert_eq!(book.name("user", "f1").as_deref(), Some("Bạn Một"));
+    assert_eq!(book.name("group", "g1").as_deref(), Some("Nhóm Một"));
+    assert_eq!(book.name("user", "u99").as_deref(), Some("Secret Name"));
+    assert_eq!(
+        book.avatar("f1").as_deref(),
+        Some("https://example.invalid/f1.png")
+    );
+    assert_eq!(book.meta("oa1"), Some(ContactMeta::oa()));
+    assert_eq!(book.send2me_id(), "s2m_a");
+    assert_eq!(book.canonicalize_user_id("1001", "own_a"), "own_a");
+    assert_eq!(book.canonicalize_user_id("2002", "own_a"), "5000000001");
+
+    book.clear();
+
+    assert!(!book.ready());
+    assert_eq!(book.synced_at(), 0.0);
+    assert!(book.send2me_id().is_empty());
+    assert!(book.friend_ids().is_none());
+    assert!(book.group_ids().is_none());
+    assert!(book.name("user", "f1").is_none());
+    assert!(book.name("group", "g1").is_none());
+    assert!(book.name("user", "u99").is_none());
+    assert!(book.avatar("f1").is_none());
+    assert!(book.meta("oa1").is_none());
+    assert_eq!(book.canonicalize_user_id("1001", "own_b"), "1001");
+    assert_eq!(book.canonicalize_user_id("2002", "own_b"), "5000000001");
+
+    book.ensure_profiles(&["x".to_owned()]);
+    assert_eq!(ensure_hits.load(Ordering::Relaxed), 1);
+}

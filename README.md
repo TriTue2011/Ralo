@@ -177,7 +177,12 @@ Các kịch bản hộp đen `tests/contract/thu_*.sh` mặc định chạy Dock
 | `ZRS_TEST_URL` | `http://127.0.0.1:$ZRS_TEST_PORT` | URL cơ sở truyền cho script kiểm hợp đồng |
 | `ZRS_TEST_UDP_PORT` | `14200` / `14201` | Cổng UDP thử nghiệm cho `thu_m4b.sh` và `thu_m5.sh` |
 
+## Ralo Client
+
+Ứng dụng máy khách thuần kết nối tới máy chủ Ralo từ xa cho macOS, Windows và Android (chỉ dùng mic, loa và camera cục bộ của máy khách). Xem thiết kế, đối chiếu luồng media và hướng dẫn dựng tại [`docs/RALO-CLIENT.md`](docs/RALO-CLIENT.md) và mã nguồn tại [`clients/`](clients/).
+
 ## Tài liệu
 
 - [Hợp đồng HTTP và biến môi trường](docs/HOP-DONG.md)
 - [Bản đồ giao thức](docs/BAN-DO-GIAO-THUC.md)
+- [Ralo Client (thiết kế và hướng dẫn dựng)](docs/RALO-CLIENT.md)

@@ -2345,6 +2345,7 @@ impl MobileRuntime {
             core.file.session = None;
             if let Some(uid) = old_uid {
                 cloud_sync::clear_cloud_viewer_cache_for_uid(&uid.to_string());
+                chat::clear_chat_theme_catalog_cache_for_uid(uid);
             }
             if !core.mobile_uid_pinned {
                 core.expected_mobile_uid = None;
@@ -2355,6 +2356,9 @@ impl MobileRuntime {
             let old_calls = self.inner.call_service.lock().unwrap().take();
             *self.inner.file_inbox.lock().unwrap() = None;
             self.inner.contacts_cache.clear();
+            self.inner.contact_book.clear();
+            *self.inner.captcha_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.inner.last_service_map_attempt_ms.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             self.inner.reconnect_supervisor.lock().unwrap().trip("logged_out");
             if let Some(h) = self.inner.reconnect_task.lock().unwrap().take() {
                 h.abort();
@@ -3339,6 +3343,7 @@ impl MobileRuntime {
                     } else if session.uid > 0 {
                         core.expected_mobile_uid = Some(session.uid);
                     }
+                    let prev_uid = core.file.session.as_ref().map(|s| s.uid);
                     core.session_gen = core.session_gen.wrapping_add(1);
                     core.file.device = Some(device);
                     core.file.session = Some(session.clone());
@@ -3352,6 +3357,12 @@ impl MobileRuntime {
                     core.notifications.clear();
                     self.inner.chat_valid.store(true, std::sync::atomic::Ordering::Release);
                     *self.inner.file_inbox.lock().unwrap() = None;
+                    if prev_uid.is_some_and(|u| u != session.uid) {
+                        self.inner.contacts_cache.clear();
+                        self.inner.contact_book.clear();
+                    }
+                    *self.inner.captcha_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *self.inner.last_service_map_attempt_ms.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                     if session.uid > 0 {
                         self.inner.contact_book.set_own_mobile_uid(&session.uid.to_string());
                     }
@@ -4997,6 +5008,128 @@ mod tests {
         assert_eq!(snap_b.len(), 1);
         assert_eq!(snap_b[0]["fid"], 9002);
         assert_eq!(snap_b[0]["body"], "for_B_only");
+    }
+
+    #[tokio::test]
+    async fn logout_clears_contact_book_and_session_caches_across_sessions_a_to_b() {
+        let root = Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let rt = MobileRuntime::new(
+            root.0.clone(),
+            root.0.join("proxy.json"),
+            events,
+            None,
+        );
+
+        let dev_a = MobileDeviceIdentity::generate_new().unwrap();
+        let mut sess_a = test_session(100_000_001, &dev_a.zcid);
+        sess_a.send_to_me_id = 100_000_901;
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_a,
+            &LoginOutcome::Authenticated { session: sess_a },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let book = rt.contact_book();
+        book.update_contacts(&json!({
+            "friends": {
+                "rows": [
+                    {
+                        "id": "f_a1",
+                        "name": "Bạn A",
+                        "avatar": "https://example.invalid/a.png"
+                    }
+                ]
+            },
+            "groups": {
+                "rows": [
+                    {
+                        "id": "g_a1",
+                        "name": "Nhóm A"
+                    }
+                ]
+            }
+        }));
+        book.remember_profile("u_a99", "Hồ sơ bí mật A");
+        book.remember_meta("oa_a1", crate::zalo::contacts::ContactMeta::oa());
+        *rt.inner.captcha_pending.lock().unwrap() = Some(CaptchaPending {
+            challenge: login::CaptchaChallenge {
+                url: "https://captcha.example.invalid/verify".into(),
+                session_token: "cap_tok_a".into(),
+            },
+            cookies: vec![("c".into(), "v".into())],
+            created_at: crate::auth::now(),
+        });
+        *rt.inner.last_service_map_attempt_ms.lock().unwrap() = 1_700_000_000_000;
+
+        assert!(book.ready());
+        assert_eq!(book.send2me_id(), "100000901");
+        assert!(book.friend_ids().is_some_and(|s| s.contains("f_a1")));
+        assert!(book.group_ids().is_some_and(|s| s.contains("g_a1")));
+        assert_eq!(book.name("user", "f_a1").as_deref(), Some("Bạn A"));
+        assert_eq!(book.name("group", "g_a1").as_deref(), Some("Nhóm A"));
+        assert_eq!(book.name("user", "u_a99").as_deref(), Some("Hồ sơ bí mật A"));
+        assert_eq!(
+            book.avatar("f_a1").as_deref(),
+            Some("https://example.invalid/a.png")
+        );
+        assert_eq!(
+            book.meta("oa_a1"),
+            Some(crate::zalo::contacts::ContactMeta::oa())
+        );
+        assert!(rt.captcha_pending().is_some());
+        assert_eq!(
+            *rt.inner.last_service_map_attempt_ms.lock().unwrap(),
+            1_700_000_000_000
+        );
+
+        rt.logout().await.unwrap();
+
+        assert!(!book.ready());
+        assert!(book.friend_ids().is_none());
+        assert!(book.group_ids().is_none());
+        assert!(book.name("user", "f_a1").is_none());
+        assert!(book.name("group", "g_a1").is_none());
+        assert!(book.name("user", "u_a99").is_none());
+        assert!(book.avatar("f_a1").is_none());
+        assert!(book.meta("oa_a1").is_none());
+        assert!(book.send2me_id().is_empty());
+        assert!(rt.captcha_pending().is_none());
+        assert_eq!(*rt.inner.last_service_map_attempt_ms.lock().unwrap(), 0);
+
+        let dev_b = MobileDeviceIdentity::generate_new().unwrap();
+        let mut sess_b = test_session(200_000_002, &dev_b.zcid);
+        sess_b.send_to_me_id = 200_000_902;
+        rt.persist_login_step(
+            rt.current_gen(),
+            dev_b,
+            &LoginOutcome::Authenticated { session: sess_b },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(book.send2me_id(), "200000902");
+        assert!(!book.ready());
+        assert!(book.friend_ids().is_none());
+        assert!(book.group_ids().is_none());
+        assert!(book.name("user", "f_a1").is_none());
+        assert!(book.name("group", "g_a1").is_none());
+        assert!(book.name("user", "u_a99").is_none());
+        assert!(book.avatar("f_a1").is_none());
+        assert!(book.meta("oa_a1").is_none());
+        assert!(book.meta("100000901").is_none());
+        assert_eq!(
+            book.canonicalize_user_id("100000001", "200000002"),
+            "100000001"
+        );
+        assert!(rt.captcha_pending().is_none());
+        assert_eq!(*rt.inner.last_service_map_attempt_ms.lock().unwrap(), 0);
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ struct ViewerKeyPair {
     enk: Option<String>,
 }
 
-/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|host`; vài tài khoản × vài host).
+/// Trần số khoá viewer-key đệm mỗi loại (khoá = `uid|device|session_fp|host`; vài tài khoản × vài host).
 const VIEWER_CACHE_MAX: usize = 128;
 static ZCLOUD_VIEWER_CACHE: LazyLock<Mutex<BoundedCache<ViewerKeyPair>>> =
     LazyLock::new(|| Mutex::new(BoundedCache::new(VIEWER_CACHE_MAX, VIEWER_CACHE_TTL)));
@@ -348,7 +348,12 @@ fn viewer_cache(is_family: bool) -> &'static Mutex<BoundedCache<ViewerKeyPair>> 
 }
 
 fn viewer_cache_key(receive: &Receive) -> String {
-    format!("{}|{}|{AUTH_HOST}", receive.chat.own(), receive.chat.device())
+    format!(
+        "{}|{}|{}|{AUTH_HOST}",
+        receive.chat.own(),
+        receive.chat.device(),
+        receive.chat.session_fingerprint(),
+    )
 }
 
 fn invalidate_viewer_cache(receive: &Receive, is_family: bool) {
@@ -669,15 +674,17 @@ mod viewer_cache_tests {
         // Dùng uid riêng để không đụng test khác chạy song song với cache tĩnh dùng chung.
         for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
             let mut guard = cache.lock().unwrap();
-            guard.insert("vm-u1|dev|host".to_owned(), pair("a"));
-            guard.insert("vm-u10|dev|host".to_owned(), pair("b"));
+            guard.insert("vm-u1|dev|fp1|host".to_owned(), pair("a"));
+            guard.insert("vm-u1|dev|fp2|host".to_owned(), pair("a2"));
+            guard.insert("vm-u10|dev|fp3|host".to_owned(), pair("b"));
         }
         clear_viewer_cache_for_uid("vm-u1");
         for cache in [&*ZCLOUD_VIEWER_CACHE, &*ZFAMILY_VIEWER_CACHE] {
             let mut guard = cache.lock().unwrap();
-            assert!(guard.get_cloned("vm-u1|dev|host").is_none());
-            assert_eq!(guard.get_cloned("vm-u10|dev|host").map(|p| p.viewer_key), Some("b".to_owned()));
-            guard.remove("vm-u10|dev|host");
+            assert!(guard.get_cloned("vm-u1|dev|fp1|host").is_none());
+            assert!(guard.get_cloned("vm-u1|dev|fp2|host").is_none());
+            assert_eq!(guard.get_cloned("vm-u10|dev|fp3|host").map(|p| p.viewer_key), Some("b".to_owned()));
+            guard.remove("vm-u10|dev|fp3|host");
         }
     }
 }

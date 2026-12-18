@@ -1,0 +1,47 @@
+name: Client
+
+# Dựng ứng dụng khách Ralo: Windows (.exe) và Android (.apk). macOS client dựng bằng macos.yml (cùng nhị phân, cờ --client).
+on:
+  workflow_dispatch:
+  push:
+    branches: [client-build]
+    paths: ['clients/**', '.github/workflows/client.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dựng ralo-client-win
+        working-directory: clients/windows
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ralo-client-windows
+          path: clients/windows/target/release/ralo-client-win.exe
+          retention-days: 14
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Dựng APK (ký bằng khoá debug để cài thử; bản phát hành cần khoá riêng)
+        working-directory: clients/android
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ralo-client-android
+          path: clients/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14

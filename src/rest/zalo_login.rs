@@ -1033,7 +1033,7 @@ impl AccountRuntime {
         if !crate::accounts::valid_uid(&uid_text) {
             return Err("uid_khong_hop_le");
         }
-        let (client_name, old_receive) = {
+        let (client_name, old_receive, old_uid) = {
             let mut state = self.state.lock().unwrap();
             self.store.save(&session).map_err(|_| "khong_luu_duoc_phien_zalo")?;
             if let Some(monitor) = state.monitor.take() {
@@ -1043,6 +1043,7 @@ impl AccountRuntime {
             if let Some(receive) = &old_receive {
                 receive.stop();
             }
+            let old_uid = state.session.as_ref().map(|s| s.uid_text());
             state.client = session.client().unwrap_or_else(|| ClientKind::from_identity(protocol));
             state.identity = protocol;
             state.session = Some(session);
@@ -1055,13 +1056,17 @@ impl AccountRuntime {
             state.session_end_reason = "";
             state.mode_mismatch_notice = None;
             state.keepalive_state = "unknown";
-            (state.client.name(), old_receive)
+            (state.client.name(), old_receive, old_uid)
         };
         if let Some(old_recv) = old_receive {
             self.stop_autoreply_worker_if(AutoreplyWorkerKey::Pc(
                 Arc::as_ptr(&old_recv) as usize,
             ));
         }
+        if let Some(prev_uid) = old_uid.filter(|u| !u.is_empty() && u != &uid_text) {
+            super::svc::clear_viewer_caches_for_uid(&prev_uid);
+        }
+        super::svc::clear_viewer_caches_for_uid(&uid_text);
         self.mobile.set_account_uid_hint(Some(uid_text));
         self.feed_cache.clear();
         self.health.record("login", client_name);

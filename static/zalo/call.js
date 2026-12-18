@@ -28,6 +28,12 @@
 
   const FFMPEG_MISSING_MSG = "Thiếu ffmpeg — không gửi/nhận được hình";
   const VUP_CAM_STORAGE_KEY = "zalo-vup-cam";
+  const isRaloClient = () => {
+    try {
+      const ua = (typeof navigator !== "undefined" && typeof navigator.userAgent === "string") ? navigator.userAgent : "";
+      return /(?:^|\s)RaloClient\/[A-Za-z0-9._-]+(?:\s|$)/.test(ua);
+    } catch (_) { return false; }
+  };
   function readAccountParam() {
     const search = (typeof location !== "undefined" && typeof location.search === "string" && location.search)
       ? location.search
@@ -326,6 +332,10 @@
   }
   let haDevInFlight = null;
   async function loadHaDevices() {
+    if (isRaloClient()) {
+      S.cm.haDev = { mic: [], speaker: [], camera: [] };
+      return S.cm.haDev;
+    }
     if (S.cm.haDev) return S.cm.haDev;
     if (haDevInFlight) return haDevInFlight;
     haDevInFlight = (async () => {
@@ -618,7 +628,9 @@
     S.cm.busy = target; renderPanel();
     try {
       const endpoint = target === "video" ? "/api/call/video" : "/api/call/media";
-      const r = await api(endpoint, "POST", { call_id: a.call_id, action: turnOn ? "start" : "stop", target });
+      const body = { call_id: a.call_id, action: turnOn ? "start" : "stop", target };
+      if (isRaloClient() && target === "video" && turnOn) body.camera_url = "browser";
+      const r = await api(endpoint, "POST", body);
       if (S.cm.id !== cid) return;
       if (r.error || r.ok === false) toast((turnOn ? "Không bật được " : "Không tắt được ") + ({ mic: "mic", speaker: "loa", video: "camera" })[target] + ": " + mediaErr(r.error), 6000);
       S.cm.busy = ""; if (!r.error && r.ok !== false) applyCm(r); else { renderPanel(); refreshMedia(); }
@@ -726,6 +738,7 @@
     if (typeof resolve === "function") resolve(val);
   }
   function shouldSkipVupCamPicker() {
+    if (isRaloClient()) return false;
     return !!(
       S.cm.initialAuto
       && S.cm.standbyCamera === true
@@ -742,32 +755,34 @@
     return {};
   }
   async function pickVupCamera(isAccept) {
-    if (!S.cm.haDev) await loadHaDevices();
+    const clientOnly = isRaloClient();
+    if (!clientOnly && !S.cm.haDev) await loadHaDevices();
     closeVupCamDialog(null);
     return new Promise((resolve) => {
       vupCamDlgResolve = resolve;
       const saved = readSavedVupCam();
       const curCam = (S.cm.src && S.cm.src.camera && S.cm.src.camera.mode !== "auto") ? S.cm.src.camera : null;
       const initChoice = saved || curCam || { mode: "browser", value: "", deviceId: "", label: "" };
-      const haCams = (S.cm.haDev && Array.isArray(S.cm.haDev.camera)) ? S.cm.haDev.camera : [];
+      const haCams = (!clientOnly && S.cm.haDev && Array.isArray(S.cm.haDev.camera)) ? S.cm.haDev.camera : [];
       const devCams = (S.cm.devs && Array.isArray(S.cm.devs.cam)) ? S.cm.devs.cam : [];
-      const opts = [
-        { key: "auto", choice: { mode: "auto", value: "", deviceId: "", label: "" }, text: "Tự động (HA)" },
-        { key: "browser", choice: { mode: "browser", value: "", deviceId: "", label: "" }, text: "Thiết bị này (camera máy đang mở WebUI)" },
-      ];
+      const opts = [];
+      if (!clientOnly) opts.push({ key: "auto", choice: { mode: "auto", value: "", deviceId: "", label: "" }, text: "Tự động (HA)" });
+      opts.push({ key: "browser", choice: { mode: "browser", value: "", deviceId: "", label: "" }, text: "Thiết bị này (camera máy đang mở WebUI)" });
       for (const d of devCams) {
         const dId = String((d && (d.id || d.deviceId)) || "");
         const dLbl = String((d && (d.label || d.name)) || dId || "Camera");
         if (!dId) continue;
         opts.push({ key: "dev:" + dId, choice: { mode: "browser", value: "", deviceId: dId, label: dLbl }, text: "Thiết bị này · " + dLbl });
       }
-      for (const d of haCams) {
-        const hId = String((d && (d.id || d.entity_id || d.value)) || "");
-        const hLbl = String((d && (d.name || d.label)) || hId || "Camera HA");
-        if (!hId) continue;
-        opts.push({ key: "ha:" + hId, choice: { mode: "ha", value: hId, deviceId: "", label: hLbl }, text: "Home Assistant · " + hLbl });
+      if (!clientOnly) {
+        for (const d of haCams) {
+          const hId = String((d && (d.id || d.entity_id || d.value)) || "");
+          const hLbl = String((d && (d.name || d.label)) || hId || "Camera HA");
+          if (!hId) continue;
+          opts.push({ key: "ha:" + hId, choice: { mode: "ha", value: hId, deviceId: "", label: hLbl }, text: "Home Assistant · " + hLbl });
+        }
+        opts.push({ key: "url", choice: { mode: "url", value: initChoice.mode === "url" ? initChoice.value : "", deviceId: "", label: "" }, text: "Nhập URL (RTSP / HTTP)" });
       }
-      opts.push({ key: "url", choice: { mode: "url", value: initChoice.mode === "url" ? initChoice.value : "", deviceId: "", label: "" }, text: "Nhập URL (RTSP / HTTP)" });
       opts.push({ key: "off", choice: { mode: "off", value: "", deviceId: "", label: "" }, text: "Tắt camera (chỉ xem bên kia)" });
 
       const matchKey = () => {
@@ -775,11 +790,11 @@
           const hit = opts.find((o) => o.key === "dev:" + initChoice.deviceId);
           if (hit) return hit.key;
         }
-        if (initChoice.mode === "ha" && initChoice.value) {
+        if (!clientOnly && initChoice.mode === "ha" && initChoice.value) {
           const hit = opts.find((o) => o.key === "ha:" + initChoice.value);
           if (hit) return hit.key;
         }
-        if (["auto", "browser", "url", "off"].includes(initChoice.mode)) return initChoice.mode;
+        if (opts.some((o) => o.key === initChoice.mode)) return initChoice.mode;
         return "browser";
       };
       const initKey = matchKey();
@@ -1081,7 +1096,13 @@
     }
   }
   async function endCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/end", "POST", { call_id: a.call_id }); if (r.error) toast("Lỗi kết thúc cuộc gọi: " + fmtErr(r.error), 5000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
-  async function answerCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/answer", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
+  async function answerCall() {
+    const a = S.call; if (!a) return;
+    const body = isRaloClient()
+      ? { call_id: a.call_id, mic_url: "off", speaker_url: "off", camera_url: (a && a.type === "video") ? "browser" : "off", auto_mic: false, auto_video_on_request: false }
+      : { call_id: a.call_id };
+    try { const r = await api("/api/call/answer", "POST", body); if (r.error || r.ok === false) toast("Không nghe máy được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); }
+  }
   async function rejectCall() { const a = S.call; if (!a) return; try { const r = await api("/api/call/reject", "POST", { call_id: a.call_id }); if (r.error || r.ok === false) toast("Không từ chối được: " + (r.error || r.detail || "không rõ"), 6000); await loadCalls(); } catch (e) { toast("Lỗi mạng khi điều khiển cuộc gọi", 5000); } }
 
   // ---- vẽ ----
@@ -1129,10 +1150,11 @@
   function buildSrcMenu(kind) {
     const meta = SRC_KIND_MAP[kind];
     if (!meta) return null;
+    const clientOnly = isRaloClient();
     const cur = (S.cm.src && S.cm.src[meta.srcKey]) || emptySrcEntry();
-    if (!S.cm.haDev) loadHaDevices();
+    if (!clientOnly && !S.cm.haDev) loadHaDevices();
     const devList = (S.cm.devs && Array.isArray(S.cm.devs[meta.devsKey])) ? S.cm.devs[meta.devsKey] : [];
-    const haList = (S.cm.haDev && Array.isArray(S.cm.haDev[meta.haKey])) ? S.cm.haDev[meta.haKey] : [];
+    const haList = (!clientOnly && S.cm.haDev && Array.isArray(S.cm.haDev[meta.haKey])) ? S.cm.haDev[meta.haKey] : [];
     const makeItem = (text, active, onPick) => h("button", {
       type: "button",
       role: "menuitemradio",
@@ -1145,68 +1167,71 @@
       },
     }, (active ? "✓ " : "") + text);
 
-    const items = [
-      makeItem("Tự động (HA)", cur.mode === "auto", () => selectSource(kind, { mode: "auto", value: "", deviceId: "", label: "" })),
-      makeItem(devList.length ? "Thiết bị này (mặc định)" : "Thiết bị này", cur.mode === "browser" && !cur.deviceId, () => selectSource(kind, { mode: "browser", value: "", deviceId: "", label: "" })),
-    ];
+    const items = [];
+    if (!clientOnly) {
+      items.push(makeItem("Tự động (HA)", cur.mode === "auto", () => selectSource(kind, { mode: "auto", value: "", deviceId: "", label: "" })));
+    }
+    items.push(makeItem(devList.length ? "Thiết bị này (mặc định)" : "Thiết bị này", cur.mode === "browser" && !cur.deviceId, () => selectSource(kind, { mode: "browser", value: "", deviceId: "", label: "" })));
     for (const d of devList) {
       const dId = String((d && (d.id || d.deviceId)) || "");
       const dLbl = String((d && (d.label || d.name)) || dId || "Thiết bị");
       if (!dId) continue;
       items.push(makeItem("Thiết bị này · " + dLbl, cur.mode === "browser" && cur.deviceId === dId, () => selectSource(kind, { mode: "browser", value: "", deviceId: dId, label: dLbl })));
     }
-    if (!S.cm.haDev) {
-      items.push(h("div", { class: "zcall-menu-note" }, "Đang tải thiết bị HA…"));
-    } else if (haList.length) {
-      items.push(h("div", { class: "zcall-menu-sep" }, "Home Assistant"));
-      for (const d of haList) {
-        const hId = String((d && (d.id || d.entity_id || d.value)) || "");
-        const hLbl = String((d && (d.name || d.label)) || hId || "Thiết bị HA");
-        if (!hId) continue;
-        items.push(makeItem("HA · " + hLbl, cur.mode === "ha" && cur.value === hId, () => selectSource(kind, { mode: "ha", value: hId, deviceId: "", label: hLbl })));
+    if (!clientOnly) {
+      if (!S.cm.haDev) {
+        items.push(h("div", { class: "zcall-menu-note" }, "Đang tải thiết bị HA…"));
+      } else if (haList.length) {
+        items.push(h("div", { class: "zcall-menu-sep" }, "Home Assistant"));
+        for (const d of haList) {
+          const hId = String((d && (d.id || d.entity_id || d.value)) || "");
+          const hLbl = String((d && (d.name || d.label)) || hId || "Thiết bị HA");
+          if (!hId) continue;
+          items.push(makeItem("HA · " + hLbl, cur.mode === "ha" && cur.value === hId, () => selectSource(kind, { mode: "ha", value: hId, deviceId: "", label: hLbl })));
+        }
       }
-    }
-    const urlItem = h("button", {
-      type: "button",
-      role: "menuitemradio",
-      class: "zcall-menu-item" + (cur.mode === "url" ? " active" : ""),
-      "aria-checked": cur.mode === "url" ? "true" : "false",
-      onclick: (e) => {
-        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
-        showUrlInputFor = showUrlInputFor === kind ? "" : kind;
-        renderPanel();
-      },
-    }, (cur.mode === "url" ? "✓ " : "") + "Nhập URL" + (cur.mode === "url" && cur.value ? " (" + cur.value + ")" : ""));
-    items.push(urlItem);
+      const urlItem = h("button", {
+        type: "button",
+        role: "menuitemradio",
+        class: "zcall-menu-item" + (cur.mode === "url" ? " active" : ""),
+        "aria-checked": cur.mode === "url" ? "true" : "false",
+        onclick: (e) => {
+          if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          showUrlInputFor = showUrlInputFor === kind ? "" : kind;
+          renderPanel();
+        },
+      }, (cur.mode === "url" ? "✓ " : "") + "Nhập URL" + (cur.mode === "url" && cur.value ? " (" + cur.value + ")" : ""));
+      items.push(urlItem);
 
-    if (showUrlInputFor === kind) {
-      const urlIn = h("input", {
-        type: "text",
-        class: "zcall-url-in",
-        placeholder: kind === "spk" ? "http://… (loa)" : "rtsp:// hoặc http://",
-        value: cur.mode === "url" ? cur.value : "",
-      });
-      const urlErr = h("div", { class: "zcall-url-err" });
-      const applyUrl = () => {
-        const val = String(urlIn.value || "").trim();
-        if (!/^(rtsp|rtsps|http|https):\/\//i.test(val)) {
-          urlErr.textContent = "URL phải bắt đầu bằng rtsp:// hoặc http://";
-          if (typeof urlIn.focus === "function") urlIn.focus();
-          return;
-        }
-        showUrlInputFor = "";
-        selectSource(kind, { mode: "url", value: val, deviceId: "", label: val });
-      };
-      urlIn.addEventListener("keydown", (e) => {
-        if (e && e.key === "Enter") {
-          if (typeof e.preventDefault === "function") e.preventDefault();
-          applyUrl();
-        }
-      });
-      items.push(h("div", {
-        class: "zcall-url-form",
-        onclick: (e) => { if (e && typeof e.stopPropagation === "function") e.stopPropagation(); },
-      }, urlIn, urlErr, h("button", { type: "button", class: "zcall-url-go", onclick: applyUrl }, "Áp dụng")));
+      if (showUrlInputFor === kind) {
+        const urlIn = h("input", {
+          type: "text",
+          class: "zcall-url-in",
+          placeholder: kind === "spk" ? "http://… (loa)" : "rtsp:// hoặc http://",
+          value: cur.mode === "url" ? cur.value : "",
+        });
+        const urlErr = h("div", { class: "zcall-url-err" });
+        const applyUrl = () => {
+          const val = String(urlIn.value || "").trim();
+          if (!/^(rtsp|rtsps|http|https):\/\//i.test(val)) {
+            urlErr.textContent = "URL phải bắt đầu bằng rtsp:// hoặc http://";
+            if (typeof urlIn.focus === "function") urlIn.focus();
+            return;
+          }
+          showUrlInputFor = "";
+          selectSource(kind, { mode: "url", value: val, deviceId: "", label: val });
+        };
+        urlIn.addEventListener("keydown", (e) => {
+          if (e && e.key === "Enter") {
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            applyUrl();
+          }
+        });
+        items.push(h("div", {
+          class: "zcall-url-form",
+          onclick: (e) => { if (e && typeof e.stopPropagation === "function") e.stopPropagation(); },
+        }, urlIn, urlErr, h("button", { type: "button", class: "zcall-url-go", onclick: applyUrl }, "Áp dụng")));
+      }
     }
 
     items.push(makeItem("Tắt", cur.mode === "off", () => selectSource(kind, { mode: "off", value: "", deviceId: "", label: "" })));
@@ -1265,7 +1290,7 @@
             showUrlInputFor = "";
             S.cm.volPop = "";
             S.cm.srcMenu = S.cm.srcMenu === kind ? "" : kind;
-            if (S.cm.srcMenu && !S.cm.haDev) loadHaDevices();
+            if (S.cm.srcMenu && !S.cm.haDev && !isRaloClient()) loadHaDevices();
             renderPanel();
           },
         }, svg("chev_down"));

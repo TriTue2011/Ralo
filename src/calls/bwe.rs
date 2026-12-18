@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PACE_MULTIPLIER: f64 = 2.5;
 pub const MAX_QUEUE_MS: u64 = 2000;
+pub const DEFAULT_INITIAL_BWE_KBPS: u32 = 950;
 
 const MAX_SENT_HISTORY: usize = 1024;
 const SENT_HISTORY_MAX_AGE: Duration = Duration::from_secs(10);
@@ -317,7 +318,7 @@ pub struct GccEstimator {
 impl Default for GccEstimator {
     fn default() -> Self {
         Self {
-            est_kbps: 300.0,
+            est_kbps: f64::from(DEFAULT_INITIAL_BWE_KBPS),
             min_kbps: 30,
             max_kbps: 1500,
             audio_reserve_kbps: 48,
@@ -392,7 +393,7 @@ impl GccEstimator {
                 .last_dec
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250))
             {
-                let factor = (1.0 - 0.5 * loss_ratio).clamp(0.5, 0.92);
+                let factor = (1.0 - 0.65 * loss_ratio).clamp(0.45, 0.90);
                 self.est_kbps = (self.est_kbps * factor).max(f64::from(self.min_kbps));
                 self.last_dec = Some(now);
                 self.last_inc = Some(now);
@@ -412,8 +413,8 @@ impl GccEstimator {
                 .map_or(0.25, |t| now.saturating_duration_since(t).as_secs_f64())
                 .clamp(0.0, 2.0);
             if dt >= 0.25 {
-                self.est_kbps = ((self.est_kbps * 1.15_f64.powf(dt))
-                    .max(self.est_kbps + 35.0 * dt))
+                self.est_kbps = ((self.est_kbps * 1.35_f64.powf(dt))
+                    .max(self.est_kbps + 50.0 * dt))
                 .min(f64::from(self.max_kbps));
                 self.last_inc = Some(now);
             }
@@ -682,10 +683,10 @@ mod tests {
         let mut history = SentPacketHistory::new();
         let t0 = Instant::now();
 
-        assert_eq!(gcc.estimate_kbps(), 300);
+        assert_eq!(gcc.estimate_kbps(), DEFAULT_INITIAL_BWE_KBPS);
         assert!(!gcc.has_feedback());
         assert!(!gcc.is_video_suspended());
-        assert_eq!(gcc.video_target_kbps(), 252);
+        assert_eq!(gcc.video_target_kbps(), DEFAULT_INITIAL_BWE_KBPS - 48u32);
 
         // 1. Drop on high loss (>10%) via RR.
         let rr_loss = RrFeedback {
@@ -700,9 +701,9 @@ mod tests {
         assert!(gcc.has_feedback());
         assert_eq!(gcc.rtt_ms(), Some(40));
         let after_loss = gcc.estimate_kbps();
-        assert!(after_loss < 300);
+        assert!(after_loss < DEFAULT_INITIAL_BWE_KBPS);
 
-        // 2. Drop on overuse via TWCC inter-arrival delay trend (>12ms).
+        // 2. Drop on overuse via TWCC inter-arrival delay trend (>22ms).
         let mut t = t0 + Duration::from_millis(300);
         for step in 0..8u16 {
             let seq = 10 + step;
@@ -843,7 +844,7 @@ mod tests {
                 .collect(),
         };
         gcc.on_twcc(&burst_fb, &history, t);
-        assert!(gcc.estimate_kbps() >= 300);
+        assert!(gcc.estimate_kbps() >= DEFAULT_INITIAL_BWE_KBPS);
 
         // 2. Mild 15ms jitter over 20ms-spaced frames must stay below the 22ms overuse threshold.
         let mut seq = 20u16;
@@ -871,7 +872,48 @@ mod tests {
             };
             gcc.on_twcc(&jitter_fb, &history, t);
         }
-        assert!(gcc.estimate_kbps() >= 300);
+        assert!(gcc.estimate_kbps() >= DEFAULT_INITIAL_BWE_KBPS);
         assert!(!gcc.is_video_suspended());
+    }
+
+    #[test]
+    fn gcc_starts_high_drops_fast_on_loss_and_recovers_multiplicatively() {
+        let mut gcc = GccEstimator::new();
+        let t0 = Instant::now();
+
+        assert_eq!(gcc.estimate_kbps(), DEFAULT_INITIAL_BWE_KBPS);
+        assert_eq!(gcc.video_target_kbps(), 902u32);
+
+        for step in 0..3u64 {
+            let now = t0 + Duration::from_millis(step * 300);
+            gcc.on_rr(
+                &RrFeedback {
+                    fraction_lost: 128,
+                    cum_lost: 10,
+                    jitter: 0,
+                    lsr: 0,
+                    dlsr: 0,
+                    rtt_ms: None,
+                },
+                now,
+            );
+        }
+        assert!(gcc.estimate_kbps() <= 300u32);
+
+        for step in 0..18u64 {
+            let now = t0 + Duration::from_millis(850 + step * 250);
+            gcc.on_rr(
+                &RrFeedback {
+                    fraction_lost: 0,
+                    cum_lost: 10,
+                    jitter: 0,
+                    lsr: 0,
+                    dlsr: 0,
+                    rtt_ms: None,
+                },
+                now,
+            );
+        }
+        assert!(gcc.video_target_kbps() >= 900u32);
     }
 }

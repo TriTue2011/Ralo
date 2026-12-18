@@ -330,7 +330,7 @@ const S = {
   zaloTtlExpiredPolicy: "keep",
   raloKeepByThread: {},
   composerRaloTtl: null, threadZaloTtlMs: 0,
-  desktop: "", desktopDevs: null,
+  desktop: "", desktopDevs: null, client: false,
   send2meId: "", unpinnedLocal: new Set(), mutes: new Map(), syncingCloud: false,
   hiddenPinHash: "", pinSearchVerified: "", hiddenThreads: new Set(), hiddenUnlocked: new Set(),
   accounts: [],
@@ -339,6 +339,20 @@ const S = {
   publicDomain: "",
 };
 const isMacDesktop = () => S.desktop === "macos";
+const isRaloClientUa = () => {
+  try {
+    const ua = (typeof navigator !== "undefined" && typeof navigator.userAgent === "string") ? navigator.userAgent : "";
+    return /(?:^|\s)RaloClient\/[A-Za-z0-9._-]+(?:\s|$)/.test(ua);
+  } catch (_) { return false; }
+};
+const isRaloClient = () => Boolean(S.client || isRaloClientUa());
+const isLocalDeviceOnly = () => isMacDesktop() || isRaloClient();
+const syncRaloClientAttr = () => {
+  if (typeof root !== "undefined" && root && root.dataset) {
+    if (isRaloClient()) root.dataset.raloClient = "1";
+    else delete root.dataset.raloClient;
+  }
+};
 const isWebSession = () => Boolean(S.status && String(S.status.client || "").toLowerCase() === "web");
 const callErrText = (err) => (err || "không rõ");
 function clientKindSuffix(st) {
@@ -982,6 +996,7 @@ const plain = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").re
 // khung nhìn + kiểu con trỏ; người dùng chọn tay thì nhớ riêng từng thiết bị (localStorage).
 // Điểm gãy bố cục (data-bp) tính theo độ rộng ĐÃ chia hệ số, nên thu phóng không làm vỡ bố cục.
 const root = document.documentElement;
+syncRaloClientAttr();
 const FSIZE_FALLBACK = { sm: 14, md: 16, lg: 18, xl: 20 };
 function scalePref() {
   if (window.Look && typeof Look.get === "function") {
@@ -1107,6 +1122,7 @@ function syncRailButtons(tab) {
   }
 }
 function setTab(tab) {
+  if (isRaloClient() && tab === "services") return;
   S.tab = tab; closePop();
   if (tab === "timeline" && $("dot-timeline")) $("dot-timeline").hidden = true;
   const app = $("app"); app.dataset.tab = tab;
@@ -8964,11 +8980,14 @@ function openComposerMorePanel(anchor) {
     { label: "Tự xoá sau…" + (autoDeleteValue() ? " (" + autoDeleteValue() + ")" : ""), icon: "clock", tone: "red", run: () => openTtlPop() },
     { label: "Gửi 👍", icon: "thumb", tone: "blue", run: () => { const b = $("btn-like"); if (b) b.click(); } },
   ];
+  const clientOnly = isRaloClient();
   const raloBtns = [
     { label: "Lịch hẹn tự xoá", icon: "calendar", run: () => openAutoDeleteManagerModal() },
-    ...($("btn-ai-assist") ? [{ label: "Trợ lý AI", icon: "sparkles", run: () => $("btn-ai-assist").click() }] : []),
-    { label: "Dịch vụ hội thoại", icon: "grid", run: () => toggleChatSvcPanel() },
-    { label: "Tất cả dịch vụ…", icon: "grid", run: () => openServicesForContext(S.cur) },
+    ...(!clientOnly && $("btn-ai-assist") ? [{ label: "Trợ lý AI", icon: "sparkles", run: () => $("btn-ai-assist").click() }] : []),
+    ...(!clientOnly ? [
+      { label: "Dịch vụ hội thoại", icon: "grid", run: () => toggleChatSvcPanel() },
+      { label: "Tất cả dịch vụ…", icon: "grid", run: () => openServicesForContext(S.cur) },
+    ] : []),
   ];
   const el = h("div", { class: "pop apk-more-grid", role: "menu", "aria-label": "Tiện ích đính kèm" },
     h("div", { class: "more-grid" }, cells.map((c) => h("button", {
@@ -9331,11 +9350,13 @@ function msgMenuItems(m) {
   if (!isSys && !m._out && !(S.cur && isCloudRow(S.cur))) {
     extraItems.push({ label: "Báo xấu", icon: "flag", tone: "orange", section: "extra", run: () => openReportDialog() });
   }
-  extraItems.push({ label: "Dịch vụ cho tin này…", icon: "grid", tone: "gray", section: "extra", svcAction: "msg_services", run: () => openChatSvcPanel({ mode: "message", msg: m }) });
-  if (typeof window !== "undefined" && window.RaloAiChat && typeof window.RaloAiChat.msgMenuItems === "function") {
-    const aiItems = window.RaloAiChat.msgMenuItems({ h, svg, api, toast, S, openSettings, fillDraft: fillComposerDraft, closePop }, m);
-    if (Array.isArray(aiItems) && aiItems.length) {
-      for (const aiIt of aiItems) extraItems.push(Object.assign({ tone: "ai", section: "extra" }, aiIt));
+  if (!isRaloClient()) {
+    extraItems.push({ label: "Dịch vụ cho tin này…", icon: "grid", tone: "gray", section: "extra", svcAction: "msg_services", run: () => openChatSvcPanel({ mode: "message", msg: m }) });
+    if (typeof window !== "undefined" && window.RaloAiChat && typeof window.RaloAiChat.msgMenuItems === "function") {
+      const aiItems = window.RaloAiChat.msgMenuItems({ h, svg, api, toast, S, openSettings, fillDraft: fillComposerDraft, closePop }, m);
+      if (Array.isArray(aiItems) && aiItems.length) {
+        for (const aiIt of aiItems) extraItems.push(Object.assign({ tone: "ai", section: "extra" }, aiIt));
+      }
     }
   }
   if (extraItems.length) {
@@ -12807,7 +12828,7 @@ function infoOrganizeSubPage(row) {
       })));
 }
 function renderRaloInfoSection(row) {
-  const isGroup = row.type === "group", special = isSpecialRow(row);
+  const isGroup = row.type === "group", special = isSpecialRow(row), clientOnly = isRaloClient();
   return h("div", { class: "isec apk-ralo-sec" },
     h("h4", {}, "Tiện ích Ralo"),
     (!special && !isGroup) ? apkRow({
@@ -12822,13 +12843,13 @@ function renderRaloInfoSection(row) {
       label: isGroup ? "Gọi video nhóm" : "Gọi video",
       onclick: () => { if (!S.calls.active) startCall(true); },
     }) : null,
-    apkRow({
+    clientOnly ? null : apkRow({
       noIrow: true,
       icon: "sparkles",
       label: "AI tự trả lời",
       onclick: () => { S.aiSubTab = "autoreply"; closeInfoPage(); openSettings("ai"); },
     }),
-    apkRow({
+    clientOnly ? null : apkRow({
       noIrow: true,
       icon: "bot",
       label: "Trợ lý AI (tóm tắt / gợi ý)",
@@ -12848,20 +12869,20 @@ function renderRaloInfoSection(row) {
       label: "Xuất hội thoại",
       onclick: () => openExportModal(row),
     }),
-    apkRow({
+    clientOnly ? null : apkRow({
       noIrow: true,
       icon: "grid",
       label: "Dịch vụ khác…",
       dataset: { "svc-shortcut": "info" },
       onclick: () => openServicesForContext(row),
     }),
-    apkRow({
+    clientOnly ? null : apkRow({
       noIrow: true,
       icon: "workflow",
       label: "Home Assistant & Webhook",
       onclick: () => { closeInfoPage(); openSettings("webhook"); },
     }),
-    apkRow({
+    clientOnly ? null : apkRow({
       noIrow: true,
       icon: "db",
       label: "Sao lưu & Google Drive",
@@ -14180,7 +14201,7 @@ async function buildExtras(row, x) {
       onclick: () => openReportDialog(),
     }) : null,
     blockRow,
-    apkRow({
+    isRaloClient() ? null : apkRow({
       icon: "db",
       label: "Dung lượng trò chuyện",
       onclick: () => { closeInfoPage(); openSettings("data"); },
@@ -14853,7 +14874,11 @@ function callDevCleanChoice(c) {          // chỉ nhận đúng dạng {mode, v
   if (mode === "url" && !/^(rtsp|rtsps|http|https):\/\//i.test(value)) return { mode: "auto", value: "" };
   return { mode, value: mode === "url" || mode === "ha" ? value : "" };
 }
-async function loadHaDevices() { try { const r = await api("/api/settings/ha_devices"); if (r && !r.error && r.devices) S.haDev = r.devices; else S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } catch (e) { S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } return S.haDev; }
+async function loadHaDevices() {
+  if (isLocalDeviceOnly()) { S.haDev = { mic: [], speaker: [], camera: [] }; return S.haDev; }
+  try { const r = await api("/api/settings/ha_devices"); if (r && !r.error && r.devices) S.haDev = r.devices; else S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; } catch (e) { S.haDev = S.haDev || { mic: [], speaker: [], camera: [] }; }
+  return S.haDev;
+}
 const VUP_CAM_KEY = "zalo-vup-cam";
 function vupCamSaved() {
   try {
@@ -14883,6 +14908,7 @@ function macDefaultChoices(video) {
 }
 function pickCallDevices(video, incoming) {          // Promise<{mic,speaker,camera,remember}|null>; null = huỷ. incoming = tự bấm NGHE trên app: người nghe quyết định, không có «Theo automation» (có «Không nối thiết bị»)
   if (isMacDesktop()) return Promise.resolve(macDefaultChoices(video));
+  if (isRaloClient()) return Promise.resolve(macDefaultChoices(video));
   return new Promise((resolve) => {
     const saved = callDevSaved(incoming), cat = S.haDev || { mic: [], speaker: [], camera: [] }, rows = [], kinds = CALLDEV_KINDS.filter(([k]) => k !== "camera" || video);
     for (const [k, label] of kinds) {
@@ -14962,6 +14988,8 @@ async function startCall(video) {
     let choices = null;
     if (isMacDesktop()) {
       choices = macDefaultChoices(video);
+    } else if (isRaloClient()) {
+      choices = macDefaultChoices(video);
     } else {
       const saved = callDevSaved();
       if (saved.skip) { choices = {}; for (const [k] of CALLDEV_KINDS) choices[k] = callDevCleanChoice(saved[k]); }
@@ -14982,7 +15010,17 @@ async function startCallInner(video, row) {
   toast("Đang gọi " + displayName(row) + "…");
   // Nhóm: gọi VIDEO nhóm (typeRequest 6) và đổ chuông ĐỦ thành viên (member_ids = topMember + memberIds + currentMems; topMember chỉ là danh sách rút gọn).
   const partners = (row.member_ids && row.member_ids.length >= (row.members || []).length ? row.member_ids : row.members) || [];
-  const r = await api("/api/call/request", "POST", { callee_id: row.id, type, video: row.type === "group" || video, peer_name: isRealName(row.name, row.id) ? row.name : "", partners });
+  const reqBody = { callee_id: row.id, type, video: row.type === "group" || video, peer_name: isRealName(row.name, row.id) ? row.name : "", partners };
+  if (isRaloClient()) {
+    Object.assign(reqBody, {
+      mic_url: "off",
+      speaker_url: "off",
+      camera_url: video ? "browser" : "off",
+      auto_mic: false,
+      auto_video_on_request: false,
+    });
+  }
+  const r = await api("/api/call/request", "POST", reqBody);
   if (r.error) return toast("Không gọi được: " + callErrText(r.error), 6000);
   if (r.request_sent === false) toast("Đã gửi yêu cầu nhưng bước 2 chưa gửi được: " + (r.request_error || "không rõ"), 7000);
   await loadCalls();
@@ -14995,7 +15033,7 @@ async function answerCall(a) {
   try {
     let choices = null;
     if (a && a.type !== "group") {
-      if (isMacDesktop()) {
+      if (isLocalDeviceOnly()) {
         choices = macDefaultChoices(a.type === "video");
       } else {
         const saved = callDevSaved(true);
@@ -15007,7 +15045,17 @@ async function answerCall(a) {
     S.cm.initialAuto = false;
     if (a && a.type === "video" && callWinPref()) openCallWindow(a.account ? String(a.account) : undefined);
     if (choices) S.pendDev = { peer: String(a.thread_id), choices, done: false };
-    const r = await api("/api/call/answer", "POST", { call_id: a.call_id });
+    const ansBody = { call_id: a.call_id };
+    if (isRaloClient()) {
+      Object.assign(ansBody, {
+        mic_url: "off",
+        speaker_url: "off",
+        camera_url: (a && a.type === "video") ? "browser" : "off",
+        auto_mic: false,
+        auto_video_on_request: false,
+      });
+    }
+    const r = await api("/api/call/answer", "POST", ansBody);
     if (r.error || r.ok === false) toast("Không nghe máy được: " + callErrText(r.error || r.detail), 6000);
     await loadCalls();
   } finally { answering = false; }
@@ -15395,7 +15443,7 @@ const DESKTOP_KIND = { mic: "mic", spk: "speaker", cam: "camera" };
 const TRANSPORT_RANK = { builtin: 0, usb: 1, external: 2, bluetooth: 2, unknown: 3, "": 3, virtual: 4 };
 const TRANSPORT_LABEL = { builtin: "tích hợp", usb: "USB", bluetooth: "Bluetooth", external: "ngoài", virtual: "ảo" };
 async function loadDesktopDevices(force) {
-  if (!isMacDesktop()) return [];
+  if (!isMacDesktop() || isRaloClient()) return null;
   if (force || !S.desktopDevs) {
     try {
       const r = await api("/api/desktop/devices");
@@ -15519,7 +15567,7 @@ function devOptionLabel(d) {
   return tag ? d.label + " (" + tag + ")" : d.label;
 }
 function deviceRow(label, kind, list, onPick, withHa) {
-  if (!isMacDesktop()) {
+  if (!isLocalDeviceOnly()) {
     const cur = devPref(kind), head = [h("option", { value: "" }, "Mặc định của máy")];
     if (withHa) head.push(h("option", { value: "ha", selected: cur === "ha" }, "Theo automation Home Assistant (thiết bị nhà)"));
     const sel = h("select", { "aria-label": label, id: "dev-" + kind }, head.concat(list.map((d) => h("option", { value: d.id, selected: d.id === cur }, d.label))));
@@ -15528,7 +15576,8 @@ function deviceRow(label, kind, list, onPick, withHa) {
   }
   const res = resolveCallDevice(kind, list);
   const selectedId = (res.source === "saved" || res.source === "label") && res.device ? res.device.id : "";
-  const head = [h("option", { value: "", selected: !selectedId }, "Tự động (ưu tiên máy Mac, không có thì USB)")];
+  const headLabel = isMacDesktop() ? "Tự động (ưu tiên máy Mac, không có thì USB)" : "Tự động (mặc định của máy)";
+  const head = [h("option", { value: "", selected: !selectedId }, headLabel)];
   const sel = h("select", { "aria-label": label, id: "dev-" + kind }, head.concat(list.map((d) => h("option", { value: d.id, selected: d.id === selectedId }, devOptionLabel(d)))));
   sel.value = selectedId;
   sel.addEventListener("change", () => {
@@ -15547,16 +15596,16 @@ const restartOnPick = {
 };
 async function loadCallDevices() { S.devs = await listDevices(); renderCallCard(); }
 function callDevices() {
-  const mac = isMacDesktop();
+  const localOnly = isLocalDeviceOnly();
   const incoming = !!(S.calls && S.calls.active && S.calls.active.direction === "in");       // cuộc gọi ĐẾN luôn tự động theo automation ⇒ không hiện dòng «Theo automation»
-  const det = h("details", { class: "devbox", open: !!S.cm.devOpen }, h("summary", {}, mac ? "Thiết bị gọi (mic, loa, camera)" : "Thiết bị của máy này (mic, camera, loa)"));
+  const det = h("details", { class: "devbox", open: !!S.cm.devOpen }, h("summary", {}, localOnly ? "Thiết bị gọi (mic, loa, camera)" : "Thiết bị của máy này (mic, camera, loa)"));
   det.addEventListener("toggle", () => { S.cm.devOpen = det.open; if (det.open && !S.devs) loadCallDevices(); });
   if (S.cm.devOpen) {
     if (!S.devs) det.append(h("p", { class: "inote" }, "Đang đọc danh sách thiết bị…"));
     else {
-      if (mac) {
+      if (localOnly) {
         det.append(deviceRow("Mic", "mic", S.devs.mic, restartOnPick.mic, false));
-        if (S.devs.spk.length) det.append(deviceRow("Loa", "spk", S.devs.spk, restartOnPick.spk, false));
+        if (S.devs.spk.length && (isMacDesktop() || supportsSpeakerSinkSelect())) det.append(deviceRow("Loa", "spk", S.devs.spk, restartOnPick.spk, false));
         det.append(deviceRow("Camera", "cam", S.devs.cam, restartOnPick.cam, false));
       } else {
         det.append(deviceRow("Mic", "mic", S.devs.mic, restartOnPick.mic, !incoming), deviceRow("Camera", "cam", S.devs.cam, restartOnPick.cam, !incoming));
@@ -16158,12 +16207,13 @@ async function pickUpgradeCamera(modeLabel) {
   if (typeof closeVupCamDlg === "function") closeVupCamDlg(null);
   const old = $("vup-cam-dlg");
   if (old) old.remove();
+  const localOnly = isLocalDeviceOnly();
   const [, devs] = await Promise.all([
-    loadHaDevices(),
+    localOnly ? Promise.resolve(null) : loadHaDevices(),
     listDevices().then((d) => { S.devs = d; return d; }).catch(() => ({ mic: [], cam: [], spk: [] })),
   ]);
   const saved = vupCamSaved();
-  const haList = (S.haDev && Array.isArray(S.haDev.camera)) ? S.haDev.camera : [];
+  const haList = (!localOnly && S.haDev && Array.isArray(S.haDev.camera)) ? S.haDev.camera : [];
   const camList = (devs && Array.isArray(devs.cam)) ? devs.cam : [];
   const opts = [];
   if (camList.length) {
@@ -16173,17 +16223,19 @@ async function pickUpgradeCamera(modeLabel) {
   } else {
     opts.push({ key: "browser:", mode: "browser", value: "", deviceId: "", label: "Camera thiết bị này", text: "Camera thiết bị này" });
   }
-  for (const d of haList) {
-    const id = String(d.id || "");
-    const lbl = String(d.name || d.label || id);
-    if (!id) continue;
-    opts.push({ key: "ha:" + id, mode: "ha", value: id, deviceId: "", label: lbl, text: lbl + " (Home Assistant)" });
+  if (!localOnly) {
+    for (const d of haList) {
+      const id = String(d.id || "");
+      const lbl = String(d.name || d.label || id);
+      if (!id) continue;
+      opts.push({ key: "ha:" + id, mode: "ha", value: id, deviceId: "", label: lbl, text: lbl + " (Home Assistant)" });
+    }
+    opts.push({ key: "auto:", mode: "auto", value: "", deviceId: "", label: "Tự động (Home Assistant)", text: "Tự động (Home Assistant)" });
+    opts.push({ key: "url:", mode: "url", value: (saved && saved.mode === "url" ? saved.value : ""), deviceId: "", label: "Nhập URL (RTSP/HTTP)", text: "Nhập URL (RTSP/HTTP)" });
   }
-  opts.push({ key: "auto:", mode: "auto", value: "", deviceId: "", label: "Tự động (Home Assistant)", text: "Tự động (Home Assistant)" });
-  opts.push({ key: "url:", mode: "url", value: (saved && saved.mode === "url" ? saved.value : ""), deviceId: "", label: "Nhập URL (RTSP/HTTP)", text: "Nhập URL (RTSP/HTTP)" });
   opts.push({ key: "off:", mode: "off", value: "", deviceId: "", label: "Chỉ xem video (không gửi camera mình)", text: "Chỉ xem video (không gửi camera mình)" });
 
-  let selectedKey = "auto:";
+  let selectedKey = localOnly ? (opts[0] ? opts[0].key : "off:") : "auto:";
   if (saved) {
     const hit = opts.find((o) => o.mode === saved.mode && (saved.mode === "browser" ? (!saved.deviceId || o.deviceId === saved.deviceId) : saved.mode === "ha" ? o.value === saved.value : true));
     if (hit) selectedKey = hit.key;
@@ -16238,7 +16290,7 @@ async function pickUpgradeCamera(modeLabel) {
       }
     };
     const confirmPick = () => {
-      const chosen = opts.find((o) => o.key === selectedKey) || opts.find((o) => o.mode === "auto");
+      const chosen = opts.find((o) => o.key === selectedKey) || opts.find((o) => o.mode === "auto") || opts[0];
       if (!chosen) return done(null);
       let out = { mode: chosen.mode, value: chosen.value, deviceId: chosen.deviceId, label: chosen.label };
       if (chosen.mode === "url") {
@@ -16399,7 +16451,7 @@ async function requestVideoUpgrade(overrideCam) {
   if (curVu && curVu.status === "pending") return;
   const cid = String(a.call_id);
   const camSrc = cmSrcOf("camera");
-  const skipPicker = !!(S.cm.initialAuto && S.cm.standbyCamera === true && (!camSrc || camSrc.mode === "auto"));
+  const skipPicker = !isLocalDeviceOnly() && !!(S.cm.initialAuto && S.cm.standbyCamera === true && (!camSrc || camSrc.mode === "auto"));
   let choice = (overrideCam && typeof overrideCam === "object" && typeof overrideCam.mode === "string") ? overrideCam : null;
   if (!choice && !skipPicker) {
     choice = await pickUpgradeCamera("request");
@@ -16455,7 +16507,7 @@ async function respondVideoUpgrade(accept, overrideCam) {
   let choice = null;
   if (accept) {
     const camSrc = cmSrcOf("camera");
-    const skipPicker = !!(S.cm.initialAuto && S.cm.standbyCamera === true && (!camSrc || camSrc.mode === "auto"));
+    const skipPicker = !isLocalDeviceOnly() && !!(S.cm.initialAuto && S.cm.standbyCamera === true && (!camSrc || camSrc.mode === "auto"));
     choice = (overrideCam && typeof overrideCam === "object") ? overrideCam : null;
     if (!choice && !skipPicker) {
       choice = await pickUpgradeCamera("accept");
@@ -17254,7 +17306,8 @@ function macCallDevMenu(kind) {
       },
     }, (active ? "✓ " : "") + text);
   };
-  const items = [makeItem("", "", "Tự động (ưu tiên máy Mac, không có thì USB)")];
+  const autoLabel = isMacDesktop() ? "Tự động (ưu tiên máy Mac, không có thì USB)" : "Tự động (mặc định của máy)";
+  const items = [makeItem("", "", autoLabel)];
   for (const d of list) items.push(makeItem(d.id, d.label, devOptionLabel(d)));
   return h("div", { class: "zcall-menu", role: "menu" }, items);
 }
@@ -17519,10 +17572,10 @@ function webCallSrcMenu(menuKind) {
   return h("div", { class: "zcall-menu zcall-src-menu", "data-src-kind": menuKind, role: "menu" }, items);
 }
 function mediaToggles() {
-  const insecure = micInsecure(), mac = isMacDesktop();
+  const insecure = micInsecure(), localOnly = isLocalDeviceOnly();
   const warn = insecure ? h("div", { class: "mic-warn warn", role: "note" }, micBlockedMsg()) : null;
   const camWarn = S.cm.camDiag && S.cm.camDiag.text ? h("div", { class: "cam-diag warn", role: "alert" }, S.cm.camDiag.text) : null;
-  if (mac) {
+  if (localOnly) {
     return h("div", { class: "mt mac-call-mt" }, macCallControlBar(S.calls && S.calls.active), warn, camWarn);
   }
   const a = S.calls && S.calls.active;
@@ -17888,7 +17941,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   });
 }
 getCallWinBc();
-function callWinPref() { if (isMacDesktop() || root.dataset.bp === "phone") return false; try { return localStorage.getItem("zalo-callwin") !== "0"; } catch (e) { return true; } }
+function callWinPref() { if (isLocalDeviceOnly() || root.dataset.bp === "phone") return false; try { return localStorage.getItem("zalo-callwin") !== "0"; } catch (e) { return true; } }
 function setCallWinPref(on) { try { localStorage.setItem("zalo-callwin", on ? "1" : "0"); } catch (e) { /* riêng tư */ } }
 function buildCallWindowUrl(account) {
   const acct = currentCallWinAcct(account);
@@ -18119,7 +18172,7 @@ function callCardRenderSig(a, row, opts) {
     ringing ? 1 : 0,
     peerName(a),
     avatarSig(row),
-    isMacDesktop() ? 1 : 0,
+    isLocalDeviceOnly() ? 1 : 0,
     o.winOpen ? 1 : 0,
     o.macVwinSup ? 1 : 0,
     o.macVwinOpen ? 1 : 0,
@@ -18206,8 +18259,9 @@ function renderCallCard() {
   const macVwinOpen = macVideoWinOpen();
   const detached = winOpen || macVwinOpen;
   const ready = answered && opsReady(a);
-  const macBarReady = isMacDesktop() && ready;
-  const webBarReady = !isMacDesktop() && ready && !winOpen;
+  const localOnly = isLocalDeviceOnly();
+  const macBarReady = localOnly && ready;
+  const webBarReady = !localOnly && ready && !winOpen;
   if (!macBarReady) S.cm.devMenu = "";
   if (!webBarReady) { S.cm.volPop = ""; S.cm.srcMenu = ""; callSrcUrlOpen = false; }
   card.classList.toggle("mac-callcard", macBarReady);
@@ -18216,7 +18270,7 @@ function renderCallCard() {
   const sig = callCardRenderSig(a, row, { answered, ringing, winOpen, macVwinSup, macVwinOpen, noMedia, vu, ready, macBarReady });
   if (cardEmpty || sig !== S._callCardSig) {
     const topEl = h("div", { class: "top" }, avatar(row), h("div", { style: "flex:1;min-width:0" }, h("div", { class: "nm" }, (a.type === "video" ? "Video · " : "") + peerName(a)), h("div", { class: "call-meta" }, h("div", { class: "st" }, answered ? "Đang trong cuộc gọi" : ringing ? "Đang đổ chuông…" : "Đang kết nối…"), h("div", { class: "tm", id: "call-t" }, fmtDur(Date.now() / 1000 - since)))));
-    const popoutEl = answered && !isMacDesktop() ? h("div", { class: "popout-row" }, winOpen
+    const popoutEl = answered && !localOnly ? h("div", { class: "popout-row" }, winOpen
       ? [h("span", { class: "popout-note" }, "Đang mở ở cửa sổ riêng"), h("button", { class: "link", type: "button", "data-call-act": "dock", onclick: closeCallWindow }, "Đưa về đây")]
       : h("button", { class: "link", type: "button", "data-call-act": "popout", title: "Mở cuộc gọi ở một cửa sổ riêng, kéo to nhỏ tùy ý", onclick: openCallWindow }, svg("popout"), " Tách cửa sổ")) : null;
     const endActsEl = h("div", { class: "acts" }, h("button", { class: "end", type: "button", onclick: endCall }, svg("hang"), "Kết thúc"));
@@ -19807,25 +19861,27 @@ function renderDiscover() {
   const box = $("discover-page");
   if (!box) return;
   const unread = Number((S.notif && S.notif.unread) || 0);
+  const clientOnly = isRaloClient();
   const row = (icon, color, label, sub, run, badge) => h("button", { class: "disc-row", type: "button", onclick: run },
     h("span", { class: "disc-ic", style: "background:" + color }, svg(icon)),
     h("span", { class: "disc-txt" }, h("strong", {}, label), sub ? h("small", {}, sub) : null),
     badge ? h("span", { class: "disc-badge" }, badge) : null,
     svg("chev"));
   const aiCtx = { h, svg, toast, S, setTab, openSettings, closePop };
+  const hasAbout = Boolean(window.RaloAiSettings && window.RaloAiSettings.openAboutDialog);
   box.replaceChildren(h("div", { class: "disc-wrap" },
     h("div", { class: "disc-sec" },
       row("phone", "#12a150", "Cuộc gọi", S.calls && S.calls.active ? "Đang có cuộc gọi" : "Lịch sử cuộc gọi thoại và video", () => setTab("calls"), S.calls && S.calls.active ? "●" : ""),
       row("bell", "#f08c00", "Thông báo", "Nhắc đến, cuộc gọi nhỡ, lời mời", () => setTab("notifications"), unread > 0 ? (unread > 99 ? "99+" : String(unread)) : ""),
       row("feed", "#1f8bff", "Thay đổi hồ sơ", "Ảnh bìa, trạng thái, ảnh đại diện bạn bè", () => setTab("feed"))),
     h("div", { class: "disc-sec" },
-      row("grid", "#7048e8", "Dịch vụ", "Các thao tác dịch vụ nâng cao", () => setTab("services")),
+      clientOnly ? null : row("grid", "#7048e8", "Dịch vụ", "Các thao tác dịch vụ nâng cao", () => setTab("services")),
       row("cloud_folder", "#0c8599", "Cloud của tôi", "Tin, ảnh, tệp đã lưu", () => setTab("cloud"))),
-    h("div", { class: "disc-sec" },
-      row("sparkles", "#d6336c", "AI Assistant", "Trợ lý và nguồn AI", () => openSettings("ai")),
-      row("workflow", "#e8590c", "Tự động hoá", "Tự trả lời, lịch, quy tắc", () => { S.aiSubTab = "autoreply"; openSettings("ai"); }),
-      window.RaloAiSettings && window.RaloAiSettings.openAboutDialog
-        ? row("info", "#495057", "Giới thiệu Ralo", "Phiên bản, phiên đăng nhập", () => window.RaloAiSettings.openAboutDialog(aiCtx)) : null)));
+    (!clientOnly || hasAbout) ? h("div", { class: "disc-sec" },
+      clientOnly ? null : row("sparkles", "#d6336c", "AI Assistant", "Trợ lý và nguồn AI", () => openSettings("ai")),
+      clientOnly ? null : row("workflow", "#e8590c", "Tự động hoá", "Tự trả lời, lịch, quy tắc", () => { S.aiSubTab = "autoreply"; openSettings("ai"); }),
+      hasAbout
+        ? row("info", "#495057", "Giới thiệu Ralo", "Phiên bản, phiên đăng nhập", () => window.RaloAiSettings.openAboutDialog(aiCtx)) : null) : null));
 }
 let notifLoadSeq = 0;
 async function loadNotifications(silent) {
@@ -21285,8 +21341,18 @@ const SET_GROUPS = [
   ["Kết nối", [["ai", "AI & API Keys", "sparkles"], ["webhook", "Webhook", "share"], ["proxy", "Proxy", "globe"]]],
   ["Hỗ trợ", [["diag", "Chẩn đoán", "help"]]]];
 const SET_SECS = SET_GROUPS.flatMap(([, items]) => items.map(([id, label]) => [id, label]));
-const setGroupItemLabel = (id, label) => (isMacDesktop() && id === "calls" ? "Thiết bị gọi" : label);
-function openSettings(sec) { S.setSec = sec || S.setSec || "account"; S.setOpen = !!sec; setTab("settings"); }      // có chỉ định mục = mở thẳng trang mục đó; không = (điện thoại) hiện danh sách mục
+const CLIENT_HIDDEN_SECS = new Set(["ai", "webhook", "proxy", "data"]);
+const visibleSetGroups = () => isRaloClient()
+  ? SET_GROUPS.map(([t, items]) => [t, items.filter(([id]) => !CLIENT_HIDDEN_SECS.has(id))]).filter(([, items]) => items.length)
+  : SET_GROUPS;
+const setGroupItemLabel = (id, label) => (isLocalDeviceOnly() && id === "calls" ? "Thiết bị gọi" : label);
+function openSettings(sec) {
+  let nextSec = sec || S.setSec || "account";
+  if (isRaloClient() && CLIENT_HIDDEN_SECS.has(nextSec)) nextSec = "account";
+  S.setSec = nextSec;
+  S.setOpen = !!sec;
+  setTab("settings");
+}      // có chỉ định mục = mở thẳng trang mục đó; không = (điện thoại) hiện danh sách mục
 const PW_ERRORS = { sai_mat_khau_cu: "Mật khẩu hiện tại không đúng.", mat_khau_qua_ngan: "Mật khẩu mới phải từ 8 ký tự.", mat_khau_qua_dai: "Mật khẩu mới quá dài (tối đa 256 ký tự).", mat_khau_trung: "Mật khẩu mới phải khác mật khẩu cũ.", managed_by_env: "Mật khẩu đang đặt bằng biến môi trường mật khẩu của container: đổi ở cấu hình container, không đổi được ở đây.", qua_nhieu_lan_sai: "Sai quá nhiều lần, thử lại sau 15 phút." };
 const pillOf = (t, c) => h("span", { class: "pill " + (c || "") }, t);
 const runPill = (v) => {
@@ -21433,16 +21499,16 @@ function renderSessionBadges(st) {
 async function renderSettings(focusId) {
   const box = $("set-page"), phone = root.dataset.bp === "phone";
   if (focusId && String(focusId).startsWith("set-")) { S.setSec = String(focusId).slice(4); S.setOpen = true; }
-  if (!SET_SECS.some(([id]) => id === S.setSec)) S.setSec = "account";
+  if (!SET_SECS.some(([id]) => id === S.setSec) || (isRaloClient() && CLIENT_HIDDEN_SECS.has(S.setSec))) S.setSec = "account";
   const sec = S.setSec, open = !phone || !!S.setOpen;          // điện thoại: mở trang thì ẩn danh sách, chưa mở thì chỉ có danh sách
   const item = ([id, label, icon]) => h("button", { class: "setitem", type: "button", "data-sec": id, "aria-current": !phone && sec === id ? "page" : null,
     onclick: () => { S.setSec = id; S.setOpen = true; renderSettings(); } }, svg(icon), h("span", {}, setGroupItemLabel(id, label)), svg("chev"));
   const menu = h("nav", { class: "setmenu", "aria-label": "Mục cài đặt" },
     // Điện thoại: #me-btn bị ẩn (thanh tab dưới không đủ chỗ) ⇒ dòng đầu danh sách Cài đặt mở CÙNG menu ảnh đại diện (avatarMenu).
     phone ? h("div", { class: "setgrp" }, h("button", { class: "setitem set-me", id: "set-me", type: "button", "aria-haspopup": "menu", "data-pop": "1", onclick: (e) => avatarMenu(e.currentTarget) }, avatar(S.me), h("span", {}, (S.me && S.me.name || "Tôi") + " · Tài khoản đang dùng"), svg("chev"))) : null,
-    SET_GROUPS.map(([title, items]) => h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, title), items.map(item))),
+    visibleSetGroups().map(([title, items]) => h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, title), items.map(item))),
     h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Tiện ích"),
-      h("button", { class: "setitem", type: "button", onclick: () => setTab("services") }, svg("grid"), h("span", {}, "Dịch vụ"), svg("chev")),
+      isRaloClient() ? null : h("button", { class: "setitem", type: "button", onclick: () => setTab("services") }, svg("grid"), h("span", {}, "Dịch vụ"), svg("chev")),
       h("button", { class: "setitem", type: "button", onclick: () => setTab("cloud") }, svg("cloud_folder"), h("span", {}, "Cloud của tôi"), svg("chev"))),
     h("div", { class: "setgrp" }, h("div", { class: "setgrp-t" }, "Khác"),
       h("button", { class: "setitem", type: "button", onclick: () => toast("Hiện chỉ có Tiếng Việt.") }, svg("globe"), h("span", {}, "Ngôn ngữ: Tiếng Việt"), svg("chev")),
@@ -22042,6 +22108,7 @@ function openAddAccountModal(opts) {
   return dlg;
 }
 function accountModeControls(a, redraw, login) {
+  if (typeof isRaloClient === "function" && isRaloClient()) return null;
   const _et = typeof errText === "function" ? errText : (v) => (typeof window !== "undefined" && window.RaloErrors && typeof window.RaloErrors.text === "function") ? window.RaloErrors.text(v) : String(v ?? "");
   const mode = a.mode || a.client || "pc";
   const label = { web: "Web", pc: "PC", mobile: "Điện thoại" }[mode] || mode;
@@ -22166,12 +22233,15 @@ async function setAccounts() {
   const showAdd = addCtrl.showAdd;
   const showMobile = addCtrl.showMobile;
   await draw();
-  const add = h("div", { class: "field-row", style: "gap:.4rem;margin-top:.5rem;flex-wrap:wrap" }, h("span", {}, "Thêm tài khoản:"),
-    h("button", { class: "btn sm primary", type: "button", id: "acc-add-web", onclick: () => showAdd("web") }, "Kiểu Web"), h("button", { class: "btn sm", type: "button", id: "acc-add-pc", onclick: () => showAdd("pc") }, "Kiểu PC"));
-  add.append(h("button", { class: "btn sm", type: "button", id: "acc-add-mobile", onclick: () => showMobile() }, "Kiểu Điện thoại"));
-  const addNote = h("p", { class: "inote" }, "Kiểu Web: nhắn tin, gửi tin thoại/tệp, dịch vụ và chạy song song với bản PC, gọi thoại/video. Kiểu PC: đủ gọi thoại/video, nhưng mở bản PC cùng tài khoản nơi khác sẽ đá phiên này.");
+  const clientOnly = isRaloClient();
+  const add = clientOnly ? null : h("div", { class: "field-row", style: "gap:.4rem;margin-top:.5rem;flex-wrap:wrap" }, h("span", {}, "Thêm tài khoản:"),
+    h("button", { class: "btn sm primary", type: "button", id: "acc-add-web", onclick: () => showAdd("web") }, "Kiểu Web"), h("button", { class: "btn sm", type: "button", id: "acc-add-pc", onclick: () => showAdd("pc") }, "Kiểu PC"),
+    h("button", { class: "btn sm", type: "button", id: "acc-add-mobile", onclick: () => showMobile() }, "Kiểu Điện thoại"));
+  const addNote = h("p", { class: "inote" }, clientOnly
+    ? "Chế độ phiên (Web/PC/Điện thoại) do máy chủ quản lý."
+    : "Kiểu Web: nhắn tin, gửi tin thoại/tệp, dịch vụ và chạy song song với bản PC, gọi thoại/video. Kiểu PC: đủ gọi thoại/video, nhưng mở bản PC cùng tài khoản nơi khác sẽ đá phiên này.");
   return section("set-accounts", "Tài khoản (nhiều tài khoản)",
-    h("p", { class: "inote" }, "App chạy được nhiều tài khoản cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, addBox, note);
+    h("p", { class: "inote" }, "App chạy được nhiều tài khoản cùng lúc. «Đang dùng» là tài khoản app hiển thị; Home Assistant chọn tài khoản riêng theo từng mục."), list, add, addNote, clientOnly ? null : addBox, note);
 }
 async function setAccount() {
   let st = S.status; try { const r = await api("/api/status"); if (r && !r.error) { st = r; S.status = r; } } catch (e) { /* giữ */ }
@@ -23060,15 +23130,17 @@ async function setMacCallDevices() {
   } }, "Cho phép để hiện tên thiết bị");
   const refresh = h("button", { class: "btn sm", type: "button", onclick: () => renderSettings("set-calls") }, "Làm mới danh sách");
   return section("set-browser-dev", "Thiết bị gọi",
-    h("p", { class: "inote" }, "Chọn mic, loa và camera dùng cho cuộc gọi trên máy Mac. Ở chế độ Tự động, app ưu tiên thiết bị tích hợp của máy Mac rồi mới tới thiết bị USB; nếu thiết bị đổi mã sẽ tự nhận lại theo tên."),
+    h("p", { class: "inote" }, isMacDesktop()
+      ? "Chọn mic, loa và camera dùng cho cuộc gọi trên máy Mac. Ở chế độ Tự động, app ưu tiên thiết bị tích hợp của máy Mac rồi mới tới thiết bị USB; nếu thiết bị đổi mã sẽ tự nhận lại theo tên."
+      : "Chọn mic, loa và camera dùng cho cuộc gọi trên thiết bị này."),
     micInsecure() ? h("p", { class: "notice bad" }, micBlockedMsg()) : null,
     deviceRow("Mic", "mic", dev.mic),
-    deviceRow("Loa", "spk", dev.spk),
+    (isMacDesktop() || (dev.spk.length && supportsSpeakerSinkSelect())) ? deviceRow("Loa", "spk", dev.spk) : null,
     deviceRow("Camera", "cam", dev.cam),
     h("div", { class: "field-row", style: "gap:.5rem;margin-top:.5rem;flex-wrap:wrap" }, ask, refresh));
 }
 async function setCalls() {
-  if (isMacDesktop()) return await setMacCallDevices();
+  if (isLocalDeviceOnly()) return await setMacCallDevices();
   const r = await api("/api/settings/devices" + (S.devClient ? "?client=" + S.devClient : ""));
   if (r && r.error) throw new Error(r.error);
   const d = (r && r.devices) || {}, v = d.video || {}, note = h("p", { class: "inote", role: "status" });
@@ -23332,7 +23404,7 @@ async function setUi() {
           h("span", {}, "Từ"), fromEl, h("span", {}, "đến"), toEl),
         h("p", { class: "inote" }, "Hỗ trợ khung giờ qua nửa đêm (ví dụ 22:00 đến 07:00)."));
     })(),
-    (() => {
+    isRaloClient() ? null : (() => {
       const domIn = h("input", {
         type: "text",
         id: "set-public-domain",
@@ -23396,6 +23468,7 @@ async function setAi() {
   return section("set-ai", "AI & API Keys", h("p", { class: "notice bad" }, "Không tải được mô-đun cài đặt AI."));
 }
 function openFeaturesMenu(anchorEl) {
+  if (isRaloClient()) return null;
   if (typeof window !== "undefined" && window.RaloAiSettings && typeof window.RaloAiSettings.openFeaturesMenu === "function") {
     return window.RaloAiSettings.openFeaturesMenu({
       h, svg, toast, S, setTab, openSettings, closePop,
@@ -24624,22 +24697,24 @@ async function loadQrSwitch() {
             h("span", { class: "qr-acc-act" }, st.ok ? "Chuyển sang" : "Đăng nhập lại"))));
     })));
   }
-  const picker = h("div", { class: "qr-add-picker", id: "qr-add-picker", hidden: true },
-    h("button", { class: "btn sm primary", type: "button", "data-add-client": "web", onclick: () => openQrAddFlow("web") }, "Qua Web"),
-    h("button", { class: "btn sm", type: "button", "data-add-client": "pc", onclick: () => openQrAddFlow("pc") }, "Qua PC"),
-    h("button", { class: "btn sm", type: "button", "data-add-client": "mobile", onclick: () => openQrAddFlow("mobile") }, "Qua Điện thoại"));
-  const addBtn = h("button", {
-    class: "btn sm primary qr-add-btn",
-    id: "qr-add-btn",
-    type: "button",
-    "aria-expanded": "false",
-    onclick: () => {
-      const show = picker.hidden;
-      picker.hidden = !show;
-      addBtn.setAttribute("aria-expanded", show ? "true" : "false");
-    },
-  }, "+ Thêm tài khoản mới");
-  nodes.push(h("div", { class: "qr-add-wrap" }, addBtn, picker));
+  if (!isRaloClient()) {
+    const picker = h("div", { class: "qr-add-picker", id: "qr-add-picker", hidden: true },
+      h("button", { class: "btn sm primary", type: "button", "data-add-client": "web", onclick: () => openQrAddFlow("web") }, "Qua Web"),
+      h("button", { class: "btn sm", type: "button", "data-add-client": "pc", onclick: () => openQrAddFlow("pc") }, "Qua PC"),
+      h("button", { class: "btn sm", type: "button", "data-add-client": "mobile", onclick: () => openQrAddFlow("mobile") }, "Qua Điện thoại"));
+    const addBtn = h("button", {
+      class: "btn sm primary qr-add-btn",
+      id: "qr-add-btn",
+      type: "button",
+      "aria-expanded": "false",
+      onclick: () => {
+        const show = picker.hidden;
+        picker.hidden = !show;
+        addBtn.setAttribute("aria-expanded", show ? "true" : "false");
+      },
+    }, "+ Thêm tài khoản mới");
+    nodes.push(h("div", { class: "qr-add-wrap" }, addBtn, picker));
+  }
   box.hidden = false;
   box.replaceChildren(...nodes);
 }
@@ -24744,9 +24819,25 @@ function startQr(client) {
   if ($("qr-again")) $("qr-again").hidden = true;
   closeQrAddFlow();
   closeQrMobileLogin();
+  const clientOnly = isRaloClient();
   const accountMode = S.status && S.status.uid && S.status.session_mode;
   if (accountMode) client = accountMode;
-  for (const b of document.querySelectorAll("#qr [data-client]")) b.hidden = !!accountMode && b.dataset.client !== accountMode;
+  else if (clientOnly) client = null;
+  const qrKindEl = document.querySelector("#qr .qrkind");
+  if (qrKindEl) qrKindEl.hidden = Boolean(clientOnly && !accountMode);
+  let clientNoteEl = $("qr-client-note");
+  if (clientOnly && !accountMode) {
+    if (!clientNoteEl) {
+      clientNoteEl = h("p", { id: "qr-client-note", class: "inote", role: "status" }, "Chưa có phiên đăng nhập trên máy chủ. Hãy cấu hình phiên ở máy chủ Ralo trước khi kết nối.");
+      const choose = $("qr-choose");
+      if (choose) choose.append(clientNoteEl);
+    } else {
+      clientNoteEl.hidden = false;
+    }
+  } else if (clientNoteEl) {
+    clientNoteEl.hidden = true;
+  }
+  for (const b of document.querySelectorAll("#qr [data-client]")) b.hidden = (clientOnly && !accountMode) || (!!accountMode && b.dataset.client !== accountMode);
   if (client === "mobile") {
     loadQrSwitch();
     openQrMobileLogin();
@@ -24805,7 +24896,7 @@ function cogMenu() {
   if (root.dataset.bp === "phone") { S.setOpen = false; setTab("settings"); return; }      // điện thoại: «Cài đặt» là danh sách mục, không popup
   const it = ([id, label, icon]) => ({ label: setGroupItemLabel(id, label), icon, run: () => openSettings(id) });
   popup($("btn-cog"), [
-    ...SET_GROUPS.flatMap(([, items], i) => [...(i ? ["-"] : []), ...items.map(it)]), "-",
+    ...visibleSetGroups().flatMap(([, items], i) => [...(i ? ["-"] : []), ...items.map(it)]), "-",
     { label: "Ngôn ngữ: Tiếng Việt", icon: "globe", run: () => toast("Hiện chỉ có Tiếng Việt.") },
     { label: "Hỗ trợ", icon: "help", run: () => window.open("https://github.com/TriTue2011/Raling/issues", "_blank", "noopener") },
     // Bản macOS: app chỉ có MỘT người dùng và tự đăng nhập; «Đăng xuất» sẽ đưa về trang mật khẩu của máy chủ ngầm nên không hiện (đóng cửa sổ là thoát).
@@ -24831,6 +24922,8 @@ async function boot() {
   ]);
   if (appSt && !appSt.error && typeof appSt.logged_in === "boolean") {
     S.desktop = typeof appSt.desktop === "string" ? appSt.desktop : "";
+    S.client = Boolean(appSt.client) || isRaloClientUa();
+    syncRaloClientAttr();
   }
   if (!st || st.error) return;
   const uid = String(st.uid || "");
@@ -25116,9 +25209,10 @@ async function avatarMenu(anchor) {
   let addLabel = "Thêm tài khoản";
   if (rows.length === 1) addLabel = "Thêm tài khoản mới (chưa có tài khoản khác)";
   else if (rows.length === 0) addLabel = "Thêm tài khoản mới";
+  const addItems = isRaloClient() ? [] : [{ label: addLabel, icon: "userplus", run: () => openAddAccountModal() }];
   const menuItems = accItems.length
-    ? [...accItems, "-", { label: addLabel, icon: "userplus", run: () => openAddAccountModal() }, { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }]
-    : [{ label: addLabel, icon: "userplus", run: () => openAddAccountModal() }, "-", { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }];
+    ? [...accItems, "-", ...addItems, { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }]
+    : [...addItems, ...(addItems.length ? ["-"] : []), { label: "Quản lý tài khoản…", icon: "cog", run: () => openSettings("accounts") }];
   popup(target, menuItems);
 }
 $("me-btn").addEventListener("click", () => avatarMenu()); $("me-btn").dataset.pop = "1";
@@ -25203,7 +25297,7 @@ if ($("btn-list-plus")) {
       ] : [{ label: "Quét mã QR", icon: "search", run: () => apkUnsupported("Quét mã QR bằng camera") }]),
       { label: "Lịch", icon: "calendar", run: () => apkUnsupported("Lịch") },
       "-",
-      { label: "Trợ lý AI & Tự trả lời", icon: "sparkles", run: () => { S.aiSubTab = "autoreply"; openSettings("ai"); } },
+      ...(isRaloClient() ? [] : [{ label: "Trợ lý AI & Tự trả lời", icon: "sparkles", run: () => { S.aiSubTab = "autoreply"; openSettings("ai"); } }]),
       { label: "Tài khoản & Thiết bị", icon: "cog", run: () => openSettings("accounts") },
     ]);
   });

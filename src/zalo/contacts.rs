@@ -391,6 +391,21 @@ pub struct ContactBook(std::sync::RwLock<BookInner>);
 impl ContactBook {
     pub fn ready(&self) -> bool { self.0.read().unwrap().ready }
 
+    /// Xoá toàn bộ dữ liệu danh bạ/hồ sơ gắn với phiên đăng nhập hiện tại
+    /// (khi đăng xuất / đổi tài khoản), đồng thời giữ nguyên hook cấu trúc `ensurer` và `id_map`.
+    pub fn clear(&self) {
+        let mut inner = self.0.write().unwrap_or_else(|e| e.into_inner());
+        inner.ready = false;
+        inner.synced_at = 0.0;
+        inner.send2me_id.clear();
+        inner.own_mobile_uid.clear();
+        inner.friends.clear();
+        inner.groups.clear();
+        inner.profiles.clear();
+        inner.avatars.clear();
+        inner.meta.clear();
+    }
+
     pub fn set_ensurer(&self, ensurer: Arc<dyn Fn(&[String]) + Send + Sync>) {
         self.0.write().unwrap().ensurer = Some(ensurer);
     }

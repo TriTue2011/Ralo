@@ -17,6 +17,7 @@ mod call_video;
 mod webui;
 mod zalo_pc_assets;
 mod privacy;
+mod client_guard;
 mod app_api;
 mod info_api;
 mod proxy_api;
@@ -403,6 +404,11 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
             request.extensions_mut().insert(IngressPrefix(prefix.clone()));
             let app = app.with_ingress(prefix);
             let req_path = request.uri().path().to_owned();
+            if client_guard::is_ralo_client(request.headers())
+                && client_guard::is_blocked_for_client(request.method(), &req_path)
+            {
+                return Ok::<_, std::convert::Infallible>(error(StatusCode::FORBIDDEN, "client_khong_duoc_phep"));
+            }
             let is_call_path = req_path.starts_with("/api/call/");
             let caller = if is_call_path { call_api::caller_kind(&app, request.headers()) } else { "" };
             let fallback_trace = app.zalo.trace.clone();
@@ -516,6 +522,9 @@ async fn app_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Val
     };
     if let Some(desktop) = app.config.desktop.as_deref() {
         body["desktop"] = json!(desktop);
+    }
+    if client_guard::is_ralo_client(&headers) {
+        body["client"] = json!(true);
     }
     Json(body)
 }

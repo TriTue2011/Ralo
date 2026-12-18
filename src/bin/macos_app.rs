@@ -7,7 +7,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    run_macos_app()
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env_client = std::env::var("RALO_CLIENT").ok();
+    let env_url = std::env::var("RALO_SERVER_URL").ok();
+    match parse_launch_mode(&args, env_client.as_deref(), env_url.as_deref()) {
+        LaunchMode::Client { cli_url } => run_macos_client(cli_url),
+        LaunchMode::LocalServer => run_macos_app(),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -872,6 +878,8 @@ fn permission_response_for(
 enum MenuAction {
     /// Mở ô tìm kiếm trong đoạn chat (Cmd+F).
     Find,
+    /// Đổi địa chỉ máy chủ (chế độ Client).
+    ChangeServer,
     /// Hiện + focus cửa sổ chính.
     ShowMainWindow,
     /// Thoát ứng dụng.
@@ -883,6 +891,7 @@ enum MenuAction {
 fn menu_action_for(id: &str) -> Option<MenuAction> {
     match id {
         "mac-find" => Some(MenuAction::Find),
+        "mac-change-server" => Some(MenuAction::ChangeServer),
         "tray-show" => Some(MenuAction::ShowMainWindow),
         "tray-quit" => Some(MenuAction::Quit),
         _ => None,
@@ -1183,6 +1192,338 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Chế độ macOS Client — kết nối tới máy chủ Ralo từ xa (không chạy server cục bộ)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "macos", test))]
+const CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15 RaloClient/0.2.52";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchMode {
+    LocalServer,
+    Client { cli_url: Option<String> },
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launch_mode(
+    args: &[String],
+    env_client: Option<&str>,
+    env_url: Option<&str>,
+) -> LaunchMode {
+    let mut is_client = env_client
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut cli_url: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if arg == "--client" {
+            is_client = true;
+        } else if arg == "--server" || arg == "--url" {
+            is_client = true;
+            if let Some(next) = args.get(i + 1) {
+                let next_trimmed = next.trim();
+                if !next_trimmed.starts_with("--") {
+                    if !next_trimmed.is_empty() {
+                        cli_url = Some(next_trimmed.to_owned());
+                    }
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--server=")
+            .or_else(|| arg.strip_prefix("--url="))
+        {
+            is_client = true;
+            let val_trimmed = val.trim();
+            if !val_trimmed.is_empty() {
+                cli_url = Some(val_trimmed.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let env_url_clean = env_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if env_url_clean.is_some() {
+        is_client = true;
+    }
+
+    if is_client {
+        LaunchMode::Client {
+            cli_url: cli_url.or(env_url_clean),
+        }
+    } else {
+        LaunchMode::LocalServer
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_client_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Vui lòng nhập địa chỉ máy chủ.".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Địa chỉ máy chủ không được chứa khoảng trắng.".to_string());
+    }
+    let (scheme, rest) = if starts_with_ignore_ascii_case(trimmed, "https://") {
+        ("https", &trimmed[8..])
+    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+        ("http", &trimmed[7..])
+    } else {
+        return Err("Địa chỉ máy chủ phải bắt đầu bằng https:// hoặc http://.".to_string());
+    };
+    if trimmed.contains('#') {
+        return Err("Địa chỉ máy chủ không được chứa fragment (#).".to_string());
+    }
+    let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    let suffix = &rest[split_idx..];
+    if authority.is_empty() {
+        return Err("Địa chỉ máy chủ thiếu tên miền hoặc IP.".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Địa chỉ máy chủ không được chứa thông tin đăng nhập (user:pass@).".to_string());
+    }
+    if authority.contains('\\') || authority.chars().any(|ch| ch.is_control()) {
+        return Err("Địa chỉ máy chủ chứa ký tự không hợp lệ.".to_string());
+    }
+    if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err("Địa chỉ IPv6 thiếu dấu ngoặc đóng ].".to_string());
+        };
+        let host = &authority[1..end_bracket];
+        if host.is_empty() {
+            return Err("Địa chỉ IPv6 không hợp lệ.".to_string());
+        }
+        let port_part = &authority[end_bracket + 1..];
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return Err("Cổng máy chủ không hợp lệ.".to_string());
+            };
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0 && port_str.bytes().all(|b| b.is_ascii_digit()));
+            if port.is_none() {
+                return Err("Cổng máy chủ phải nằm trong khoảng 1..=65535.".to_string());
+            }
+        }
+    } else if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return Err("Địa chỉ máy chủ hoặc cổng không hợp lệ.".to_string());
+        }
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0 && port_str.bytes().all(|b| b.is_ascii_digit()));
+        if port.is_none() {
+            return Err("Cổng máy chủ phải nằm trong khoảng 1..=65535.".to_string());
+        }
+    }
+    let clean_suffix = if suffix.bytes().all(|b| b == b'/') {
+        ""
+    } else {
+        suffix
+    };
+    Ok(format!(
+        "{scheme}://{}{clean_suffix}",
+        authority.to_ascii_lowercase()
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_url_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = if starts_with_ignore_ascii_case(trimmed, "https://") {
+        ("https", &trimmed[8..])
+    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+        ("http", &trimmed[7..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_client_origin(url: &str, server_origin: &str) -> bool {
+    extract_url_origin(url).is_some_and(|o| o.eq_ignore_ascii_case(server_origin))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_client_allowed_url(url: &str, server_origin: Option<&str>) -> bool {
+    let trimmed = url.trim();
+    trimmed.eq_ignore_ascii_case("about:blank")
+        || starts_with_ignore_ascii_case(trimmed, "blob:")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+        || server_origin.is_some_and(|o| is_client_origin(trimmed, o))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_client_external_openable_url(url: &str, server_origin: Option<&str>) -> bool {
+    let trimmed = url.trim();
+    if server_origin.is_some_and(|o| is_client_origin(trimmed, o)) {
+        return false;
+    }
+    starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "mailto:")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_client_downloadable_url(url: &str, server_origin: Option<&str>) -> bool {
+    let trimmed = url.trim();
+    is_client_allowed_url(trimmed, server_origin)
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "http://")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn client_config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("client.json")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn load_client_server_url(data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(client_config_path(data_dir)).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = val.get("server_url")?.as_str()?;
+    normalize_client_server_url(raw).ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn save_client_server_url(data_dir: &Path, url: &str) -> std::io::Result<()> {
+    let normalized = normalize_client_server_url(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    std::fs::create_dir_all(data_dir)?;
+    let text = serde_json::json!({ "server_url": normalized }).to_string();
+    std::fs::write(client_config_path(data_dir), text)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_client_ipc(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    if val.get("type")?.as_str()? != "save_server" {
+        return None;
+    }
+    let url = val.get("url")?.as_str()?;
+    Some(url.to_string())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_client_setup_html(current_url: Option<&str>, error_msg: Option<&str>) -> String {
+    let escaped_url = escape_html_text(current_url.unwrap_or(""));
+    let err_text = error_msg.map(str::trim).unwrap_or("");
+    let escaped_err = escape_html_text(err_text);
+    let err_class = if err_text.is_empty() {
+        "err hidden"
+    } else {
+        "err"
+    };
+    let template = r##"<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kết nối máy chủ Ralo</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f3f5f8; color: #1b2430; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; }
+.card { width: 100%; max-width: 480px; background: #ffffff; border-radius: 14px; padding: 28px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08); }
+h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+.sub { margin: 0 0 18px; color: #526071; font-size: 14px; line-height: 1.5; }
+label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+input[type="url"] { width: 100%; padding: 10px 12px; font-size: 14px; border: 1px solid #cbd5e1; border-radius: 8px; outline: none; }
+input[type="url"]:focus { border-color: #0068ff; box-shadow: 0 0 0 3px rgba(0, 104, 255, 0.14); }
+.btn { margin-top: 14px; width: 100%; padding: 10px 14px; border: 0; border-radius: 8px; background: #0068ff; color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer; }
+.btn:hover { background: #0056d6; }
+.err { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 13px; }
+.err.hidden { display: none; }
+.note { margin-top: 16px; padding: 12px; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; color: #475569; font-size: 12.5px; line-height: 1.55; }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Kết nối máy chủ Ralo</h1>
+  <p class="sub">Nhập địa chỉ máy chủ Ralo của bạn (ví dụ <code>__HTTPS_DOMAIN__</code> hoặc <code>__HTTP_IP__</code>).</p>
+  <form id="setup-form" novalidate>
+    <label for="server-url">Địa chỉ máy chủ</label>
+    <input id="server-url" name="url" type="url" autocomplete="url" spellcheck="false" placeholder="__HTTPS_DOMAIN__" value="__CURRENT_URL__" required autofocus>
+    <button class="btn" type="submit">Kết nối</button>
+  </form>
+  <div id="error-box" class="__ERR_CLASS__" role="alert">__ERROR_MSG__</div>
+  <div class="note">
+    <strong>Lưu ý:</strong> Kết nối <code>__HTTP_SCHEME__</code> trong mạng LAN không được mã hóa, và trình duyệt nhúng <code>WKWebView</code> có thể hạn chế <code>getUserMedia</code> (camera/micro) trên các nguồn không phải HTTPS ngoài localhost.
+  </div>
+</main>
+<script>
+(function () {
+  var form = document.getElementById("setup-form");
+  var input = document.getElementById("server-url");
+  var errorBox = document.getElementById("error-box");
+  window.__raloClientSetupError = function (msg) {
+    errorBox.textContent = msg || "";
+    if (msg) {
+      errorBox.classList.remove("hidden");
+    } else {
+      errorBox.classList.add("hidden");
+    }
+  };
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    window.__raloClientSetupError("");
+    var payload = JSON.stringify({ type: "save_server", url: input.value });
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(payload);
+    } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ipc && typeof window.webkit.messageHandlers.ipc.postMessage === "function") {
+      window.webkit.messageHandlers.ipc.postMessage(payload);
+    } else {
+      window.__raloClientSetupError("Không tìm thấy kênh giao tiếp với ứng dụng.");
+    }
+  });
+})();
+</script>
+</body>
+</html>"##;
+    template
+        .replace("__HTTPS_DOMAIN__", "https://domain")
+        .replace("__HTTP_IP__", "http://ip:port")
+        .replace("__HTTPS_SCHEME__", "https://")
+        .replace("__HTTP_SCHEME__", "http://")
+        .replace("__CURRENT_URL__", &escaped_url)
+        .replace("__ERR_CLASS__", err_class)
+        .replace("__ERROR_MSG__", &escaped_err)
+}
+
 /// Mở URL ngoài bằng `/usr/bin/open` và THU HỒI tiến trình con (wait ở luồng riêng, `open` thoát sau vài ms) —
 /// trước đây `.spawn()` rồi bỏ `Child` ⇒ mỗi lần bấm liên kết để lại một tiến trình zombie tới khi ứng dụng thoát.
 #[cfg(target_os = "macos")]
@@ -1198,24 +1539,46 @@ fn open_external(url: &str) {
 /// Lỗi muda được đổi thành String (tránh phụ thuộc `Error` của crate) vì mã
 /// này chỉ biên dịch trên macOS, không kiểm được bằng `cargo check` trên Linux.
 #[cfg(target_os = "macos")]
-fn build_mac_menu() -> Result<muda::Menu, Box<dyn std::error::Error>> {
+fn build_mac_menu(client_mode: bool) -> Result<muda::Menu, Box<dyn std::error::Error>> {
     use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
     let menu = Menu::new();
-    let app_menu = Submenu::with_items(
-        "Ralo",
-        true,
-        &[
-            &PredefinedMenuItem::about(None, None),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::services(None),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::hide(None),
-            &PredefinedMenuItem::hide_others(None),
-            &PredefinedMenuItem::show_all(None),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::quit(None),
-        ],
-    )
+    let app_menu = if client_mode {
+        let change_server_item =
+            MenuItem::with_id("mac-change-server", "Đổi máy chủ…", true, None);
+        Submenu::with_items(
+            "Ralo",
+            true,
+            &[
+                &PredefinedMenuItem::about(None, None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::services(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &change_server_item,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ],
+        )
+    } else {
+        Submenu::with_items(
+            "Ralo",
+            true,
+            &[
+                &PredefinedMenuItem::about(None, None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::services(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ],
+        )
+    }
     .map_err(|e| format!("không tạo được menu App: {e}"))?;
     let find_accel: muda::accelerator::Accelerator = "CmdOrCtrl+F"
         .parse()
@@ -1407,6 +1770,41 @@ enum AppEvent {
     ShowMainWindow,
     /// P3-5: lệnh app-level từ webui (thông báo / badge Dock / tự khởi động).
     AppIpc(AppIpcCommand),
+    /// Chế độ Client: điều hướng cửa sổ chính tới URL máy chủ.
+    ConnectServer(String),
+    /// Chế độ Client: hiển thị lỗi kiểm tra URL trên màn hình cấu hình.
+    ClientSetupError(String),
+}
+
+#[cfg(target_os = "macos")]
+macro_rules! with_common_webview_opts {
+    ($builder:expr, $flag:expr) => {
+        $builder
+            .with_devtools(cfg!(debug_assertions))
+            .with_autoplay(true)
+            .with_clipboard(true)
+            .with_permission_handler(|kind| permission_response_for(kind, $flag))
+    };
+}
+
+#[cfg(target_os = "macos")]
+fn handle_app_ipc_command(cmd: AppIpcCommand) {
+    match cmd {
+        AppIpcCommand::NotifyMessage { title, body, tag } => {
+            send_system_notification(&title, &body, &tag);
+        }
+        AppIpcCommand::SetBadge { count } => {
+            set_dock_badge(count);
+        }
+        AppIpcCommand::SetAutostart { enabled } => {
+            if let Err(e) = apply_autostart(enabled) {
+                eprintln!("Ralo macOS: tự khởi động lỗi: {e}");
+            }
+        }
+        AppIpcCommand::RequestNotificationPermission => {
+            request_notification_authorization();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1570,12 +1968,10 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
 
     // 6. Khởi tạo Wry WebView trỏ vào loopback kèm token phiên
     let start_url = format!("http://127.0.0.1:{actual_port}/?token={personal_token}");
-    let webview = WebViewBuilder::new()
-        .with_url(&start_url)
-        .with_devtools(cfg!(debug_assertions))
-        .with_autoplay(true)
-        .with_clipboard(true)
-        .with_permission_handler(|kind| permission_response_for(kind, &MAIN_TRANG_NOI_BO))
+    let webview = with_common_webview_opts!(
+        WebViewBuilder::new().with_url(&start_url),
+        &MAIN_TRANG_NOI_BO
+    )
         .with_navigation_handler(move |url| {
             if is_allowed_webview_url(&url, actual_port) {
                 if navigation_taints_media(&url) {
@@ -1642,7 +2038,7 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
 
     // P3-4: menu bar macOS (App/Edit/Window). Giữ `Menu` sống suốt thời gian
     // chạy — drop Menu đang là main menu thì AppKit tự gỡ nó khỏi NSApp.
-    let _mac_menu = match build_mac_menu() {
+    let _mac_menu = match build_mac_menu(false) {
         Ok(menu) => Some(menu),
         Err(e) => {
             eprintln!("Ralo macOS: không tạo được menu bar: {e}");
@@ -1686,6 +2082,7 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                         "window.__raloMacOpenChatSearch && window.__raloMacOpenChatSearch();",
                     );
                 }
+                MenuAction::ChangeServer => {}
                 MenuAction::ShowMainWindow => {
                     window.set_visible(true);
                     window.set_focus();
@@ -1695,22 +2092,11 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             // P3-5: lệnh app-level từ webui (thông báo / badge / tự khởi động).
-            Event::UserEvent(AppEvent::AppIpc(cmd)) => match cmd {
-                AppIpcCommand::NotifyMessage { title, body, tag } => {
-                    send_system_notification(&title, &body, &tag);
-                }
-                AppIpcCommand::SetBadge { count } => {
-                    set_dock_badge(count);
-                }
-                AppIpcCommand::SetAutostart { enabled } => {
-                    if let Err(e) = apply_autostart(enabled) {
-                        eprintln!("Ralo macOS: tự khởi động lỗi: {e}");
-                    }
-                }
-                AppIpcCommand::RequestNotificationPermission => {
-                    request_notification_authorization();
-                }
-            },
+            Event::UserEvent(AppEvent::AppIpc(cmd)) => {
+                handle_app_ipc_command(cmd);
+            }
+            Event::UserEvent(AppEvent::ConnectServer(_))
+            | Event::UserEvent(AppEvent::ClientSetupError(_)) => {}
             Event::UserEvent(AppEvent::VideoWindow(cmd)) => match cmd {
                 VideoWindowCommand::Open {
                     call_id,
@@ -1850,6 +2236,322 @@ fn run_macos_app() -> Result<(), Box<dyn std::error::Error>> {
             _ => {
                 let _ = &webview;
             }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+static CLIENT_SERVER_ORIGIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static CLIENT_ON_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+static CLIENT_IN_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn get_client_server_origin() -> Option<String> {
+    CLIENT_SERVER_ORIGIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn set_client_server_origin(origin: Option<String>) {
+    *CLIENT_SERVER_ORIGIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = origin;
+}
+
+#[cfg(target_os = "macos")]
+fn client_open_external(url: &str) {
+    let origin = get_client_server_origin();
+    if is_client_external_openable_url(url, origin.as_deref()) {
+        open_external(url);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_client(cli_url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = match std::env::var("RALO_CLIENT_DATA_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+        _ => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Ralo")
+        }
+    };
+    std::fs::create_dir_all(&data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let _instance_lock =
+        match try_acquire_single_instance_lock(&single_instance_lock_path(&data_dir)) {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => {
+                eprintln!("Ralo Client đã chạy; thoát bản trùng.");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Không giữ được lock single-instance: {e}").into()),
+        };
+
+    let mut invalid_cli_url: Option<String> = None;
+    let mut initial_error: Option<String> = None;
+    let initial_url: Option<String> = match cli_url {
+        Some(raw) => match normalize_client_server_url(&raw) {
+            Ok(url) => {
+                if let Err(e) = save_client_server_url(&data_dir, &url) {
+                    eprintln!("Ralo Client: không lưu được client.json: {e}");
+                }
+                Some(url)
+            }
+            Err(err) => {
+                invalid_cli_url = Some(raw);
+                initial_error = Some(err);
+                None
+            }
+        },
+        None => load_client_server_url(&data_dir),
+    };
+
+    set_client_server_origin(initial_url.as_deref().and_then(extract_url_origin));
+    CLIENT_ON_SERVER.store(
+        initial_url.is_some(),
+        std::sync::atomic::Ordering::Release,
+    );
+    CLIENT_IN_SETUP.store(
+        initial_url.is_none(),
+        std::sync::atomic::Ordering::Release,
+    );
+
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let main_proxy = event_loop.create_proxy();
+
+    let menu_proxy = main_proxy.clone();
+    muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
+        if let Some(action) = menu_action_for(event.id().as_ref()) {
+            let _ = menu_proxy.send_event(AppEvent::MenuAction(action));
+        }
+    }));
+
+    let tray_proxy = main_proxy.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event: tray_icon::TrayIconEvent| {
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Down,
+            ..
+        } = event
+        {
+            let _ = tray_proxy.send_event(AppEvent::ShowMainWindow);
+        }
+    }));
+
+    let window = WindowBuilder::new()
+        .with_title("Ralo")
+        .with_inner_size(Size::Logical(LogicalSize::new(1280.0, 760.0)))
+        .with_min_inner_size(Size::Logical(LogicalSize::new(920.0, 600.0)))
+        .build(&event_loop)?;
+    let main_window_id = window.id();
+
+    let _mac_menu = match build_mac_menu(true) {
+        Ok(menu) => Some(menu),
+        Err(e) => {
+            eprintln!("Ralo macOS: không tạo được menu bar: {e}");
+            None
+        }
+    };
+
+    let ipc_data_dir = data_dir.clone();
+    let ipc_proxy = main_proxy.clone();
+
+    let builder = with_common_webview_opts!(
+        WebViewBuilder::new().with_user_agent(CLIENT_USER_AGENT),
+        &CLIENT_ON_SERVER
+    )
+        .with_navigation_handler(move |url| {
+            let origin = get_client_server_origin();
+            if !is_client_allowed_url(&url, origin.as_deref()) {
+                client_open_external(&url);
+                return false;
+            }
+            if navigation_taints_media(&url) {
+                CLIENT_ON_SERVER.store(false, std::sync::atomic::Ordering::Release);
+            } else if origin
+                .as_deref()
+                .is_some_and(|o| is_client_origin(&url, o))
+            {
+                CLIENT_ON_SERVER.store(true, std::sync::atomic::Ordering::Release);
+                CLIENT_IN_SETUP.store(false, std::sync::atomic::Ordering::Release);
+            }
+            true
+        })
+        .with_new_window_req_handler(move |url, _features| {
+            client_open_external(&url);
+            NewWindowResponse::Deny
+        })
+        .with_download_started_handler(move |url, path| {
+            let origin = get_client_server_origin();
+            if !is_client_downloadable_url(&url, origin.as_deref()) {
+                return false;
+            }
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let downloads_dir = PathBuf::from(home).join("Downloads");
+            let _ = std::fs::create_dir_all(&downloads_dir);
+            *path = resolve_download_path(&downloads_dir, path);
+            true
+        })
+        .with_ipc_handler(move |req| {
+            let on_server = CLIENT_ON_SERVER.load(std::sync::atomic::Ordering::Acquire);
+            let in_setup = CLIENT_IN_SETUP.load(std::sync::atomic::Ordering::Acquire);
+            let uri_str = req.uri().to_string();
+            if in_setup && !on_server {
+                let trimmed_uri = uri_str.trim();
+                if starts_with_ignore_ascii_case(trimmed_uri, "http://")
+                    || starts_with_ignore_ascii_case(trimmed_uri, "https://")
+                    || starts_with_ignore_ascii_case(trimmed_uri, "data:")
+                {
+                    return;
+                }
+                if let Some(raw_url) = parse_client_ipc(req.body()) {
+                    match normalize_client_server_url(&raw_url) {
+                        Ok(url) => {
+                            if let Err(e) = save_client_server_url(&ipc_data_dir, &url) {
+                                let _ = ipc_proxy.send_event(AppEvent::ClientSetupError(format!(
+                                    "Không lưu được cấu hình máy chủ: {e}"
+                                )));
+                            } else {
+                                let _ = ipc_proxy.send_event(AppEvent::ConnectServer(url));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ipc_proxy.send_event(AppEvent::ClientSetupError(err));
+                        }
+                    }
+                }
+                return;
+            }
+            if !on_server {
+                return;
+            }
+
+            let origin = get_client_server_origin();
+            if !origin
+                .as_deref()
+                .is_some_and(|o| is_client_origin(&uri_str, o))
+            {
+                return;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(req.body()) {
+                if let Some(kind) = parse_permission_denied_ipc(&val) {
+                    eprintln!(
+                        "Ralo macOS: quyền {kind} bị từ chối ở tầng WKWebView (người dùng không cho phép)"
+                    );
+                    return;
+                }
+                if let Some(cmd) = parse_app_ipc(&val) {
+                    let _ = ipc_proxy.send_event(AppEvent::AppIpc(cmd));
+                }
+            }
+        });
+
+    let setup_html = if initial_url.is_none() {
+        Some(build_client_setup_html(
+            invalid_cli_url.as_deref(),
+            initial_error.as_deref(),
+        ))
+    } else {
+        None
+    };
+    let builder = match (&initial_url, &setup_html) {
+        (Some(url), _) => builder.with_url(url.as_str()),
+        (None, Some(html)) => builder.with_html(html.as_str()),
+        (None, None) => unreachable!(),
+    };
+    let webview = builder.build(&window)?;
+
+    let mut tray_icon: Option<tray_icon::TrayIcon> = None;
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                window.set_visible(true);
+                window.set_focus();
+                if tray_icon.is_none() {
+                    tray_icon = build_tray_icon();
+                    if tray_icon.is_none() {
+                        eprintln!("Ralo macOS: không tạo được tray icon");
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::FocusMainWindow)
+            | Event::UserEvent(AppEvent::ShowMainWindow) => {
+                window.set_visible(true);
+                window.set_focus();
+            }
+            Event::UserEvent(AppEvent::MenuAction(action)) => match action {
+                MenuAction::Find => {
+                    let _ = webview.evaluate_script(
+                        "window.__raloMacOpenChatSearch && window.__raloMacOpenChatSearch();",
+                    );
+                }
+                MenuAction::ChangeServer => {
+                    let current = load_client_server_url(&data_dir);
+                    CLIENT_IN_SETUP.store(true, std::sync::atomic::Ordering::Release);
+                    CLIENT_ON_SERVER.store(false, std::sync::atomic::Ordering::Release);
+                    set_client_server_origin(None);
+                    let html = build_client_setup_html(current.as_deref(), None);
+                    let _ = webview.load_html(&html);
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+                MenuAction::ShowMainWindow => {
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+                MenuAction::Quit => {
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
+            Event::UserEvent(AppEvent::ConnectServer(url)) => {
+                set_client_server_origin(extract_url_origin(&url));
+                CLIENT_IN_SETUP.store(false, std::sync::atomic::Ordering::Release);
+                CLIENT_ON_SERVER.store(true, std::sync::atomic::Ordering::Release);
+                let _ = webview.load_url(&url);
+                window.set_visible(true);
+                window.set_focus();
+            }
+            Event::UserEvent(AppEvent::ClientSetupError(msg)) => {
+                let json_msg = serde_json::to_string(&msg)
+                    .unwrap_or_else(|_| "\"Địa chỉ máy chủ không hợp lệ.\"".to_string());
+                let script = format!(
+                    "window.__raloClientSetupError && window.__raloClientSetupError({});",
+                    escape_js_json(&json_msg)
+                );
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(AppEvent::AppIpc(cmd)) => {
+                handle_app_ipc_command(cmd);
+            }
+            Event::UserEvent(AppEvent::VideoWindow(_)) => {}
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } if window_id == main_window_id => {
+                window.set_visible(false);
+            }
+            Event::Reopen { .. } => {
+                window.set_visible(true);
+                window.set_focus();
+            }
+            _ => {}
         }
     });
 }
@@ -3104,5 +3806,198 @@ mod tests {
         assert!(sanitize_dropped_paths(&[dir.join("a"), dir.join("b")]).is_empty());
         // Thư mục không được giữ (chỉ file).
         assert!(sanitize_dropped_paths(std::slice::from_ref(&subdir)).is_empty());
+    }
+
+    // Client mode: parse_launch_mode ưu tiên CLI URL hơn env URL, nhận cờ --client/--server/--url và env.
+    #[test]
+    fn parse_launch_mode_handles_cli_and_env() {
+        assert_eq!(parse_launch_mode(&[], None, None), LaunchMode::LocalServer);
+        assert_eq!(
+            parse_launch_mode(&[], Some("0"), Some("   ")),
+            LaunchMode::LocalServer
+        );
+
+        for flag in ["1", "true", "TRUE", "yes", "on"] {
+            assert_eq!(
+                parse_launch_mode(&[], Some(flag), None),
+                LaunchMode::Client { cli_url: None }
+            );
+        }
+
+        assert_eq!(
+            parse_launch_mode(&["--client".to_string()], None, None),
+            LaunchMode::Client { cli_url: None }
+        );
+        assert_eq!(
+            parse_launch_mode(
+                &["--server=https://ralo.example.com".to_string()],
+                None,
+                Some("https://env.example.com"),
+            ),
+            LaunchMode::Client {
+                cli_url: Some("https://ralo.example.com".to_string())
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(
+                &["--server".to_string(), "https://s.example.com".to_string()],
+                None,
+                None,
+            ),
+            LaunchMode::Client {
+                cli_url: Some("https://s.example.com".to_string())
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(
+                &["--url=http://192.168.1.50:8080".to_string()],
+                None,
+                None,
+            ),
+            LaunchMode::Client {
+                cli_url: Some("http://192.168.1.50:8080".to_string())
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(
+                &["--url".to_string(), "https://u.example.com".to_string()],
+                None,
+                Some("https://env.example.com"),
+            ),
+            LaunchMode::Client {
+                cli_url: Some("https://u.example.com".to_string())
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(&[], None, Some("https://env.example.com")),
+            LaunchMode::Client {
+                cli_url: Some("https://env.example.com".to_string())
+            }
+        );
+    }
+
+    // Client mode: normalize_client_server_url chuẩn hóa https/http, bỏ dấu / cuối ở root, từ chối URL lỗi.
+    #[test]
+    fn normalize_client_server_url_validates_and_normalizes() {
+        assert_eq!(
+            normalize_client_server_url("HTTPS://Ralo.Example.COM/"),
+            Ok("https://ralo.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_client_server_url("http://192.168.1.10:8080///"),
+            Ok("http://192.168.1.10:8080".to_string())
+        );
+        assert_eq!(
+            normalize_client_server_url("http://[::1]:3000/"),
+            Ok("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            normalize_client_server_url("https://ralo.example.com/app"),
+            Ok("https://ralo.example.com/app".to_string())
+        );
+
+        assert!(normalize_client_server_url("").is_err());
+        assert!(normalize_client_server_url("   ").is_err());
+        assert!(normalize_client_server_url("https://ralo example.com").is_err());
+        assert!(normalize_client_server_url("https://user:pass@ralo.example.com").is_err());
+        assert!(normalize_client_server_url("https://ralo.example.com/#frag").is_err());
+        assert!(normalize_client_server_url("ftp://ralo.example.com").is_err());
+        assert!(normalize_client_server_url("javascript:alert(1)").is_err());
+        assert!(normalize_client_server_url("ralo.example.com").is_err());
+        assert!(normalize_client_server_url("https://ralo.example.com:0").is_err());
+        assert!(normalize_client_server_url("https://").is_err());
+    }
+
+    // Client mode: extract_url_origin, is_client_origin, is_client_allowed_url.
+    #[test]
+    fn client_origin_and_allowed_urls() {
+        assert_eq!(
+            extract_url_origin("HTTPS://Ralo.Example.COM:8443/chat?x=1#y"),
+            Some("https://ralo.example.com:8443".to_string())
+        );
+        assert_eq!(
+            extract_url_origin("http://192.168.1.2/"),
+            Some("http://192.168.1.2".to_string())
+        );
+        assert_eq!(extract_url_origin("data:text/html,hi"), None);
+        assert_eq!(extract_url_origin("https://u:p@example.com"), None);
+
+        assert!(is_client_origin(
+            "https://ralo.example.com/messages",
+            "https://ralo.example.com"
+        ));
+        assert!(!is_client_origin(
+            "https://evil.example.com/messages",
+            "https://ralo.example.com"
+        ));
+        assert!(!is_client_origin(
+            "http://ralo.example.com/messages",
+            "https://ralo.example.com"
+        ));
+
+        assert!(is_client_allowed_url("about:blank", None));
+        assert!(is_client_allowed_url("blob:https://ralo.example.com/1", None));
+        assert!(is_client_allowed_url("data:text/html,<h1>x</h1>", None));
+        assert!(!is_client_allowed_url("https://ralo.example.com", None));
+        assert!(is_client_allowed_url(
+            "https://ralo.example.com/app",
+            Some("https://ralo.example.com")
+        ));
+        assert!(!is_client_allowed_url(
+            "https://other.example.com",
+            Some("https://ralo.example.com")
+        ));
+    }
+
+    // Client mode: đọc/ghi client.json và parse_client_ipc.
+    #[test]
+    fn client_config_round_trip_and_ipc_parse() {
+        let guard = TempDirGuard::new("client-config");
+        assert_eq!(load_client_server_url(&guard.0), None);
+        assert_eq!(
+            client_config_path(&guard.0),
+            guard.0.join("client.json")
+        );
+
+        save_client_server_url(&guard.0, "https://ralo.example.com/")
+            .expect("lưu client.json");
+        assert_eq!(
+            load_client_server_url(&guard.0),
+            Some("https://ralo.example.com".to_string())
+        );
+
+        std::fs::write(client_config_path(&guard.0), "{broken").expect("write bad json");
+        assert_eq!(load_client_server_url(&guard.0), None);
+
+        assert_eq!(
+            parse_client_ipc(r#"{"type":"save_server","url":"https://ralo.vn"}"#),
+            Some("https://ralo.vn".to_string())
+        );
+        assert_eq!(
+            parse_client_ipc(r#"{"type":"other","url":"https://ralo.vn"}"#),
+            None
+        );
+        assert_eq!(parse_client_ipc("not json"), None);
+    }
+
+    // Client mode: menu_action_for("mac-change-server") và build_client_setup_html thoát XSS.
+    #[test]
+    fn client_menu_action_and_setup_html_escapes_xss() {
+        assert_eq!(
+            menu_action_for("mac-change-server"),
+            Some(MenuAction::ChangeServer)
+        );
+        let html = build_client_setup_html(
+            Some("https://a.com/\"><script>alert(1)</script>"),
+            Some("<img src=x onerror='alert(2)'>"),
+        );
+        assert!(html.contains("https://domain"));
+        assert!(html.contains("http://ip:port"));
+        assert!(html.contains("getUserMedia"));
+        assert!(html.contains("save_server"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=&#39;alert(2)&#39;&gt;"));
     }
 }

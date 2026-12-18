@@ -9,7 +9,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_WORKFLOWS = {"addon.yml", "auto-release.yml", "ci.yml", "image.yml", "macos.yml", "release.yml"}
+EXPECTED_WORKFLOWS = {"addon.yml", "auto-release.yml", "client.yml", "ci.yml", "image.yml", "macos.yml", "release.yml"}
 
 
 class UniqueKeyLoader(yaml.SafeLoader):

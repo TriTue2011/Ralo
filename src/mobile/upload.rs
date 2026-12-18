@@ -1,6 +1,7 @@
 //! Native iOS 261002 timeline (photo/video) & chat media upload (`upload-config` + raw POST < 2 MiB + 2 MiB chunked multipart).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -19,12 +20,36 @@ use crate::mobile::{
 
 pub const MAX_TIMELINE_PHOTO_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_TIMELINE_VIDEO_BYTES: usize = 100 * 1024 * 1024;
-pub const RAW_UPLOAD_THRESHOLD_BYTES: usize = 2 * 1024 * 1024 - 1; // 2_097_151
+pub const RAW_UPLOAD_THRESHOLD_BYTES: usize = 2 * 1024 * 1024; // 2_097_152
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024; // 2_097_152
 const FORM_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
 const SESSION_BOX_HEADER_NAME: &str = "znw-ss-name";
 const SESSION_BOX_HEADER_VALUE: &str = "znw-ss-value";
 const CHUNK_BOUNDARY: &str = "ZiNgMeMoBiLe";
+
+static LAST_CLI_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_cli_file_id_with(last: &AtomicU64, now_ms: i64) -> i32 {
+    let now = now_ms.max(1_i64) as u64;
+    let prev = last
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+            Some(now.max(old.saturating_add(1_u64)))
+        })
+        .unwrap();
+    let seq = now.max(prev.saturating_add(1_u64));
+    // Map strictly monotonic sequence into 1..=i32::MAX (0x7FFF_FFFF) without returning 0 or negative.
+    let mapped = ((seq - 1_u64) % (i32::MAX as u64)) + 1_u64;
+    mapped as i32
+}
+
+pub(crate) fn next_cli_file_id() -> i32 {
+    let now_ms = (crate::auth::now() * 1000.0) as i64;
+    next_cli_file_id_with(&LAST_CLI_FILE_ID, now_ms)
+}
+
+fn should_use_raw_upload(len: usize) -> bool {
+    len < RAW_UPLOAD_THRESHOLD_BYTES
+}
 
 fn form_encode(s: &str) -> String {
     utf8_percent_encode(s, FORM_SAFE).to_string()
@@ -694,7 +719,7 @@ where
     let effective_chunk_size = chunk_size.clamp(256 * 1024, 8 * 1024 * 1024);
 
     for host in list_urls {
-        if params.data.len() < RAW_UPLOAD_THRESHOLD_BYTES {
+        if should_use_raw_upload(params.data.len()) {
             let mut req = client
                 .post(host)
                 .header("Content-Type", "raw")
@@ -951,9 +976,7 @@ where
 {
     ensure_session_not_expired(session)?;
 
-    let now_ms = (crate::auth::now() * 1000.0) as i64;
-    let raw_id = (now_ms & 0x7FFF_FFFF) as i32;
-    let cli_file_id = if raw_id > 0 { raw_id } else { 1_000_001 };
+    let cli_file_id = next_cli_file_id();
 
     let trimmed_override = params
         .upload_config_override
@@ -2547,5 +2570,287 @@ mod tests {
 
         drop(rt);
         server.abort();
+    }
+
+    #[test]
+    fn cli_file_id_is_monotonic_distinct_under_concurrency_and_wraparound() {
+        use std::collections::HashSet;
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let fixed_now_ms = 1_700_000_000_000_i64;
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let c = Arc::clone(&counter);
+            handles.push(std::thread::spawn(move || {
+                let mut ids = Vec::with_capacity(1000);
+                for _ in 0..1000 {
+                    ids.push(next_cli_file_id_with(&c, fixed_now_ms));
+                }
+                ids
+            }));
+        }
+
+        let mut seen = HashSet::with_capacity(8000);
+        for h in handles {
+            for id in h.join().unwrap() {
+                assert!(id > 0, "cli_file_id must be positive, got {id}");
+                assert!(seen.insert(id), "duplicate cli_file_id under concurrency: {id}");
+            }
+        }
+        assert_eq!(seen.len(), 8000);
+
+        // Clock rollback (now_ms moves backward) still produces strictly distinct positive IDs.
+        let before_rollback = next_cli_file_id_with(&counter, fixed_now_ms);
+        let after_rollback_1 = next_cli_file_id_with(&counter, fixed_now_ms - 60_000);
+        let after_rollback_2 = next_cli_file_id_with(&counter, 0);
+        let after_rollback_3 = next_cli_file_id_with(&counter, -12_345);
+        assert!(before_rollback > 0 && seen.insert(before_rollback));
+        assert!(after_rollback_1 > 0 && seen.insert(after_rollback_1));
+        assert!(after_rollback_2 > 0 && seen.insert(after_rollback_2));
+        assert!(after_rollback_3 > 0 && seen.insert(after_rollback_3));
+
+        // Boundary wraparound across i32::MAX (2_147_483_647 -> 1 -> 2, never 0, never negative).
+        let wrap_counter = AtomicU64::new(0);
+        let at_max = next_cli_file_id_with(&wrap_counter, i32::MAX as i64);
+        let wrapped_1 = next_cli_file_id_with(&wrap_counter, i32::MAX as i64);
+        let wrapped_2 = next_cli_file_id_with(&wrap_counter, i32::MAX as i64);
+        assert_eq!(at_max, i32::MAX);
+        assert_eq!(wrapped_1, 1);
+        assert_eq!(wrapped_2, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_emit_pairwise_distinct_cli_file_ids() {
+        use std::collections::HashSet;
+        use tokio::task::JoinSet;
+
+        #[derive(Default)]
+        struct ConcurrentMockState {
+            base_url: String,
+            cli_key_pairs: Vec<(String, String)>,
+        }
+
+        async fn handle_config(
+            State(st): State<Arc<Mutex<ConcurrentMockState>>>,
+            uri: Uri,
+        ) -> Json<Value> {
+            let q: BTreeMap<String, String> = uri
+                .query()
+                .and_then(|qs| reqwest::Url::parse(&format!("http://local.invalid/?{qs}")).ok())
+                .map(|u| {
+                    u.query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cli_file_id = q.get("cliFileId").cloned().unwrap_or_default();
+            let key = q.get("key").cloned().unwrap_or_default();
+            let base_url = {
+                let mut g = st.lock().unwrap();
+                g.cli_key_pairs.push((cli_file_id, key));
+                g.base_url.clone()
+            };
+            Json(json!({
+                "error_code": 0,
+                "data": {
+                    "listUrls": [format!("{base_url}/upload")]
+                }
+            }))
+        }
+
+        async fn handle_upload(_body: Bytes) -> Json<Value> {
+            Json(json!({
+                "error_code": 0,
+                "data": {
+                    "normalUrl": "https://photo-1.zdn.vn/concurrent.jpg",
+                    "thumbUrl": "https://photo-1.zdn.vn/concurrent_thumb.jpg"
+                }
+            }))
+        }
+
+        let state = Arc::new(Mutex::new(ConcurrentMockState::default()));
+        let app = Router::new()
+            .route("/upload-config", get(handle_config))
+            .route("/upload", post(handle_upload))
+            .with_state(Arc::clone(&state));
+        let fake = crate::test_support::FakeZalo::spawn(app).await;
+        let base_url = format!("http://{}", fake.addr);
+        state.lock().unwrap().base_url = base_url.clone();
+        let cfg_url = format!("{base_url}/upload-config");
+
+        let client = reqwest::Client::new();
+        let session = test_session();
+        let jpeg: &'static [u8] =
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+
+        let mut set = JoinSet::new();
+        for i in 0..16 {
+            let c = client.clone();
+            let s = session.clone();
+            let u = cfg_url.clone();
+            set.spawn(async move {
+                let name = format!("concurrent_{i}.jpg");
+                upload_chat_media(
+                    &c,
+                    &s,
+                    jpeg,
+                    &name,
+                    123_456,
+                    false,
+                    ChatUploadKind::Photo,
+                    720,
+                    720,
+                    Some(&u),
+                    None,
+                )
+                .await
+            });
+        }
+
+        let mut ok_count = 0usize;
+        while let Some(joined) = set.join_next().await {
+            let uploaded = joined.unwrap().unwrap();
+            assert_eq!(uploaded.url, "https://photo-1.zdn.vn/concurrent.jpg");
+            ok_count += 1;
+        }
+        assert_eq!(ok_count, 16);
+
+        let pairs = state.lock().unwrap().cli_key_pairs.clone();
+        assert_eq!(pairs.len(), 16);
+        let mut distinct = HashSet::with_capacity(16);
+        for (cli_file_id, key) in pairs {
+            assert_eq!(cli_file_id, key);
+            let parsed = cli_file_id
+                .parse::<i32>()
+                .expect("cliFileId must parse as i32");
+            assert!(parsed > 0, "cliFileId must be positive, got {parsed}");
+            assert!(
+                distinct.insert(parsed),
+                "duplicate cliFileId observed: {parsed}"
+            );
+        }
+        assert_eq!(distinct.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn raw_upload_threshold_boundary_2097151_raw_and_2097152_chunked() {
+        assert_eq!(RAW_UPLOAD_THRESHOLD_BYTES, 2_097_152);
+        assert!(should_use_raw_upload(2_097_151));
+        assert!(!should_use_raw_upload(2_097_152));
+
+        #[derive(Default)]
+        struct BoundaryMockState {
+            base_url: String,
+            headers: Vec<BTreeMap<String, String>>,
+            body_lens: Vec<usize>,
+        }
+
+        async fn handle_config(State(st): State<Arc<Mutex<BoundaryMockState>>>) -> Json<Value> {
+            let base_url = st.lock().unwrap().base_url.clone();
+            Json(json!({
+                "error_code": 0,
+                "data": {
+                    "listUrls": [format!("{base_url}/upload")]
+                }
+            }))
+        }
+
+        async fn handle_upload(
+            State(st): State<Arc<Mutex<BoundaryMockState>>>,
+            request: axum::extract::Request,
+        ) -> Json<Value> {
+            let mut hmap = BTreeMap::new();
+            for (k, v) in request.headers() {
+                if let Ok(vs) = v.to_str() {
+                    hmap.insert(k.as_str().to_ascii_lowercase(), vs.to_owned());
+                }
+            }
+            let body = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            {
+                let mut g = st.lock().unwrap();
+                g.headers.push(hmap);
+                g.body_lens.push(body.len());
+            }
+            Json(json!({
+                "error_code": 0,
+                "data": {
+                    "fileUrl": "https://f24-zpc.zdn.vn/doc/boundary.bin"
+                }
+            }))
+        }
+
+        let state = Arc::new(Mutex::new(BoundaryMockState::default()));
+        let app = Router::new()
+            .route("/upload-config", get(handle_config))
+            .route("/upload", post(handle_upload))
+            .with_state(Arc::clone(&state));
+        let fake = crate::test_support::FakeZalo::spawn(app).await;
+        let base_url = format!("http://{}", fake.addr);
+        state.lock().unwrap().base_url = base_url.clone();
+        let cfg_url = format!("{base_url}/upload-config");
+
+        let client = reqwest::Client::new();
+        let session = test_session();
+
+        let raw_payload = vec![0xAB_u8; 2_097_151];
+        let raw_res = upload_chat_media(
+            &client,
+            &session,
+            &raw_payload,
+            "raw.bin",
+            123_456,
+            false,
+            ChatUploadKind::File,
+            0,
+            0,
+            Some(&cfg_url),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_res.url, "https://f24-zpc.zdn.vn/doc/boundary.bin");
+
+        let chunked_payload = vec![0xCD_u8; 2_097_152];
+        let chunked_res = upload_chat_media(
+            &client,
+            &session,
+            &chunked_payload,
+            "chunked.bin",
+            123_456,
+            false,
+            ChatUploadKind::File,
+            0,
+            0,
+            Some(&cfg_url),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chunked_res.url, "https://f24-zpc.zdn.vn/doc/boundary.bin");
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.headers.len(), 2);
+        assert_eq!(g.body_lens.len(), 2);
+
+        // 2_097_151 bytes: raw POST
+        assert_eq!(
+            g.headers[0].get("content-type").map(String::as_str),
+            Some("raw")
+        );
+        assert_eq!(g.body_lens[0], 2_097_151);
+
+        // 2_097_152 bytes: chunked multipart POST
+        assert!(
+            g.headers[1]
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary=ZiNgMeMoBiLe"))
+        );
+        assert_eq!(
+            g.headers[1].get("apiver").map(String::as_str),
+            Some("2")
+        );
+        assert!(g.body_lens[1] > 2_097_152);
     }
 }

@@ -715,6 +715,15 @@ static CHAT_THEME_CATALOG_CACHE: std::sync::LazyLock<
     ))
 });
 
+/// Xoá danh mục hình nền chat đệm theo `uid` khi đăng xuất phiên Điện thoại.
+pub(super) fn clear_chat_theme_catalog_cache_for_uid(uid: i64) {
+    let prefix = format!("{uid}:");
+    CHAT_THEME_CATALOG_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_prefix(&prefix);
+}
+
 /// Đóng gói tham số 12 byte LE cho lệnh `1565` (`getListChatThemes`: `page`, `count`, `lastId`).
 pub fn build_chat_themes_catalog_params(page: i32, count: i32, last_id: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
@@ -7083,5 +7092,30 @@ mod tests {
         let saved = hist.iter().find(|m| m["id"] == "9201").unwrap();
         assert_eq!(saved["global_msg_id"], "9201");
         assert_eq!(saved["text"], "Ghi chu tren may chu");
+    }
+
+    #[test]
+    fn clear_chat_theme_catalog_cache_for_uid_only_drops_that_uid() {
+        let entry = CachedChatThemeCatalog {
+            items: Vec::new(),
+            expired_secs: 60,
+            expires_at: std::time::Instant::now() + Duration::from_secs(60),
+        };
+        {
+            let mut guard = CHAT_THEME_CATALOG_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert("990001:1".to_owned(), entry.clone());
+            guard.insert("990002:1".to_owned(), entry);
+        }
+
+        clear_chat_theme_catalog_cache_for_uid(990001);
+
+        let mut guard = CHAT_THEME_CATALOG_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(guard.get_cloned("990001:1").is_none());
+        assert!(guard.get_cloned("990002:1").is_some());
+        guard.remove("990002:1");
     }
 }
