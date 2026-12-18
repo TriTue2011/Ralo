@@ -47,3 +47,7 @@ ocr-rules.json
 target-drive-*.log
 .build-tools/
 .mobile-*.log
+
+# Local verification for the information page
+/.kiem-chung/
+/anh-chu-may/

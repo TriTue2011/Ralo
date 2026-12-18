@@ -543,7 +543,7 @@ test("1. Tin group.add.admin đã chuẩn hoá dựng .sysmsg giữa màn, icon 
   assert.equal(xssNodes[1].querySelectorAll("img").length, 0);
 });
 
-test("2. Tin đặt tự xoá dựng .syswrap với .sys-divider trước .sysmsg, nút .sysact 'Thay đổi' mở bảng thông tin và focus #info-zalo-ttl", async () => {
+test("2. Tin đặt tự xoá dựng .syswrap với .sys-divider trước .sysmsg, nút .sysact 'Thay đổi' mở trang con tự xoá và focus #info-zalo-ttl", async () => {
   const vmEnv = createMobileAppVm({
     fetchHandler: async (cleanUrl) => {
       if (cleanUrl === "/api/svc/get_auto_delete_chat") {
@@ -602,9 +602,10 @@ test("2. Tin đặt tự xoá dựng .syswrap với .sys-divider trước .sysms
   assert.ok(actBtn, "phải có nút .sysact");
   assert.equal(actBtn.textContent, "Thay đổi");
 
-  // Bấm nút trên desktop: mở bảng thông tin bên phải (S.info = true) và focus #info-zalo-ttl
+  // Lối tắt mở trang con tự xoá bên phải và focus ô thời gian.
   actBtn.click();
   assert.equal(hooks.S.info, true);
+  assert.equal(hooks.S.infoSub, "server_ttl");
   assert.equal(byId.get("app").dataset.info, "on");
   await flush(20);
   const ttlSel = byId.get("info-zalo-ttl");
@@ -774,6 +775,7 @@ test("5. parseAutoDeleteTtlForRow() đọc cả ĐT lẫn PC, zaloAutoDeleteRow 
   hooks.syncInfo();
   await flush(20);
 
+  byId.get("info-server-ttl").click();
   const ttlSel = byId.get("info-zalo-ttl");
   const msgIn = byId.get("msg-in");
   assert.ok(ttlSel);
@@ -801,7 +803,8 @@ test("5. parseAutoDeleteTtlForRow() đọc cả ĐT lẫn PC, zaloAutoDeleteRow 
   assert.equal(ttlSel.value, "0");
   assert.equal(msgIn.getAttribute("data-placeholder"), "Nhập tin nhắn…");
 
-  // SSE auto_delete_ttl bật lại 7 ngày -> cập nhật select -> "7" và placeholder -> "Tin nhắn tự xóa"
+  // SSE cập nhật cả hàng tóm tắt và giá trị đang nằm trong trang con đã đóng.
+  byId.get("info").querySelector(".info-h.sub .back").click();
   eventSources[0].emit("auto_delete_ttl", {
     thread_type: "group",
     thread_id: "901",
@@ -809,6 +812,9 @@ test("5. parseAutoDeleteTtlForRow() đọc cả ĐT lẫn PC, zaloAutoDeleteRow 
   });
   assert.equal(hooks.S.conv["group|901"].auto_delete_ttl, 604800000);
   assert.equal(hooks.S.cur.auto_delete_ttl, 604800000);
+  const ttlRow = byId.get("info-server-ttl");
+  assert.equal(ttlRow.querySelector(".apk-row-val").textContent, "7 ngày");
+  ttlRow.click();
   assert.equal(ttlSel.value, "7");
   assert.equal(msgIn.getAttribute("data-placeholder"), "Tin nhắn tự xóa");
 });
@@ -843,7 +849,7 @@ test("6. Hợp đồng CSS cho khổ 348px chữ 18,8px + màn rộng + Safari 1
   const sysFnStart = appJs.indexOf("const SYS_ICON_MAP =");
   const sysFnEnd = appJs.indexOf("function isVideoCallRecord");
   const ttlFnStart = appJs.indexOf("const DEFAULT_MSG_PLACEHOLDER =");
-  const ttlFnEnd = appJs.indexOf("function muteRow(");
+  const ttlFnEnd = appJs.indexOf("function setInfoMute(");
   const sseIdx = appJs.indexOf("auto_delete_ttl: (e) =>");
   assert.ok(sysFnStart >= 0 && sysFnEnd > sysFnStart);
   assert.ok(ttlFnStart >= 0 && ttlFnEnd > ttlFnStart);

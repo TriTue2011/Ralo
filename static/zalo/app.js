@@ -316,7 +316,7 @@ const S = {
   filter: { chats: "all", contacts: "friends", calls: "all" }, kind: "all", cmenu: "friends", csort: "az", cfilter: "all",
   cur: null, msgs: [], files: {}, lastTime: 0, pollT: null, stick: true, info: false, threadCache: new Map(),
   unreadNewIds: [], unreadNewSet: new Set(), seenInflight: false,
-  infoMediaTab: "media", infoMediaAll: false,
+  infoMediaTab: "media",
   hasMore: false, nextOffset: 0, incNextOffset: 0, loadingMore: false, chatSearch: { open: false, q: "", matches: [], idx: -1 },
   groupPins: null, pinExpanded: false, pinTopics: null, pinBoardVersion: 0,
   stickerUrls: new Map(), stickerSpriteMeta: new Map(), stickerCatLoaded: new Set(), stickerCatInflight: new Map(), stickerDetailInflight: new Map(), stickerDetailFetched: new Set(),
@@ -1229,6 +1229,7 @@ function openInfoSub(row, sub, opts) {
   if (!row || !sub) return;
   S.infoSub = sub;
   S.infoSubKey = rowKey(row);
+  if (sub === "ralo_ttl" && S.xi?.key === S.infoSubKey) S.xi.raloTtl = null;
   S.infoSubBack = (opts && opts.back) || null;
   if (sub === "gmembers") { S.gmTab = (opts && opts.tab) || "all"; S.xm = null; }
   else if (sub === "gpending") { S.xp = null; }
@@ -1239,6 +1240,8 @@ function openInfoSub(row, sub, opts) {
     pushNavState({ raloNav: true, view: "infosub", type: row.type, id: String(row.id), sub, subBack: S.infoSubBack });
   }
   syncInfo();
+  const pane = $("info");
+  if (pane) pane.scrollTop = 0;
 }
 function closeInfoSub(row, backTo) {
   S.infoSub = backTo || null;
@@ -1249,6 +1252,8 @@ function closeInfoSub(row, backTo) {
       : { raloNav: true, view: "info", type: row.type, id: String(row.id) }, { replace: true });
   }
   syncInfo();
+  const pane = $("info");
+  if (pane) pane.scrollTop = 0;
 }
 function closeOpenDialogs() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return 0;
@@ -3186,7 +3191,7 @@ function openThread(row, opts) {
   S.infoPage = false; S.infoSub = null; S.infoSubBack = null; S.info = false;     // bảng Thông tin LUÔN ẩn: chỉ mở khi bấm nút «Thông tin» hoặc bấm vào ảnh/tên ở đầu khung chat
   resetScrollDownState();
   setStickBottom(true, { force: true, reset: true });
-  S.infoMediaTab = "media"; S.infoMediaAll = false; closeLightbox();
+  S.infoMediaTab = "media"; closeLightbox();
   S.loadingMore = false; closeChatSearch(true);
   S.groupPins = null; S.pinExpanded = false; S.pinTopics = null;
   S.sel = null; renderSelBar(); closeReactionSheet(); $("mentions").hidden = true; closeStickers(); hidePinBar(); cancelRecord();
@@ -6978,7 +6983,6 @@ function threadInfoRenderSig() {
     rowKey(S.cur),
     S.infoSub || "",
     S.infoMediaTab || "",
-    S.infoMediaAll ? "1" : "0",
     S.calls && S.calls.active ? "1" : "0",
     S.msgs.length,
     S.deleted.size,
@@ -9204,6 +9208,7 @@ function setThreadZaloTtl(row, ttlMs) {
   if (S.conv && S.conv[rk]) S.conv[rk].auto_delete_ttl = ms;
   if (!S.zaloTtlByThread) S.zaloTtlByThread = {};
   S.zaloTtlByThread[rk] = ms > 0 ? Math.max(1, Math.round(ms / 86400000)) : 0;
+  if (S.xi?.key === rk) S.xi.syncServerTtl?.(S.zaloTtlByThread[rk]);
   if (S.cur && rowKey(S.cur) === rk) {
     S.cur.auto_delete_ttl = ms;
     syncComposerPlaceholder(S.cur);
@@ -11472,6 +11477,10 @@ function applyThreadAutoDeleteData(tKey, kind, tid, data) {
     loadedAt: Date.now(),
     seq,
   };
+  if (S.xi?.key === tKey) {
+    if (S.xi.raloTtlValue) S.xi.raloTtlValue.textContent = infoRaloTtlLabel(tKey);
+    S.xi.raloTtl?.syncRule?.();
+  }
   patchMsgCountdowns();
   syncCountdownTimer();
   if (typeof syncComposerPlaceholder === "function") syncComposerPlaceholder();
@@ -12196,8 +12205,10 @@ function refreshPeople() {
   }
   if (S.xm && S.xm.key === rowKey(S.cur) && S.xm.refresh) S.xm.refresh();
   if (S.xp && S.xp.key === rowKey(S.cur) && S.xp.refresh) S.xp.refresh();
-  if (S.xi && S.xi.key === rowKey(S.cur) && S.xi.refreshMembers) S.xi.refreshMembers();
   const infoOpen = (S.info && S.tab === "chats" && root.dataset.bp !== "phone") || S.infoPage;
+  if (infoOpen && !S.infoSub && S.xi?.key === rowKey(S.cur)) {
+    syncAvatarEl(S.xi.heroAvatar?.firstElementChild, infoHeroAvatarRow(S.cur), "xl");
+  }
   if (infoOpen && (msgPeopleChanged || !$("info").children || !$("info").children.length || $("info").dataset.infoRenderSig !== threadInfoRenderSig())) {
     const list = $("info").querySelector(".imembers"), scroll = list ? list.scrollTop : 0;
     syncInfo(); const updated = $("info").querySelector(".imembers"); if (updated) updated.scrollTop = scroll;
@@ -12975,15 +12986,15 @@ function extractSafeLinks(text) {
   }
   return out;
 }
-function collectThreadMedia(msgs) {
+function collectThreadMedia(msgs, photoLimit = 0) {
   const media = [], files = [], links = [], seenLinks = new Set();
   const showExpired = isShowExpiredEnabled(S.cur);
   const nowSec = Date.now() / 1000;
   for (let i = (msgs || []).length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (!m || S.deleted.has(m._id) || S.recalled.has(m._id) || m.kind === "system" || (!showExpired && isArchivedHiddenMsg(m, nowSec))) continue;
-    const imgUrl = safeMediaHref(photoSrc(m) || m.file_url || m.thumb_url);
-    if (isImageMsg(m) && imgUrl) {
+    const imgUrl = isImageMsg(m) ? safeMediaHref(photoSrc(m) || m.file_url || m.thumb_url) : "";
+    if (imgUrl) {
       media.push({
         kind: "photo",
         id: m._id,
@@ -12992,6 +13003,9 @@ function collectThreadMedia(msgs) {
         name: m.file_name || "Ảnh",
         msg: m,
       });
+      if (photoLimit && media.length === photoLimit) break;
+    } else if (photoLimit) {
+      continue;
     } else if (isVideoMsg(m) && (mediaSrc(m) || m.file_url || m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb))) {
       const rawVThumb = m.thumb_url || (m.raw && m.raw.content && m.raw.content.thumb) || "";
       media.push({
@@ -13012,7 +13026,7 @@ function collectThreadMedia(msgs) {
       const href = safeMediaHref(dl ? downloadUrl(m) : (mediaSrc(m) || m.file_url || ""));
       files.push({ id: m._id, name, size, ext, href, download: !!dl, time: fmtDT(m._t), msg: m });
     }
-    if (m.text) {
+    if (!photoLimit && m.text) {
       const isText = (m.kind || "text") === "text";
       for (const lk of extractSafeLinks(m.text)) {
         if (!isText && m.file_url && lk.url === m.file_url) continue;
@@ -13024,33 +13038,31 @@ function collectThreadMedia(msgs) {
   }
   return { media, files, links };
 }
-function renderArchiveContent(row, opts) {
-  const showAll = !!(opts && opts.showAll);
+function archivePhoto(item) {
+  return h("a", {
+    href: item.src || item.thumb,
+    target: "_blank",
+    rel: "noopener",
+    title: item.name,
+    onclick: (e) => openPhotoFromClick(e, item.msg),
+  }, h("img", { src: item.thumb || item.src, alt: item.name, loading: "lazy" }));
+}
+function infoArchiveSubPage(row) {
   const arch = collectThreadMedia(S.msgs);
   const tab = ["media", "files", "links"].includes(S.infoMediaTab) ? S.infoMediaTab : "media";
   const tabs = h("div", { class: "info-mtabs", role: "tablist" },
-    h("button", { class: "info-mtab" + (tab === "media" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "media"), onclick: () => { S.infoMediaTab = "media"; if (!showAll) S.infoMediaAll = false; renderInfo(); } }, "Ảnh/Video (" + arch.media.length + ")"),
-    h("button", { class: "info-mtab" + (tab === "files" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "files"), onclick: () => { S.infoMediaTab = "files"; if (!showAll) S.infoMediaAll = false; renderInfo(); } }, "Tệp (" + arch.files.length + ")"),
-    h("button", { class: "info-mtab" + (tab === "links" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "links"), onclick: () => { S.infoMediaTab = "links"; if (!showAll) S.infoMediaAll = false; renderInfo(); } }, "Link (" + arch.links.length + ")"));
+    h("button", { class: "info-mtab" + (tab === "media" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "media"), onclick: () => { S.infoMediaTab = "media"; renderInfo(); } }, "Ảnh/Video (" + arch.media.length + ")"),
+    h("button", { class: "info-mtab" + (tab === "files" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "files"), onclick: () => { S.infoMediaTab = "files"; renderInfo(); } }, "Tệp (" + arch.files.length + ")"),
+    h("button", { class: "info-mtab" + (tab === "links" ? " on" : ""), type: "button", role: "tab", "aria-selected": String(tab === "links"), onclick: () => { S.infoMediaTab = "links"; renderInfo(); } }, "Link (" + arch.links.length + ")"));
   const jump = (id) => {
     closeInfoPage();
     scrollToMessage({ global_msg_id: id });
   };
-  let body = null, total = 0, defLimit = 8;
+  let body;
   if (tab === "media") {
-    total = arch.media.length;
-    defLimit = 8;
-    const shown = (showAll || S.infoMediaAll) ? arch.media : arch.media.slice(0, defLimit);
+    const shown = arch.media;
     body = shown.length ? h("div", { class: "igrid" }, shown.map((item) => {
-      if (item.kind === "photo") {
-        return h("a", {
-          href: item.src || item.thumb || "#",
-          target: "_blank",
-          rel: "noopener",
-          title: item.name || "Ảnh",
-          onclick: (e) => openPhotoFromClick(e, item.msg),
-        }, h("img", { src: item.thumb || item.src, alt: item.name || "Ảnh", loading: "lazy" }));
-      }
+      if (item.kind === "photo") return archivePhoto(item);
       return h("button", {
         class: "vid-tile",
         type: "button",
@@ -13064,9 +13076,7 @@ function renderArchiveContent(row, opts) {
       }, item.thumb ? h("img", { src: item.thumb, alt: item.name || "Video", loading: "lazy" }) : h("span", { class: "vid-ph" }, svg("video")), h("span", { class: "vid-badge", "aria-hidden": "true" }, "▶"));
     })) : h("p", { class: "inote" }, "Chưa có ảnh/video nào được tải trong cuộc trò chuyện này.");
   } else if (tab === "files") {
-    total = arch.files.length;
-    defLimit = 6;
-    const shown = (showAll || S.infoMediaAll) ? arch.files : arch.files.slice(0, defLimit);
+    const shown = arch.files;
     body = shown.length ? h("div", { class: "imembers" }, shown.map((item) => {
       const linkProps = item.href
         ? (item.download
@@ -13081,9 +13091,7 @@ function renderArchiveContent(row, opts) {
         item.id ? h("button", { class: "btn sm", type: "button", title: "Đi tới tin nhắn", onclick: () => jump(item.id) }, "Xem") : null);
     })) : h("p", { class: "inote" }, "Chưa có tệp nào.");
   } else {
-    total = arch.links.length;
-    defLimit = 6;
-    const shown = (showAll || S.infoMediaAll) ? arch.links : arch.links.slice(0, defLimit);
+    const shown = arch.links;
     body = shown.length ? h("div", { class: "imembers" }, shown.map((item) => h("div", { class: "imember link-row" },
       h("div", { class: "link-main" },
         h("div", { class: "ldom" }, item.host),
@@ -13091,36 +13099,26 @@ function renderArchiveContent(row, opts) {
         item.time ? h("div", { class: "inote" }, item.time) : null),
       item.msgId ? h("button", { class: "btn sm", type: "button", title: "Đi tới tin nhắn", onclick: () => jump(item.msgId) }, "Xem") : null))) : h("p", { class: "inote" }, "Chưa có liên kết nào.");
   }
-  const toggleBtn = (!showAll && total > defLimit)
-    ? h("button", { class: "btn sm info-more-btn", type: "button", onclick: () => { S.infoMediaAll = !S.infoMediaAll; renderInfo(); } }, S.infoMediaAll ? "Thu gọn" : "Xem tất cả (" + total + ")")
-    : null;
   const moreHistBtn = S.hasMore
     ? h("button", { class: "btn sm info-more-btn", type: "button", disabled: !!S.loadingMore, onclick: () => loadMoreHistory().then(() => { if (S.cur === row) syncInfo(); }) }, S.loadingMore ? "Đang tải…" : "Tải thêm tin cũ…")
     : null;
-  const foot = (toggleBtn || moreHistBtn) ? h("div", { class: "info-arch-foot" }, toggleBtn, moreHistBtn) : null;
-  return { tabs, body, foot };
+  return h("div", { class: "isec info-arch" }, tabs, body,
+    moreHistBtn ? h("div", { class: "info-arch-foot" }, moreHistBtn) : null);
 }
-function renderInfoArchive(row) {
-  const { tabs, body, foot } = renderArchiveContent(row, { showAll: false });
-  const archHead = h("div", { class: "apk-arch-head" },
-    h("span", { class: "apk-row-ic" }, svg("folder_media")),
-    h("button", {
-      class: "apk-arch-title apk-arch-title-btn",
-      type: "button",
-      onclick: () => openInfoSub(row, "archive"),
-    }, "Ảnh, file, link"),
-    h("button", {
-      class: "icon-btn apk-arch-go",
-      type: "button",
-      "aria-label": "Mở kho ảnh, file, link",
-      title: "Xem tất cả",
-      onclick: () => openInfoSub(row, "archive"),
-    }, svg("arrow_right")));
-  return h("section", { class: "isec info-arch" }, archHead, tabs, body, foot);
-}
-function infoArchiveSubPage(row) {
-  const { tabs, body, foot } = renderArchiveContent(row, { showAll: true });
-  return h("div", { class: "isec info-arch" }, tabs, body, foot);
+function renderInfoArchive(row, related) {
+  const photos = collectThreadMedia(S.msgs, 4).media;
+  const openArchive = () => openInfoSub(row, "archive");
+  return h("section", { class: "isec info-arch" },
+    apkRow({ icon: "folder_media", label: "Ảnh, file, link", chev: !photos.length, onclick: openArchive }),
+    photos.length ? h("div", { class: "info-archive-preview" },
+      photos.map(archivePhoto),
+      h("button", {
+        class: "apk-arch-go",
+        type: "button",
+        "aria-label": "Mở kho ảnh, file, link",
+        onclick: openArchive,
+      }, svg("arrow_right"))) : null,
+    related);
 }
 function renderGroupLinkBody(el, row, lk, isAdmin) {
   const linkState = parseGroupLinkState(lk);
@@ -13183,7 +13181,7 @@ function infoGroupBoardSubPage(row) {
 }
 function infoCommonGroupsSubPage(row) {
   const key = rowKey(row);
-  const common = S.groups.filter((gr) => (gr.member_ids || []).concat((gr.members || []).map((m) => (typeof m === "object" ? m.id || m.userId : m))).map(String).includes(row.id));
+  const common = commonGroups(row);
   const listEl = h("div", { class: "imembers", style: "max-height:none" }, common.length ? common.map((gr) => h("button", {
     type: "button",
     class: "imember apk-common-btn",
@@ -13208,17 +13206,45 @@ function infoCommonGroupsSubPage(row) {
   }
   return h("div", { class: "isec" }, listEl);
 }
-function infoSubtitle(row) {
-  if (row.type === "group") return "Nhóm";
-  let base = "";
-  if (isCloudRow(row)) base = "Cloud của tôi";
-  else if (isBotRow(row)) base = "Bot · Đã xác thực";
-  else if (isOaRow(row)) base = "Official Account · Đã xác thực";
-  else {
-    const c = S.conv[rowKey(row)] || {};
-    base = (c.stranger || row.stranger) ? "Người lạ (không có trong danh bạ)" : "Bạn bè";
-  }
-  return row.description ? base + " · " + row.description : base;
+function commonGroups(row) {
+  return S.groups.filter((group) => [
+    ...(group.member_ids || []),
+    ...(group.members || []).map((member) => typeof member === "object" ? member?.id || member?.userId : member),
+  ].some((id) => id != null && String(id) === String(row.id)));
+}
+function addToGroupSubPage(row) {
+  const common = new Set(commonGroups(row));
+  const groups = S.groups.filter((group) => !common.has(group));
+  const list = h("div", { class: "isec" });
+  put(list, groups.length ? groups.map((group) => {
+    const name = displayName(group, { type: "group", id: group.id });
+    return apkRow({
+      icon: "users",
+      label: name,
+      onclick: async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try {
+          const added = await infoAct("Đã thêm vào nhóm " + name,
+            () => svcOn(group, "add_user_to_group", { member_id: row.id }),
+            "Thêm " + displayName(row) + " vào nhóm “" + name + "”?");
+          if (added && S.cur && rowKey(S.cur) === rowKey(row) && S.infoSub === "add_group") closeInfoSub(row);
+        } finally {
+          button.disabled = false;
+        }
+      },
+    });
+  }) : h("p", { class: "inote" }, "Không còn nhóm nào."));
+  return list;
+}
+function infoHeroAvatarRow(row, members) {
+  if (row.type !== "group" || safeUrl(row.avatar) || row.top_members?.length) return row;
+  const top = (members || memberRows(row)).slice(0, 4);
+  return top.length ? { ...row, top_members: top, list_member_count: row.list_member_count || row.member_count } : row;
+}
+function infoRaloTtlLabel(key) {
+  const rule = S.threadAd?.key === key ? S.threadAd.rule : null;
+  return rule?.seconds > 0 ? formatDurationVi(rule.seconds) : "Đang tắt";
 }
 function apkRow(opts) {
   const o = opts || {};
@@ -13302,6 +13328,7 @@ function openInfoEditMenu(row, anchor) {
     }
     items.push({ label: "Đổi hình nền", icon: "palette", run: () => openWallpaperPicker("chat") });
   }
+  items.push({ label: "Chép ID", icon: "copy", run: () => copyText(row.id, "ID") });
   popup(anchor, items, { right: false });
 }
 function infoOrganizeSubPage(row) {
@@ -13428,10 +13455,22 @@ function renderInfo(argRow) {
     return put(box, infoSubHead("Nhóm chung"), infoCommonGroupsSubPage(row));
   }
   const ex = infoExtras(row);
-  const fullSub = infoSubtitle(row);
-  const headerAvRow = (isGroup && !safeUrl(row.avatar) && !(row.top_members && row.top_members.length) && members.length)
-    ? Object.assign({}, row, { top_members: members.slice(0, 4) })
-    : row;
+  const mainSub = S.infoSubKey === rowKey(row) ? S.infoSub : null;
+  if (!isGroup && !isSpecialRow(row) && mainSub === "add_group") {
+    return put(box, infoSubHead("Thêm vào nhóm"), addToGroupSubPage(row));
+  }
+  if (mainSub === "notifications") {
+    return put(box, infoSubHead("Thông báo"), ex.notifications);
+  }
+  if (!isSpecialRow(row) && mainSub === "server_ttl") {
+    return put(box, infoSubHead("Tin nhắn tự xoá (máy chủ)"), ex.serverTtl);
+  }
+  if (!isSpecialRow(row) && mainSub === "ralo_ttl") {
+    return put(box, infoSubHead("Tin nhắn tự xoá (Ralo)"),
+      h("div", { class: "isec" }, ex.raloTtl ??= raloAutoDeleteQuickRow(row, isGroup ? "group" : "user")));
+  }
+  ex.raloTtlValue.textContent = infoRaloTtlLabel(ex.key);
+  put(ex.heroAvatar, avatar(infoHeroAvatarRow(row, members), "xl"));
   const editBtn = h("button", {
     class: "icon-btn",
     id: "btn-info-edit",
@@ -13449,21 +13488,18 @@ function renderInfo(argRow) {
       h("span", { class: "info-h-title" }, "Thông tin"),
       editBtn),
     h("div", { class: "info-top" },
-      avatar(headerAvRow, "xl"),
+      ex.heroAvatar,
       isGroup
         ? h("div", { class: "info-name-row" }, h("div", { class: "info-name" }, displayName(row)), ex.renameSlot)
         : h("div", { class: "info-name" }, displayName(row)),
-      h("div", { class: "info-sub" }, fullSub),
-      h("div", { style: "margin-top:.375rem;display:flex;justify-content:center;align-items:center;gap:.25rem" },
-        h("span", { class: "mono" }, row.id),
-        h("button", { class: "icon-btn", type: "button", "aria-label": "Sao chép threadId", title: "Sao chép threadId", onclick: () => copyText(row.id, "threadId") }, svg("copy"))),
+      isSpecialRow(row) ? h("div", { class: "info-sub" }, specialKindLabel(row), row.description ? " · " + row.description : "") : null,
       ex.top),
-    renderInfoArchive(row),
+    renderInfoArchive(row, ex.related),
     ex.rest,
     raloSec);
 }
 
-// ---- quản lý nhóm / hội thoại trong bảng «Thông tin» (đối chiếu màn hình «Thông tin», «Quản lý nhóm» và «Thành viên» của Zalo di động) ----
+// ---- quản lý nhóm / hội thoại trong bảng «Thông tin» (đối chiếu màn hình «Thông tin», «Quản lý nhóm» và «Thành viên» của ứng dụng điện thoại) ----
 const GROUP_PERM = [
   ["blockName", "Quyền sửa thông tin nhóm"],
   ["lockCreatePost", "Quyền tạo ghi chú, nhắc hẹn"],
@@ -13795,7 +13831,8 @@ function openZaloTtlSettings(row) {
     S.infoPage = true;
     if (!wasOpen) pushNavState({ raloNav: true, view: "info", type: target.type, id: String(target.id) });
   } else S.info = true;
-  syncInfo();
+  if (isSpecialRow(target)) { syncInfo(); return; }
+  openInfoSub(target, "server_ttl");
   const targetKey = rowKey(target);
   const focusTtlEl = () => {
     const el = $("info-zalo-ttl");
@@ -13804,13 +13841,13 @@ function openZaloTtlSettings(row) {
     if (typeof el.focus === "function") el.focus();
     return true;
   };
-  if (focusTtlEl() || isSpecialRow(target)) return;
+  if (focusTtlEl()) return;
   let microTries = 0;
   let timerTries = 0;
   const retry = () => {
     if (!S.cur || rowKey(S.cur) !== targetKey) return;
     if (!(S.info || S.infoPage)) return;
-    if (focusTtlEl()) return;
+    if (S.infoSub !== "server_ttl" || focusTtlEl()) return;
     if (microTries < 30) {
       microTries++;
       Promise.resolve().then(retry);
@@ -13822,7 +13859,12 @@ function openZaloTtlSettings(row) {
   Promise.resolve().then(retry);
 }
 function isDefinedNumVal(v) {
-  return v !== null && v !== undefined && Number.isFinite(Number(v));
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0;
+  if (typeof v !== "string") return false;
+  const s = v.trim();
+  if (!s) return false;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0;
 }
 function parseAutoDeleteTtlForRow(res, row, kind) {
   if (!res || !row || row.id === null || row.id === undefined) return null;
@@ -13860,6 +13902,7 @@ function parseAutoDeleteTtlForRow(res, row, kind) {
     bucket = res[bucketKey];
   }
   let hasContainer = Boolean(bucket);
+  let hasMatchedInvalid = false;
   if (bucket) {
     for (let i = 0; i < candIds.length; i++) {
       const cid = candIds[i];
@@ -13870,6 +13913,7 @@ function parseAutoDeleteTtlForRow(res, row, kind) {
       } else if (isDefinedNumVal(val)) {
         return Number(val);
       }
+      hasMatchedInvalid = true;
     }
   }
   let list = [];
@@ -13882,11 +13926,12 @@ function parseAutoDeleteTtlForRow(res, row, kind) {
   for (let i = 0; i < candIds.length; i++) {
     const cid = candIds[i];
     const match = list.find((c) => c && String(c.destId ?? c.thread_id ?? c.id ?? "") === cid);
-    if (match && isDefinedNumVal(match.ttl)) {
-      return Number(match.ttl);
+    if (match) {
+      if (isDefinedNumVal(match.ttl)) return Number(match.ttl);
+      hasMatchedInvalid = true;
     }
   }
-  return hasContainer ? 0 : null;
+  return hasContainer && !hasMatchedInvalid ? 0 : null;
 }
 function applyZaloTtlSelectDays(sel, rawDays) {
   if (!sel) return 0;
@@ -13899,32 +13944,37 @@ function applyZaloTtlSelectDays(sel, rawDays) {
   if (sel.dataset) sel.dataset.curDays = String(days);
   return days;
 }
-function zaloAutoDeleteRow(row, kind, x) {
-  let curDays = 0;
+function serverAutoDeleteControls(row, kind, x, status, errHint) {
   let userTouched = false;
+  let hasKnown = false;
   const opts = [[0, "Tắt"], [1, "1 ngày"], [7, "7 ngày"], [14, "14 ngày"], [30, "30 ngày"]];
   const sel = h("select", { id: "info-zalo-ttl", "aria-label": "Tin nhắn tự xoá (máy chủ)" },
     opts.map(([v, t]) => h("option", { value: String(v) }, t)));
-  sel.value = "0";
-  if (sel.dataset) sel.dataset.curDays = "0";
-  let initialTtl = null;
-  if (row && row.auto_delete_ttl !== null && row.auto_delete_ttl !== undefined) {
-    initialTtl = row.auto_delete_ttl;
-  } else if (row && row.id !== null && row.id !== undefined && S.conv) {
-    const conv = S.conv[rowKey(row)];
-    if (conv && conv.auto_delete_ttl !== null && conv.auto_delete_ttl !== undefined) {
-      initialTtl = conv.auto_delete_ttl;
+  const update = (days) => {
+    if (days === null || days === undefined || typeof days === "boolean" || !Number.isFinite(Number(days))) {
+      hasKnown = false;
+      applyZaloTtlSelectDays(sel, 0);
+      status.textContent = "Chưa rõ";
+      return;
     }
-  }
-  if (isDefinedNumVal(initialTtl)) {
-    curDays = applyZaloTtlSelectDays(sel, Math.round(Number(initialTtl) / 86400000));
-  }
-  const errHint = h("small", { id: "info-zalo-ttl-err", class: "inote", hidden: true }, "");
+    hasKnown = true;
+    const current = applyZaloTtlSelectDays(sel, Number(days));
+    status.textContent = current ? current + " ngày" : "Đang tắt";
+  };
+  const initialTtl = row.auto_delete_ttl ?? S.conv?.[rowKey(row)]?.auto_delete_ttl;
+  const hasInitialTtl = initialTtl !== null && initialTtl !== undefined && typeof initialTtl !== "boolean"
+    && String(initialTtl).trim() !== "" && Number.isFinite(Number(initialTtl));
+  const initMs = hasInitialTtl ? Number(initialTtl) : NaN;
+  let initDays = null;
+  if (hasInitialTtl) initDays = initMs > 0 ? Math.max(1, Math.round(initMs / 86400000)) : 0;
+  update(initDays);
+  x.syncServerTtl = (days) => {
+    userTouched = true;
+    update(days);
+  };
   sel.addEventListener("change", async () => {
     userTouched = true;
     const wantDays = Number(sel.value);
-    const datasetDays = sel.dataset && isDefinedNumVal(sel.dataset.curDays) ? Number(sel.dataset.curDays) : curDays;
-    const prevDays = datasetDays;
     sel.disabled = true;
     try {
       const res = await api("/api/svc/update_auto_delete_chat", "POST", {
@@ -13933,11 +13983,10 @@ function zaloAutoDeleteRow(row, kind, x) {
         ttl: wantDays * 86400000,
       });
       if (res && res.error) {
-        applyZaloTtlSelectDays(sel, prevDays);
+        update(hasKnown ? Number(sel.dataset?.curDays) : null);
         toast("Không đổi được tin nhắn tự xoá: " + errText(res.error), 5000);
         return;
       }
-      curDays = applyZaloTtlSelectDays(sel, wantDays);
       _autoDeleteChatCache = { uid: "", at: 0, inflight: null, data: null };
       setThreadZaloTtl(row, wantDays * 86400000);
       errHint.hidden = true;
@@ -13949,13 +13998,13 @@ function zaloAutoDeleteRow(row, kind, x) {
       }
       toast(wantDays ? ("Đã bật tin nhắn tự xoá (máy chủ): " + wantDays + " ngày") : "Đã tắt tin nhắn tự xoá (máy chủ)");
     } catch (e) {
-      applyZaloTtlSelectDays(sel, prevDays);
+      update(hasKnown ? Number(sel.dataset?.curDays) : null);
       toast("Không đổi được tin nhắn tự xoá: " + errText((e && e.message) || e), 5000);
     } finally {
       sel.disabled = false;
     }
   });
-  const rowEl = h("label", { class: "irow" }, h("span", {}, "Tin nhắn tự xoá (máy chủ)", errHint), sel);
+  const rowEl = h("label", { class: "irow" }, h("span", {}, "Thời gian tự xoá"), sel);
   if (!isSpecialRow(row) && typeof api === "function") {
     Promise.resolve(api("/api/svc/get_auto_delete_chat", "POST", {})).then((res) => {
       if (S.xi !== x || userTouched) return;
@@ -13965,11 +14014,7 @@ function zaloAutoDeleteRow(row, kind, x) {
         return;
       }
       const ttlMs = parseAutoDeleteTtlForRow(res, row, kind);
-      if (ttlMs !== null && ttlMs !== undefined) {
-        const days = Math.round(Number(ttlMs) / 86400000);
-        curDays = applyZaloTtlSelectDays(sel, days);
-        setThreadZaloTtl(row, Number(ttlMs));
-      }
+      if (ttlMs !== null && ttlMs !== undefined) setThreadZaloTtl(row, Number(ttlMs));
     }).catch((e) => {
       if (S.xi !== x || userTouched) return;
       errHint.textContent = "Không tải được trạng thái hiện tại: " + errText((e && e.message) || e || "lỗi mạng");
@@ -13979,16 +14024,22 @@ function zaloAutoDeleteRow(row, kind, x) {
   return rowEl;
 }
 function raloAutoDeleteQuickRow(row, kind) {
-  let initNum = "30", initUnit = "m", initMode = "phia_toi";
   const rKey = rowKey(row);
-  if (S.threadAd && S.threadAd.key === rKey && S.threadAd.rule && Number(S.threadAd.rule.seconds) > 0) {
-    const secs = Number(S.threadAd.rule.seconds);
-    if (secs % 86400 === 0) { initNum = String(secs / 86400); initUnit = "d"; }
-    else if (secs % 3600 === 0) { initNum = String(secs / 3600); initUnit = "h"; }
-    else if (secs % 60 === 0) { initNum = String(secs / 60); initUnit = "m"; }
-    else { initNum = String(secs); initUnit = "s"; }
-    initMode = S.threadAd.rule.mode || "phia_toi";
-  }
+  const readRuleFields = () => {
+    let num = "30", unit = "m", mode = "phia_toi";
+    if (S.threadAd && S.threadAd.key === rKey && S.threadAd.rule && Number(S.threadAd.rule.seconds) > 0) {
+      const secs = Number(S.threadAd.rule.seconds);
+      if (secs % 86400 === 0) { num = String(secs / 86400); unit = "d"; }
+      else if (secs % 3600 === 0) { num = String(secs / 3600); unit = "h"; }
+      else if (secs % 60 === 0) { num = String(secs / 60); unit = "m"; }
+      else { num = String(secs); unit = "s"; }
+      mode = S.threadAd.rule.mode || "phia_toi";
+    }
+    return { num, unit, mode };
+  };
+  const { num: initNum, unit: initUnit, mode: initMode } = readRuleFields();
+  let durDirty = false, modeDirty = false;
+  let durRev = 0, modeRev = 0;
   const numIn = h("input", { id: "info-ralo-num", type: "number", min: "1", value: initNum, "aria-label": "Số thời gian tự xoá Ralo" });
   const unitSel = h("select", { id: "info-ralo-unit", "aria-label": "Đơn vị thời gian tự xoá Ralo" },
     h("option", { value: "s", selected: initUnit === "s" }, "giây"),
@@ -13999,21 +14050,41 @@ function raloAutoDeleteQuickRow(row, kind) {
   const modeSel = h("select", { id: "info-ralo-mode", "aria-label": "Chế độ tự xoá Ralo" },
     buildAdModeOptions(["phia_toi", "auto", "hai_phia", "thu_hoi"]));
   modeSel.value = initMode;
+  for (const el of [numIn, unitSel]) {
+    el.addEventListener("input", () => { durDirty = true; durRev++; });
+    el.addEventListener("change", () => { durDirty = true; durRev++; });
+  }
+  for (const ev of ["input", "change"]) modeSel.addEventListener(ev, () => { modeDirty = true; modeRev++; });
+  const syncRule = () => {
+    const next = readRuleFields();
+    if (!durDirty) {
+      numIn.value = next.num;
+      unitSel.value = next.unit;
+    }
+    if (!modeDirty) modeSel.value = next.mode;
+  };
   const applyBtn = h("button", { id: "info-ralo-apply", class: "btn sm primary", type: "button" }, "Áp dụng");
   const offBtn = h("button", { id: "info-ralo-off", class: "btn sm", type: "button" }, "Tắt");
   applyBtn.addEventListener("click", async () => {
     const num = Math.floor(Number(numIn.value));
     if (!Number.isFinite(num) || num <= 0) { toast("Nhập số nguyên dương lớn hơn 0.", 4000); return; }
-    const dur = num + String(unitSel.value || "m");
+    const sentNum = numIn.value;
+    const sentUnit = unitSel.value;
+    const sentMode = modeSel.value;
+    const sentDurRev = durRev;
+    const sentModeRev = modeRev;
+    const dur = num + String(sentUnit || "m");
     applyBtn.disabled = true;
     try {
       const res = await api("/api/auto-delete/quy_tac", "POST", {
         type: kind,
         thread_id: String(row.id),
         giu_toi_da: dur,
-        che_do: modeSel.value || "phia_toi",
+        che_do: sentMode || "phia_toi",
       });
       if (res && res.error) { toast("Không đặt được quy tắc Ralo: " + errText(res.error), 5000); return; }
+      if (durRev === sentDurRev && numIn.value === sentNum && unitSel.value === sentUnit) durDirty = false;
+      if (modeRev === sentModeRev && modeSel.value === sentMode) modeDirty = false;
       toast("Đã đặt quy tắc tự xoá Ralo: " + formatDurationVi(parseDurationSeconds(dur)));
       await loadThreadAutoDelete(row, { force: true });
       if (typeof syncComposerPlaceholder === "function") syncComposerPlaceholder();
@@ -14025,6 +14096,11 @@ function raloAutoDeleteQuickRow(row, kind) {
     }
   });
   offBtn.addEventListener("click", async () => {
+    const sentNum = numIn.value;
+    const sentUnit = unitSel.value;
+    const sentMode = modeSel.value;
+    const sentDurRev = durRev;
+    const sentModeRev = modeRev;
     offBtn.disabled = true;
     try {
       const res = await api("/api/auto-delete/quy_tac", "POST", {
@@ -14033,6 +14109,8 @@ function raloAutoDeleteQuickRow(row, kind) {
         giu_toi_da: 0,
       });
       if (res && res.error) { toast("Không tắt được quy tắc Ralo: " + errText(res.error), 5000); return; }
+      if (durRev === sentDurRev && numIn.value === sentNum && unitSel.value === sentUnit) durDirty = false;
+      if (modeRev === sentModeRev && modeSel.value === sentMode) modeDirty = false;
       toast("Đã tắt quy tắc tự xoá Ralo.");
       await loadThreadAutoDelete(row, { force: true });
       if (typeof syncComposerPlaceholder === "function") syncComposerPlaceholder();
@@ -14043,9 +14121,11 @@ function raloAutoDeleteQuickRow(row, kind) {
       offBtn.disabled = false;
     }
   });
-  return h("div", { class: "irow info-ralo-custom" },
+  const rowEl = h("div", { class: "irow info-ralo-custom" },
     h("span", { style: "flex:1 1 100%;font-size:.8125rem;color:var(--muted)" }, "Ralo: tự đặt"),
     numIn, unitSel, modeSel, applyBtn, offBtn);
+  rowEl.syncRule = syncRule;
+  return rowEl;
 }
 function raloAutoDeleteKeepRow(row, kind, x) {
   const k = showExpiredKey(row);
@@ -14073,13 +14153,25 @@ function raloAutoDeleteKeepRow(row, kind, x) {
   }
   return rowEl;
 }
-function muteRow(row, d) {
-  const e = muteEntry(d, row);
-  return selRow("Thông báo", MUTE_CHOICES, e ? (e.duration === -1 ? -1 : e.duration) : 0, false,
-    (v) => infoAct(v ? "Đã tắt thông báo" : "Đã bật thông báo", async () => {
-      await svcOn(row, "set_mute", { duration: v });
-      if (typeof setLocalMute === "function") setLocalMute(row, v);
-    }));
+function setInfoMute(row, duration) {
+  return infoAct(duration ? "Đã tắt thông báo" : "Đã bật thông báo", async () => {
+    const res = await svcOn(row, "set_mute", { duration });
+    if ((!res || !res.error) && typeof setLocalMute === "function") setLocalMute(row, duration);
+    return res;
+  });
+}
+function renderInfoNotifications(row, current) {
+  const choose = noOverlap(async (button, duration) => {
+    button.disabled = true;
+    try { await setInfoMute(row, duration); }
+    finally { button.disabled = false; }
+  });
+  return MUTE_CHOICES.map(([label, duration]) => apkRow({
+    label,
+    value: duration === current ? "Đang chọn" : "",
+    chev: false,
+    onclick: (e) => choose(e.currentTarget, duration),
+  }));
 }
 function parseDispositionFilename(headerVal) {
   if (!headerVal) return "";
@@ -14192,8 +14284,7 @@ function buildTopStrip(row, x, muted, opts) {
   const g = row.type === "group", cloud = isCloudRow(row), oa = isOaRow(row);
   if (x && x.top) {
     let stripCls = "info-acts apk-strip";
-    if (g) stripCls += o.isAdmin ? " cols-4" : " cols-3";
-    else if (oa) stripCls += " cols-4";
+    if (g || oa) stripCls += " cols-4";
     x.top.className = stripCls;
   }
   const acts = [];
@@ -14201,7 +14292,7 @@ function buildTopStrip(row, x, muted, opts) {
     class: "iact",
     type: "button",
     onclick: () => { closeInfoPage(); if ($("btn-chat-search")) $("btn-chat-search").click(); },
-  }, h("span", { class: "c" }, svg("search")), "Tìm tin nhắn"));
+  }, h("span", { class: "c" }, svg("search")), h("span", { class: "iact-label" }, "Tìm tin nhắn")));
   if (g) {
     acts.push(h("button", {
       class: "iact",
@@ -14209,44 +14300,39 @@ function buildTopStrip(row, x, muted, opts) {
       id: "btn-add-group-member",
       disabled: !!o.disableAddMember,
       onclick: () => openAddMembersModal(row, o.info || null),
-    }, h("span", { class: "c" }, svg("userplus")), "Thêm thành viên"));
-    if (o.isAdmin) {
-      acts.push(h("button", {
-        class: "iact",
-        type: "button",
-        id: "btn-manage-group",
-        onclick: () => openInfoSub(row, "gsettings"),
-      }, h("span", { class: "c" }, svg("cog")), "Quản lý nhóm"));
-    }
+    }, h("span", { class: "c" }, svg("userplus")), h("span", { class: "iact-label" }, "Thêm thành viên")));
+    acts.push(h("button", {
+      class: "iact",
+      type: "button",
+      id: "btn-manage-group",
+      onclick: () => openInfoSub(row, "gsettings"),
+    }, h("span", { class: "c" }, svg("cog")), h("span", { class: "iact-label" }, "Quản lý nhóm")));
   } else if (cloud) {
     acts.push(h("button", {
       class: "iact",
       type: "button",
       onclick: () => syncCloudHistory(row),
-    }, h("span", { class: "c" }, svg("refresh")), "Đồng bộ Cloud"));
+    }, h("span", { class: "c" }, svg("refresh")), h("span", { class: "iact-label" }, "Đồng bộ Cloud")));
   } else {
     acts.push(h("button", {
       class: "iact",
       type: "button",
       onclick: () => showProfile(row, x),
-    }, h("span", { class: "c" }, svg("user")), "Xem trang cá nhân"));
+    }, h("span", { class: "c" }, svg("user")), h("span", { class: "iact-label" }, "Xem trang cá nhân")));
     if (oa) {
       acts.push(h("button", {
         class: "iact",
         type: "button",
         onclick: () => syncCloudHistory(row),
-      }, h("span", { class: "c" }, svg("refresh")), "Đồng bộ lịch sử"));
+      }, h("span", { class: "c" }, svg("refresh")), h("span", { class: "iact-label" }, "Đồng bộ lịch sử")));
     }
   }
   acts.push(h("button", {
     class: "iact",
     type: "button",
-    onclick: () => infoAct(muted ? "Đã bật thông báo" : "Đã tắt thông báo", async () => {
-      const dur = muted ? 0 : -1;
-      await svcOn(row, "set_mute", { duration: dur });
-      if (typeof setLocalMute === "function") setLocalMute(row, dur);
-    }),
-  }, h("span", { class: "c" }, svg(muted ? "bell_off" : "bell")), muted ? "Bật thông báo" : "Tắt thông báo"));
+    onclick: () => setInfoMute(row, muted ? 0 : -1),
+  }, h("span", { class: "c" }, svg(muted ? "bell_off" : "bell")),
+    h("span", { class: "iact-label" }, muted ? "Bật thông báo" : "Tắt thông báo")));
   return acts;
 }
 function parsePendingPageMeta(pd, items) {
@@ -14366,60 +14452,31 @@ function memberPreviewRow(id, row, rl, mySet, onMenu) {
     moreBtn);
   return rowEl;
 }
-function renderGroupMembersPreview(wrap, row, opts) {
-  const o = opts || {};
-  const info = o.info || null;
-  const rl = o.rl || null;
-  const mySet = o.mySet || myUidSet();
-  const ids = o.ids || extractMemberIds(info, row);
-  const totalCount = Number(info && (info.totalMember ?? info.memberCount ?? info.member_count)) || ids.length || Number(row.member_count) || 0;
-  const rank = (id) => (rl && id === rl.owner ? 0 : rl && rl.admins.includes(id) ? 1 : isSelfUid(id, mySet) ? 2 : 3);
-  const sorted = ids.slice().sort((a, b) => rank(a) - rank(b));
-  const st = (info && info.setting) || {};
-  const lockedView = isMemberListRestricted(info, !!o.isAdmin);
-  const preview = lockedView ? [] : sorted.slice(0, 6);
-  const gCtx = {
-    info,
-    st,
-    rl,
-    mySet,
-    me: [...mySet][0] || String(S.uid || ""),
-    owner: !!(rl && rl.owner && mySet.has(rl.owner)),
-    admin: !!o.isAdmin,
-    ids,
-    nameOf: (id) => displayName(personOf(id, row), { type: "user", id }),
-  };
-  const pend = (info && info.pendingApprove && info.pendingApprove.uids) || [];
-  const showPendingShortcut = !!(o.isAdmin && (Number(st.joinAppr) === 1 || pend.length > 0));
-  put(wrap,
-    apkRow({
-      icon: "users",
-      label: "Thành viên (" + totalCount + ")",
-      sub: pend.length ? pend.length + " người đang chờ duyệt" : "",
-      onclick: () => openMembersPage(row, null, "all"),
-    }),
-    lockedView
-      ? h("p", { class: "inote" }, "Trưởng nhóm đã giới hạn xem danh sách thành viên.")
-      : preview.length
-        ? h("div", { class: "imembers" }, preview.map((id) => memberPreviewRow(id, row, rl, mySet, (anchor, targetId) => openMemberMenu(anchor, row, gCtx, targetId))))
-        : h("p", { class: "inote" }, "Chưa tải được danh sách thành viên."),
-    showPendingShortcut ? apkRow({
-      icon: "userplus",
-      label: "Duyệt thành viên" + (pend.length ? " (" + pend.length + ")" : ""),
-      onclick: () => openPendingPage(row, null),
-    }) : null);
-}
 // Lấy dữ liệu và dựng hai phần: «top» (hàng 3-4 nút tròn APK dưới tên) và «rest» (các mục bên dưới).
 function infoExtras(row) {
   const key = rowKey(row), c = S.xi;
   if (c && c.key === key && Date.now() - c.at < 60000) return c;
   const g = row.type === "group";
-  const colsCls = isOaRow(row) ? " cols-4" : g ? " cols-3" : "";
   const renameSlot = g ? h("span", { class: "info-rename-slot" }) : null;
-  const x = { key, at: Date.now(), top: h("div", { class: "info-acts apk-strip" + colsCls }), renameSlot, rest: h("div", { class: "ixtra" }, h("p", { class: "inote isec" }, "Đang tải cài đặt…")) };
-  put(x.top, buildTopStrip(row, x, typeof isConvMuted === "function" ? isConvMuted(row) : false, { isAdmin: false, disableAddMember: false, info: null }));
+  const loading = () => h("div", { class: "isec" }, h("p", { class: "inote" }, "Đang tải cài đặt…"));
+  const x = {
+    key, at: Date.now(), renameSlot,
+    top: h("div", { class: "info-acts apk-strip" }),
+    heroAvatar: h("div", {}),
+    related: h("div", { class: "info-related" }),
+    notifications: loading(),
+    serverTtl: loading(),
+    raloTtlValue: h("span", {}),
+    rest: h("div", { class: "ixtra" }, loading()),
+  };
+  put(x.top, buildTopStrip(row, x, typeof isConvMuted === "function" ? isConvMuted(row) : false, { disableAddMember: false, info: null }));
   S.xi = x;
-  buildExtras(row, x).catch((e) => { if (S.xi === x) put(x.rest, h("p", { class: "notice bad isec" }, "Không tải được: " + (e && e.message || e))); });
+  buildExtras(row, x).catch((e) => {
+    if (S.xi !== x) return;
+    for (const el of [x.rest, x.notifications, x.serverTtl]) {
+      put(el, h("p", { class: "notice bad" }, "Không tải được: " + errText((e && e.message) || e)));
+    }
+  });
   return x;
 }
 async function buildExtras(row, x) {
@@ -14451,7 +14508,7 @@ async function buildExtras(row, x) {
   x.boardData = bd;
   x.boardLoaded = true;
   let ids = [];
-  const out = [];
+  const out = [], otherRows = [];
   if (g) {
     if (info) {
       for (const m of info.currentMems || []) {
@@ -14465,6 +14522,7 @@ async function buildExtras(row, x) {
     }
     ids = extractMemberIds(info, row);
     applyLocalGroupMeta(row, info, ids);
+    if (x.heroAvatar.firstElementChild) syncAvatarEl(x.heroAvatar.firstElementChild, infoHeroAvatarRow(row), "xl");
     queueProfiles(ids.map((id) => personOf(id, row)));
     const canEditName = canEditGroupInfo(info, mySet);
     const canEditAvatar = isCapAllowed("change_group_avatar") && canEditName;
@@ -14480,13 +14538,10 @@ async function buildExtras(row, x) {
     }
     put(x.top, buildTopStrip(row, x, !!muted, {
       info,
-      isAdmin,
       disableAddMember: !isAdmin && Number(st.addMemberOnly) === 1,
     }));
-    const membersBox = h("div", { class: "imembers-wrap" });
-    const drawMembersPreview = () => renderGroupMembersPreview(membersBox, row, { info, rl, mySet, ids, isAdmin });
-    x.refreshMembers = drawMembersPreview;
-    drawMembersPreview();
+    const count = Number(row.member_count) || ids.length;
+    const pend = (info && info.pendingApprove && info.pendingApprove.uids) || [];
     const linkState = parseGroupLinkState(lk);
     let grpAvatarNodes = null;
     if (canEditAvatar) {
@@ -14530,36 +14585,43 @@ async function buildExtras(row, x) {
       grpAvatarNodes = [grpAvatarBtn, grpAvatarInput];
     }
     const boardItems = (bd && Array.isArray(bd.items)) ? bd.items : null;
-    out.push(h("div", { class: "isec" },
-      membersBox,
+    put(x.related,
+      apkRow({
+        icon: "users",
+        label: "Thành viên (" + count + ")",
+        onclick: () => openMembersPage(row, null, "all"),
+      }),
       apkRow({
         icon: "link",
         label: "Link nhóm",
         value: linkState.enabled ? "Đang bật" : "Đang tắt",
         onclick: () => openInfoSub(row, "glink"),
       }),
-      grpAvatarNodes,
-      isOwner ? apkRow({
-        icon: "chev_up_double",
-        label: "Nâng cấp thành Cộng đồng",
-        onclick: () => apkUnsupported("Nâng cấp thành Cộng đồng"),
-      }) : null));
-    out.push(h("div", { class: "isec" },
       apkRow({
         icon: "calendar",
         label: "Bảng tin nhóm",
         value: boardItems ? (boardItems.length ? boardItems.length + " mục" : "Trống") : "",
         onclick: () => openInfoSub(row, "gboard"),
-      })));
+      }));
+    otherRows.push(
+      isAdmin && (Number(st.joinAppr) === 1 || pend.length) ? apkRow({
+        icon: "userplus",
+        label: "Duyệt thành viên" + (pend.length ? " (" + pend.length + ")" : ""),
+        onclick: () => openPendingPage(row, null),
+      }) : null,
+      ...(grpAvatarNodes || []),
+      isOwner ? apkRow({
+        icon: "chev_up_double",
+        label: "Nâng cấp thành Cộng đồng",
+        onclick: () => apkUnsupported("Nâng cấp thành Cộng đồng"),
+      }) : null);
   } else {
     put(x.top, buildTopStrip(row, x, !!muted));
   }
   if (!g && !special) {
-    const common = S.groups.filter((gr) => (gr.member_ids || []).concat((gr.members || []).map((m) => (typeof m === "object" ? m.id || m.userId : m))).map(String).includes(row.id));
+    const common = commonGroups(row);
     const whoName = isRealName(row.name, row.id) ? row.name : "người này";
-    const sel = h("select", { "aria-label": "Chọn nhóm để thêm" }, common.length === S.groups.length ? [h("option", { value: "" }, "Không còn nhóm nào")] : [h("option", { value: "" }, "Chọn nhóm…"), ...S.groups.filter((gr) => !common.includes(gr)).map((gr) => h("option", { value: gr.id }, displayName(gr, { type: "group", id: gr.id })))]);
-    const addToGroupBox = h("div", { class: "irow" }, sel, h("button", { class: "btn sm", type: "button", onclick: () => { const gr = S.groups.find((q) => q.id === sel.value); if (!gr) return toast("Hãy chọn một nhóm."); infoAct("Đã thêm vào nhóm " + (gr.name || ""), () => svcOn(gr, "add_user_to_group", { member_id: row.id })); } }, "Thêm"));
-    out.push(h("div", { class: "isec" },
+    put(x.related,
       apkRow({
         icon: "users",
         label: "Nhóm chung (" + common.length + ")",
@@ -14568,10 +14630,9 @@ async function buildExtras(row, x) {
       apkRow({
         icon: "userplus",
         label: "Thêm " + whoName + " vào nhóm",
-        chev: false,
-        onclick: () => { if (sel && typeof sel.focus === "function") sel.focus(); },
-      }),
-      addToGroupBox,
+        onclick: () => openInfoSub(row, "add_group"),
+      }));
+    otherRows.push(
       apkRow({
         icon: "users",
         label: "Tạo nhóm với " + whoName,
@@ -14591,7 +14652,7 @@ async function buildExtras(row, x) {
         icon: "timeline",
         label: "Nhật ký chung",
         onclick: () => apkUnsupported("Nhật ký chung"),
-      })));
+      }));
   }
   const blocked = !(g || cloud) && ((bl && (bl.profiles || bl.items)) || []).some((u) => String(u.userId || u.uid || u.id) === row.id);
   let blockRow = null;
@@ -14621,8 +14682,14 @@ async function buildExtras(row, x) {
     else showExpiredInput.id = "info-show-expired";
   }
   const nameOf = (id) => displayName(personOf(id, row), { type: "user", id });
+  put(x.notifications, renderInfoNotifications(row, muted ? Number(muted.duration) : 0));
   out.push(h("div", { class: "isec" },
-    apkWrapRow("bell", muteRow(row, mu)),
+    apkRow({
+      icon: "bell",
+      label: "Thông báo",
+      value: muted ? "Đang tắt" : "Đang bật",
+      onclick: () => openInfoSub(row, "notifications"),
+    }),
     apkRow({
       icon: "layers",
       label: "Sắp xếp và phân loại",
@@ -14633,7 +14700,15 @@ async function buildExtras(row, x) {
       label: "Dịch trò chuyện",
       badge: "Mới",
       onclick: () => apkUnsupported("Dịch trò chuyện tự động (hãy dịch từng tin trong menu bấm giữ tin)"),
-    }),
+    })));
+  const serverTtlValue = h("span", {});
+  const ttlError = h("small", { id: "info-zalo-ttl-err", class: "inote", hidden: true }, "");
+  if (!special) put(x.serverTtl, serverAutoDeleteControls(row, kind, x, serverTtlValue, ttlError), ttlError);
+  const description = row.description ? h("p", { class: "inote info-description" }, row.description) : null;
+  if (otherRows.some(Boolean) || (!special && description)) {
+    out.push(h("div", { class: "isec" }, !special ? description : null, otherRows));
+  }
+  out.push(h("div", { class: "isec" },
     (!g && !special) ? (() => {
       const convEntry = S.conv[rowKey(row)];
       const e2eeFlag = typeof row.e2ee_enabled === "boolean"
@@ -14667,8 +14742,20 @@ async function buildExtras(row, x) {
         renderBadges();
       });
     })),
-    !special ? apkWrapRow("clock", zaloAutoDeleteRow(row, kind, x)) : null,
-    !special ? raloAutoDeleteQuickRow(row, kind) : null,
+    !special ? apkRow({
+      id: "info-server-ttl",
+      icon: "clock",
+      label: "Tin nhắn tự xoá (máy chủ)",
+      value: serverTtlValue,
+      onclick: () => openInfoSub(row, "server_ttl"),
+    }) : null,
+    !special ? apkRow({
+      id: "info-ralo-ttl",
+      icon: "clock",
+      label: "Tin nhắn tự xoá (Ralo)",
+      value: x.raloTtlValue,
+      onclick: () => openInfoSub(row, "ralo_ttl"),
+    }) : null,
     !special ? raloAutoDeleteKeepRow(row, kind, x) : null,
     !special ? apkRow({
       icon: "shield",
@@ -25013,10 +25100,6 @@ function connectSse() {
           else invalidateThreadCache(tt, tid);
           _autoDeleteChatCache = { uid: "", at: 0, inflight: null, data: null };
           setThreadZaloTtl(targetRow, ttl);
-          if (S.cur && rowKey(S.cur) === key) {
-            const sel = $("info-zalo-ttl") || (S.xi && S.xi.key === key && S.xi.rest && S.xi.rest.querySelector ? S.xi.rest.querySelector("#info-zalo-ttl") : null);
-            if (sel) applyZaloTtlSelectDays(sel, ttl > 0 ? Math.max(1, Math.round(ttl / 86400000)) : 0);
-          }
         } catch (x) { /* bỏ sự kiện hỏng */ }
       },
       mobile_notification: (e) => {
