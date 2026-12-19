@@ -3561,9 +3561,14 @@ function renderLoggedInView() {
       g.items.push(it);
     });
   var hasBg = cats.length > 0 || previewable.length > 0;
+  // Như APK: chọn nền xong thì ĐÓNG bảng nền, quay về soạn chữ trên nền vừa chọn (chủ máy 19/12).
+  function tnPickBg(key) {
+    state.composePreset = key; state.composeBgOpen = false; draw();
+    setTimeout(function () { var t = document.getElementById("tl-compose-text"); if (t) t.focus(); }, 0);
+  }
   function bgTile(key, style, label) {
     return h("button", { type: "button", class: "tl-preset tn-bg-tile", "data-preset": key, "aria-pressed": String(state.composePreset === key),
-      "aria-label": label, style: style, onclick: function () { state.composePreset = key; draw(); } });
+      "aria-label": label, style: style, onclick: function () { tnPickBg(key); } });
   }
   var hasConflictingMedia = Boolean(
     state.selectedFile
@@ -3576,7 +3581,7 @@ function renderLoggedInView() {
   const presets = !hasConflictingMedia && hasBg && state.composeBgOpen ? h("div", { class: "tn-bg-panel", role: "group", "aria-label": "Nền chữ" },
     h("div", { class: "tl-preset-list" },
       h("button", { type: "button", class: "tn-typo-none", "aria-pressed": String(!state.composePreset), "aria-label": "Không nền",
-        onclick: function () { state.composePreset = ""; draw(); } }, "Aa"),
+        onclick: function () { tnPickBg(""); } }, "Aa"),
       cats.length ? null : previewable.map(function (preset) {
         return bgTile(preset.id, "background:" + (argbToCss(preset.bg_color) || "transparent") + ";color:" + (textColorCss(preset.text_color) || "inherit"), "Nền màu");
       })),

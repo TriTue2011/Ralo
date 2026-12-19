@@ -1,6 +1,11 @@
 "use strict";
 
 const test = require("node:test");
+// Như APK: chọn nền xong bảng nền đóng lại ⇒ muốn chọn tiếp phải bấm «Aa» mở lại.
+function moNen(page) {
+  if (!page.querySelector(".tn-bg-tile") && !page.querySelector(".tn-typo-none")) { const aa = page.querySelector(".tn-aa"); if (aa) aa.click(); }
+  return page;
+}
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -2052,7 +2057,7 @@ test("Nền chữ đầy đủ: tile dùng preview, composer dùng bg_url/ratio/
   assert.equal(ta.style.lineHeight, "36px");
 
   // Chọn mẫu có font_url không hợp lệ => không tiêm @font-face hay font-family.
-  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[1].click();
+  moNen(env.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile")[1].click();
   ta = env.byId.get("tl-compose-text");
   assert.doesNotMatch(ta.style.cssText, /font-family/);
   assert.equal(styleEl.textContent.match(/@font-face/g).length, 1);
@@ -2067,7 +2072,7 @@ test("Nền chữ đầy đủ: tile dùng preview, composer dùng bg_url/ratio/
   ingEnv.appHooks.setTab("timeline");
   await new Promise(r => setTimeout(r, 25));
   ingEnv.byId.get("timeline-page").querySelector(".tn-c-typo").click();
-  ingEnv.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[0].click();
+  moNen(ingEnv.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile")[0].click();
   const ingTa = ingEnv.byId.get("tl-compose-text");
   assert.ok(ingTa.style.cssText.includes('url("/api/hassio_ingress/tok123/api/timeline/image?url='));
   const ingStyle = ingEnv.ctx.document.getElementById("ralo-typo-fonts");
@@ -2323,7 +2328,7 @@ test("Bộ soạn nền chữ: chọn mẫu có font_url áp phông hợp lệ &
   await new Promise((r) => setTimeout(r, 25));
 
   env.byId.get("timeline-page").querySelector(".tn-c-typo").click();
-  let tiles = env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile");
+  let tiles = moNen(env.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile");
   assert.equal(tiles.length, 3);
 
   // 1) Chọn mẫu Green có font_url => áp font-family hợp lệ, không có keyword inherit, chờ font tải xong mới đo.
@@ -2358,12 +2363,12 @@ test("Bộ soạn nền chữ: chọn mẫu có font_url áp phông hợp lệ &
   assert.equal(ta.style.lineHeight, "24px");
 
   // 2) Chọn mẫu thứ hai rồi đổi ngay sang mẫu KHÔNG có font_url => giữ phông mặc định và bỏ qua callback cũ.
-  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[1].click();
+  moNen(env.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile")[1].click();
   const taWaiting = env.byId.get("tl-compose-text");
   taWaiting.clientHeight = 320;
   taWaiting.scrollHeight = 420;
 
-  env.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[2].click();
+  moNen(env.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile")[2].click();
   ta = env.byId.get("tl-compose-text");
   assert.doesNotMatch(ta.style.cssText, /font-family/);
   assert.match(ta.style.cssText, /font-size:24px/);
@@ -2376,7 +2381,7 @@ test("Bộ soạn nền chữ: chọn mẫu có font_url áp phông hợp lệ &
   assert.equal(styleEl.textContent.match(/@font-face/g).length, 2);
 
   // 3) Chọn «Không nền» => xoá style, giữ phông mặc định.
-  env.byId.get("timeline-page").querySelector(".tn-typo-none").click();
+  moNen(env.byId.get("timeline-page")).querySelector(".tn-typo-none").click();
   ta = env.byId.get("tl-compose-text");
   assert.equal(ta.style.cssText, "");
 
@@ -2392,7 +2397,7 @@ test("Bộ soạn nền chữ: chọn mẫu có font_url áp phông hợp lệ &
   ingEnv.appHooks.setTab("timeline");
   await new Promise((r) => setTimeout(r, 25));
   ingEnv.byId.get("timeline-page").querySelector(".tn-c-typo").click();
-  ingEnv.byId.get("timeline-page").querySelectorAll(".tn-bg-tile")[0].click();
+  moNen(ingEnv.byId.get("timeline-page")).querySelectorAll(".tn-bg-tile")[0].click();
   const ingStyle = ingEnv.ctx.document.getElementById("ralo-typo-fonts");
   assert.ok(
     ingStyle.textContent.includes('url("/api/hassio_ingress/tok123/api/timeline/typo_font/15709/1548125000?account=1001")')
