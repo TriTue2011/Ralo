@@ -97,6 +97,20 @@ pub enum MediaEvent {
     SrtpAuto { result: &'static str, packets: u32 },
     SrtpFallback { stream: &'static str, pt: u8, packets: u32 },
     SrtpKeyProbe { tried: Vec<&'static str>, ok: &'static str, packets: u32 },
+    AudioStats {
+        mic_chunks_rx: u64,
+        mic_late_60ms: u64,
+        mic_gap_samples: u64,
+        mic_queue_depth: u32,
+        mic_dropped: u32,
+        rtp_rx: u32,
+        rtp_tx: u32,
+        audio_plc_frames: u64,
+        audio_fec_frames: u64,
+        jitter_target_ms: u32,
+        jitter_dropped_late: u32,
+        jitter_reordered: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

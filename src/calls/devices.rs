@@ -4,10 +4,12 @@ use serde_json::{Value,json};
 
 pub fn defaults()->Value {json!({"mic_url":"","mic_format":"auto","camera_url":"","speaker_url":"","echo_guard":false,
     "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
-    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":2500},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0})}
+    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":2500},"auto_mic":true,"auto_video_on_request":false,"auto_video_delay":0,
+    "auto_answer":false,"auto_answer_delay":2,"auto_answer_scope":"all","auto_answer_allowlist":[]})}
 pub fn defaults_personal()->Value {json!({"mic_url":"browser","mic_format":"auto","camera_url":"browser","speaker_url":"","echo_guard":false,
     "mic_gain":0,"speaker_gain":0,"echo_delay_min_ms":null,"echo_delay_max_ms":null,"echo_ratio":null,
-    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":2500},"auto_mic":false,"auto_video_on_request":false,"auto_video_delay":0})}
+    "video":{"width":1280,"height":720,"fps":24,"bitrate_kbps":2500},"auto_mic":false,"auto_video_on_request":false,"auto_video_delay":0,
+    "auto_answer":false,"auto_answer_delay":2,"auto_answer_scope":"all","auto_answer_allowlist":[]})}
 pub fn number(value:&Value)->Option<f64> {value.as_f64().or_else(||value.as_str()?.parse().ok()).filter(|n|n.is_finite())}
 pub fn valid_source(raw:&str,speaker:bool)->bool {
     if raw.is_empty(){return true;}
@@ -103,8 +105,31 @@ pub fn merge_mode(data:&mut Value,patch:&Value,personal:bool)->Result<(),String>
             data["camera_sub_url"]=json!(val);
         }
     }
-    for key in ["echo_guard","auto_mic","auto_video_on_request"] {
+    for key in ["echo_guard","auto_mic","auto_video_on_request","auto_answer"] {
         if let Some(val)=patch.get(key){if !val.is_boolean(){return Err(format!("{key} phai la bool"));}data[key]=val.clone();}
+    }
+    if let Some(val)=patch.get("auto_answer_delay") {
+        let n=number(val).ok_or_else(||"auto_answer_delay phai la so".to_owned())?;
+        data["auto_answer_delay"]=json!(n.round_ties_even().clamp(0.0,60.0) as u64);
+    }
+    if let Some(val)=patch.get("auto_answer_scope") {
+        if !matches!(val.as_str(),Some("all"|"contacts"|"selected")){return Err("auto_answer_scope khong hop le".into());}
+        data["auto_answer_scope"]=val.clone();
+    }
+    if let Some(val)=patch.get("auto_answer_allowlist") {
+        let Some(arr)=val.as_array() else {return Err("auto_answer_allowlist khong hop le".into());};
+        let mut out:Vec<Value>=Vec::new();
+        for item in arr {
+            let Some(raw)=item.as_str() else {return Err("auto_answer_allowlist khong hop le".into());};
+            let trimmed=raw.trim();
+            if trimmed.is_empty() || trimmed.len()>64 || trimmed.chars().any(char::is_whitespace) || trimmed.contains('\0') {
+                return Err("auto_answer_allowlist khong hop le".into());
+            }
+            if out.len()<200 && !out.iter().any(|v|v.as_str()==Some(trimmed)) {
+                out.push(json!(trimmed));
+            }
+        }
+        data["auto_answer_allowlist"]=Value::Array(out);
     }
     if let Some(val)=patch.get("mic_format") {
         if !matches!(val.as_str(),Some("auto"|"s16le16k")){return Err("mic_format khong hop le".into());}data["mic_format"]=val.clone();
@@ -561,5 +586,75 @@ mod tests {
             .update("pc", &json!({"video":{"bitrate_kbps":10}}))
             .unwrap();
         assert_eq!(devices.get("pc")["video"]["bitrate_kbps"], 50);
+    }
+
+    #[test]
+    fn auto_answer_defaults_validation_and_legacy_reload() {
+        let root = crate::test_support::Fixture::new();
+        let legacy_path = root.0.join("devices.json");
+        crate::storage::write_private_atomic(
+            &legacy_path,
+            br#"{"version":2,"pc":{"mic_gain":33},"web":{"mic_gain":11}}"#,
+        )
+        .unwrap();
+        let devices = Devices::open(&root.0);
+        for client in ["pc", "web"] {
+            let d = devices.get(client);
+            assert_eq!(d["auto_answer"], false);
+            assert_eq!(d["auto_answer_delay"], 2);
+            assert_eq!(d["auto_answer_scope"], "all");
+            assert_eq!(d["auto_answer_allowlist"], json!([]));
+        }
+        assert_eq!(devices.get("pc")["mic_gain"], 33);
+        assert_eq!(devices.get("web")["mic_gain"], 11);
+
+        let personal_root = crate::test_support::Fixture::new();
+        let personal = Devices::open_mode(&personal_root.0, true);
+        assert_eq!(personal.get("pc")["auto_answer"], false);
+        assert_eq!(personal.get("pc")["auto_answer_delay"], 2);
+        assert_eq!(personal.get("pc")["auto_answer_scope"], "all");
+        assert_eq!(personal.get("pc")["auto_answer_allowlist"], json!([]));
+
+        devices
+            .update(
+                "pc",
+                &json!({
+                    "auto_answer": true,
+                    "auto_answer_delay": 999,
+                    "auto_answer_scope": "selected",
+                    "auto_answer_allowlist": [" 111 ", "222", "111", "333"]
+                }),
+            )
+            .unwrap();
+        let pc = devices.get("pc");
+        assert_eq!(pc["auto_answer"], true);
+        assert_eq!(pc["auto_answer_delay"], 60);
+        assert_eq!(pc["auto_answer_scope"], "selected");
+        assert_eq!(pc["auto_answer_allowlist"], json!(["111", "222", "333"]));
+        assert_eq!(devices.get("web")["auto_answer"], false);
+
+        devices
+            .update("pc", &json!({"auto_answer_delay": -5}))
+            .unwrap();
+        assert_eq!(devices.get("pc")["auto_answer_delay"], 0);
+
+        let before = devices.get("pc");
+        assert!(devices.update("pc", &json!({"auto_answer": "yes"})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_delay": "bad"})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_scope": "friends"})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": "111"})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": [123]})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": ["   "]})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": ["a b"]})).is_err());
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": ["a\0b"]})).is_err());
+        let too_long = "x".repeat(65);
+        assert!(devices.update("pc", &json!({"auto_answer_allowlist": [too_long]})).is_err());
+        assert_eq!(devices.get("pc"), before);
+
+        let many: Vec<String> = (0..250).map(|i| format!("u{i}")).collect();
+        devices
+            .update("pc", &json!({"auto_answer_allowlist": many}))
+            .unwrap();
+        assert_eq!(devices.get("pc")["auto_answer_allowlist"].as_array().unwrap().len(), 200);
     }
 }

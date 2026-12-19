@@ -148,21 +148,29 @@ async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Res
         }
     }
     let mime_ct = if mime == "text/html" { "text/html; charset=utf-8" } else { mime };
-    let body = if let Some(prefix) = app.ingress_prefix.as_deref() {
-        if mime == "text/html" {
-            let text = std::str::from_utf8(data).unwrap_or("");
-            axum::body::Body::from(crate::ha_ingress::rewrite_html(text, prefix).into_bytes())
-        } else if mime == "text/css" {
-            let text = std::str::from_utf8(data).unwrap_or("");
-            axum::body::Body::from(crate::ha_ingress::rewrite_css(text, prefix).into_bytes())
-        } else {
-            axum::body::Body::from(data)
-        }
-    } else {
-        axum::body::Body::from(data)
+    let ready = prepared(path, mime, data, app.ingress_prefix.as_deref());
+    let etag = axum::http::HeaderValue::from_str(&ready.etag).unwrap();
+    // Trang HTML có thể kèm Set-Cookie (?token=) và CSP riêng nên luôn trả đủ; tệp tĩnh thì
+    // trả 304 khi trình duyệt còn đúng bản — mở lại app không phải tải lại ~2,6 MB mỗi lần.
+    if mime != "text/html" && if_none_match(&headers, &ready.etag) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag),
+            (header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache")),
+            (header::VARY, axum::http::HeaderValue::from_static("Accept-Encoding"))]).into_response();
+    }
+    let gzip = ready.gzip.as_ref().filter(|_| accepts_gzip(&headers));
+    let body = match gzip {
+        Some(z) => axum::body::Body::from(z.clone()),
+        None => axum::body::Body::from(ready.plain.clone()),
     };
     let mut response = ([(header::CONTENT_TYPE, mime_ct), (header::CACHE_CONTROL, "no-cache"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::REFERRER_POLICY, "no-referrer")], body).into_response();
+    response.headers_mut().insert(header::VARY, axum::http::HeaderValue::from_static("Accept-Encoding"));
+    if mime != "text/html" {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    if gzip.is_some() {
+        response.headers_mut().insert(header::CONTENT_ENCODING, axum::http::HeaderValue::from_static("gzip"));
+    }
     if app.config.personal_mode {
         if let Some(q) = uri.query() {
             for pair in q.split('&') {
@@ -198,6 +206,58 @@ async fn serve(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Res
         response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp.parse().unwrap());
     }
     response
+}
+
+/// Một tài nguyên đã chuẩn bị sẵn cho tiến trình này: thân (sau khi viết lại theo HA Ingress),
+/// bản gzip (chỉ kiểu chữ) và ETag tính từ nội dung. Tính một lần rồi giữ, vì tài nguyên nhúng
+/// trong nhị phân và tiền tố Ingress không đổi khi đang chạy.
+struct Prepared { plain: axum::body::Bytes, gzip: Option<axum::body::Bytes>, etag: String }
+
+fn prepared(path: &str, mime: &str, data: &'static [u8], prefix: Option<&str>) -> Arc<Prepared> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, Option<String>), Arc<Prepared>>>> = OnceLock::new();
+    let key = (path.to_owned(), prefix.map(str::to_owned));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let plain: axum::body::Bytes = match prefix {
+        Some(p) if mime == "text/html" => crate::ha_ingress::rewrite_html(std::str::from_utf8(data).unwrap_or(""), p).into_bytes().into(),
+        Some(p) if mime == "text/css" => crate::ha_ingress::rewrite_css(std::str::from_utf8(data).unwrap_or(""), p).into_bytes().into(),
+        _ => axum::body::Bytes::from_static(data),
+    };
+    let textual = mime.starts_with("text/") || mime.ends_with("json") || mime.ends_with("+xml");
+    let gzip = (textual && plain.len() > 1024).then(|| {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(&plain).expect("gzip vào bộ nhớ");
+        axum::body::Bytes::from(z.finish().expect("gzip vào bộ nhớ"))
+    });
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&plain);
+    let etag = format!("\"{}\"", digest[..12].iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let ready = Arc::new(Prepared { plain, gzip, etag });
+    cache.lock().unwrap().insert(key, ready.clone());
+    ready
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().trim_start_matches("W/"))
+        .any(|t| t == etag || t == "*")
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|e| {
+            let mut parts = e.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let q_zero = parts.any(|p| matches!(p.trim().replace(' ', "").as_str(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"));
+            (name.eq_ignore_ascii_case("gzip") || name == "*") && !q_zero
+        })
 }
 
 #[cfg(test)]
@@ -241,6 +301,46 @@ mod tests {
         let off = router(root.config(&[("ZALO_PC_UI", "off")]).unwrap());
         assert_eq!(fetch(&off, "/ui/app.js", "").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(fetch(&off, "/", "").await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn static_assets_gzip_and_revalidate_with_etag() {
+        let root = crate::test_support::Fixture::new();
+        let app = router(root.config(&[]).unwrap());
+        let cookie = super::super::tests::login_ok(&app).await;
+        let get = |extra: Vec<(header::HeaderName, String)>| {
+            let mut req = Request::builder().uri("/ui/app.js").header(header::COOKIE, cookie.clone());
+            for (k, v) in extra { req = req.header(k, v); }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let original = include_bytes!("../../static/zalo/app.js");
+        // gzip khi được nhận, giải nén ra đúng bản gốc
+        let zipped = get(vec![(header::ACCEPT_ENCODING, "br, gzip;q=0.8".into())]).await.unwrap();
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        let etag = zipped.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let z = to_bytes(zipped.into_body(), usize::MAX).await.unwrap();
+        assert!(z.len() < original.len() / 2, "gzip {} / {}", z.len(), original.len());
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(z.as_ref()), &mut back).unwrap();
+        assert_eq!(back.as_slice(), original.as_slice());
+        // không nhận gzip (hoặc q=0) ⇒ bản thường, cùng ETag
+        for ae in ["", "gzip;q=0", "identity"] {
+            let plain = get(vec![(header::ACCEPT_ENCODING, ae.into())]).await.unwrap();
+            assert!(plain.headers().get(header::CONTENT_ENCODING).is_none(), "{ae}");
+            assert_eq!(plain.headers()[header::ETAG], etag.as_str());
+        }
+        // còn đúng bản ⇒ 304 không thân; sai bản ⇒ 200 đủ thân
+        let hit = get(vec![(header::IF_NONE_MATCH, etag.clone())]).await.unwrap();
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+        assert!(to_bytes(hit.into_body(), usize::MAX).await.unwrap().is_empty());
+        let weak = get(vec![(header::IF_NONE_MATCH, format!("\"x\", W/{etag}"))]).await.unwrap();
+        assert_eq!(weak.status(), StatusCode::NOT_MODIFIED);
+        let miss = get(vec![(header::IF_NONE_MATCH, "\"cu\"".into())]).await.unwrap();
+        assert_eq!(miss.status(), StatusCode::OK);
+        // 304 không được lách đăng nhập
+        let anon = app.clone().oneshot(Request::builder().uri("/ui/app.js")
+            .header(header::IF_NONE_MATCH, etag.clone()).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

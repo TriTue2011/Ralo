@@ -241,7 +241,7 @@ struct Stats {
     audio_plc_frames:u64,audio_fec_frames:u64,jitter_target_ms:u32,jitter_dropped_late:u32,jitter_reordered:u32,
     probe_tx:u32,setup_init_tx:u32,send_errors:u32,last_send_error:Option<String>,
     type02_rx:u32,unknown_rx:u32,ping_reply_rx:u32,recv_errors:u32,last_recv_error:Option<String>,
-    rx_total:u32,mic_skipped:u32,mic_level_db:f64,echo_blocked:u32,relay_addr_family:Vec<&'static str>,local_bind:Option<String>,bind_error:Option<String>,
+    rx_total:u32,mic_skipped:u32,mic_chunks_rx:u64,mic_late_60ms:u64,mic_gap_samples:u64,mic_queue_depth:u32,last_mic_rx_at:Option<Instant>,mic_level_db:f64,echo_blocked:u32,relay_addr_family:Vec<&'static str>,local_bind:Option<String>,bind_error:Option<String>,
     per_relay:Vec<RelayStats>,
     srtp_fail_reason: Option<&'static str>,
     srtp_fail_len: u16,
@@ -303,6 +303,11 @@ fn stats_to_counters(stats: &Stats) -> serde_json::Value {
         "rtp_rx_ssrc_mismatch": stats.ssrc_mismatch,
         "rtp_rx_srtp_fail": stats.srtp_fail,
         "mic_skipped": stats.mic_skipped,
+        "mic_chunks_rx": stats.mic_chunks_rx,
+        "mic_late_60ms": stats.mic_late_60ms,
+        "mic_gap_samples": stats.mic_gap_samples,
+        "mic_queue_depth": stats.mic_queue_depth,
+        "mic_dropped": stats.mic_skipped,
         "mic_level_db": (stats.mic_level_db * 10.0).round() / 10.0,
         "echo_blocked": stats.echo_blocked,
         "rtcp_rx": stats.rtcp,
@@ -576,7 +581,7 @@ impl MediaTransport for UdpMedia {
             selected:0,first:false,media_seen:false,valid_audio:false,plain:false,tw:0,alt_probed:false,first_packet:false,agc:audio::MicAgc::new(self.config.mic_agc_max_db),p2p:p2p::Bind::default(),twcc:twcc::Recorder::default(),rtp_clock:Instant::now(),
             rx_audio:wire::RxStats::new(16000),jitter:wire::AdaptiveJitterBuffer::new(16000,20,200),audio_frame_samples:audio::SAMPLES,audio_tx_loss_perc:5,last_audio_rx_at:None,audio_rx_count:0,audio_plc_stall_streak:0,last_sr_mid:0,last_sr_at:None,highest_rx_seq:0,
             srtp_key_probe,srtp_auto:SrtpAutoProbe::new(probe_srtp),auto_audio_pt:if probe_srtp {opus_payload_type(&relay.codec)} else {None},is_mobile:relay.is_mobile,srtp_fallback_plain:relay.srtp_fallback_plain,
-            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,self_video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_nack:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,video_rtx:VideoRtxCache::new(),last_video_key_tx:None,last_video_pli_rx:None,last_video_source_reported:None,last_video_stats_at:None,video_rx_report:None,
+            video_tx_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video_crypto:relay.srtp_key.as_deref().and_then(Srtp::new),video:h264::Receiver::default(),video_decoder,self_video_decoder,video_peer:None,video_relay:None,video_on:false,last_pli:None,last_video_nack:None,last_video_report:Instant::now(),video_frames:video_rx,video_seq:u16::from_be_bytes([video_random[24],video_random[25]]),video_timestamp:u32::from_be_bytes(video_random[26..30].try_into().unwrap()),video_tx_started:None,video_generation:0,video_key_sent:false,ffmpeg_missing_sent:false,video_pacer:None,video_rtx:VideoRtxCache::new(),last_video_key_tx:None,last_video_pli_rx:None,last_video_source_reported:None,last_video_stats_at:None,last_audio_stats_at:None,video_rx_report:None,
             last_video_rx_ts:None,bwe:bwe::GccEstimator::new(),pacer:bwe::PriorityPacer::new(),twcc_sent:bwe::SentPacketHistory::new(),
         };
         let handle=thread::Builder::new().name("zrs-media".into()).spawn(move||worker.run()).map_err(|err|{
@@ -785,15 +790,29 @@ impl MediaTransport for UdpMedia {
             // Mic từ trình duyệt: độ trễ hàng đợi bị CHẶN ở ~160 ms. Trước đây hàng đợi chứa tới 100 khung (2 giây) mà chỉ rút 1 khung/20 ms, nên chỉ cần
             // trình duyệt gửi dư một chút (lệch đồng hồ 48k↔16k, mạng giật rồi dồn cục) là phần dư KHÔNG BAO GIỜ tiêu hết ⇒ tiếng sang máy bên kia
             // chậm vài trăm ms đến 2 s mãi mãi. Dư thì bỏ phần mới đến (không báo lỗi, để trình duyệt không ngắt mic).
-            let queued=s.pcm_tx.max_capacity()-s.pcm_tx.capacity();
-            let incoming=bytes.len()/640;let take=browser_pcm_room(queued,incoming);
-            if take<incoming{s.stats.lock().unwrap().mic_skipped+=(incoming-take) as u32;}
-            if take==0{return Ok(());}
-            let permits=s.pcm_tx.try_reserve_many(take).map_err(|_|MediaError::Control)?;
-            for (permit,chunk) in permits.zip(bytes.chunks_exact(640).take(take)){
-                let samples=chunk.chunks_exact(2).map(|v|i16::from_le_bytes([v[0],v[1]])).collect();
-                permit.send(audio::PcmFrame {samples,microphone:false});
-            }Ok(())
+            let now=Instant::now();
+            let queued=s.pcm_tx.max_capacity().saturating_sub(s.pcm_tx.capacity());
+            let incoming=bytes.len()/640;
+            let take=browser_pcm_room(queued,incoming);
+            if take>0 {
+                let permits=s.pcm_tx.try_reserve_many(take).map_err(|_|MediaError::Control)?;
+                for (permit,chunk) in permits.zip(bytes.chunks_exact(640).take(take)){
+                    let samples=chunk.chunks_exact(2).map(|v|i16::from_le_bytes([v[0],v[1]])).collect();
+                    permit.send(audio::PcmFrame {samples,microphone:false});
+                }
+            }
+            let depth=s.pcm_tx.max_capacity().saturating_sub(s.pcm_tx.capacity()) as u32;
+            let mut stats=s.stats.lock().unwrap();
+            stats.mic_chunks_rx=stats.mic_chunks_rx.saturating_add(incoming as u64);
+            if stats.last_mic_rx_at.is_some_and(|prev|now.saturating_duration_since(prev)>Duration::from_millis(60)) {
+                stats.mic_late_60ms=stats.mic_late_60ms.saturating_add(1);
+            }
+            stats.last_mic_rx_at=Some(now);
+            stats.mic_queue_depth=depth;
+            if take<incoming{
+                stats.mic_skipped=stats.mic_skipped.saturating_add((incoming-take) as u32);
+            }
+            Ok(())
         })
     }
     fn video_in(&self,id:u32,jpeg:&[u8])->Result<(),super::browser_cam::FeedError>{
@@ -978,7 +997,7 @@ struct Worker {
     encoder:opus::Encoder,decoder:opus::Decoder,seq:u16,timestamp:u32,selected:usize,first:bool,media_seen:bool,valid_audio:bool,plain:bool,tw:u16,alt_probed:bool,first_packet:bool,agc:audio::MicAgc,
     video_tx_crypto:Option<Srtp>,video_crypto:Option<Srtp>,video:h264::Receiver,video_decoder:video::Decoder,self_video_decoder:video::Decoder,video_peer:Option<u32>,video_relay:Option<usize>,video_on:bool,last_pli:Option<Instant>,last_video_nack:Option<Instant>,last_video_report:Instant,
     video_frames:mpsc::Receiver<video::VideoFrame>,video_seq:u16,video_timestamp:u32,video_tx_started:Option<Instant>,video_generation:u64,video_key_sent:bool,ffmpeg_missing_sent:bool,
-    video_pacer:Option<PendingVideoFrame>,video_rtx:VideoRtxCache,last_video_key_tx:Option<Instant>,last_video_pli_rx:Option<Instant>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
+    video_pacer:Option<PendingVideoFrame>,video_rtx:VideoRtxCache,last_video_key_tx:Option<Instant>,last_video_pli_rx:Option<Instant>,last_video_source_reported:Option<(u64, VideoSourceInfo)>,last_video_stats_at:Option<Instant>,last_audio_stats_at:Option<Instant>,video_rx_report:Option<(Instant,u64)>,
     p2p:p2p::Bind,twcc:twcc::Recorder,rtp_clock:Instant,
     rx_audio:wire::RxStats,jitter:wire::AdaptiveJitterBuffer,audio_frame_samples:usize,audio_tx_loss_perc:i32,last_audio_rx_at:Option<Instant>,audio_rx_count:u64,audio_plc_stall_streak:u8,last_sr_mid:u32,last_sr_at:Option<Instant>,highest_rx_seq:u16,
     srtp_key_probe:SrtpKeyProbe,srtp_auto:SrtpAutoProbe,auto_audio_pt:Option<u8>,is_mobile:bool,srtp_fallback_plain:bool,
@@ -1774,6 +1793,36 @@ impl Worker {
             if !self.video_decoder.frame(frame){self.video.need_key=true;}
         }
     }
+    fn audio_tick(&mut self, now: Instant) {
+        if self.last_audio_stats_at.is_some_and(|at| now.duration_since(at) < Duration::from_secs(5)) {
+            return;
+        }
+        let event = {
+            let stats = self.shared.stats.lock().unwrap();
+            if stats.rx == 0 && stats.tx == 0 && stats.mic_chunks_rx == 0 {
+                None
+            } else {
+                Some(MediaEvent::AudioStats {
+                    mic_chunks_rx: stats.mic_chunks_rx,
+                    mic_late_60ms: stats.mic_late_60ms,
+                    mic_gap_samples: stats.mic_gap_samples,
+                    mic_queue_depth: stats.mic_queue_depth,
+                    mic_dropped: stats.mic_skipped,
+                    rtp_rx: stats.rx,
+                    rtp_tx: stats.tx,
+                    audio_plc_frames: stats.audio_plc_frames,
+                    audio_fec_frames: stats.audio_fec_frames,
+                    jitter_target_ms: stats.jitter_target_ms,
+                    jitter_dropped_late: stats.jitter_dropped_late,
+                    jitter_reordered: stats.jitter_reordered,
+                })
+            }
+        };
+        if let Some(ev) = event {
+            let _ = self.events.send(ev);
+            self.last_audio_stats_at = Some(now);
+        }
+    }
     fn video_tick(&mut self,now:Instant) {
         let prev_bad=self.video.bad;
         let prev_rtx_hit=self.video.rtx_hit;
@@ -2124,6 +2173,7 @@ impl Worker {
     fn audio(&mut self,frame:Option<audio::PcmFrame>) {
         if self.shared.hold.load(Ordering::Acquire)||!self.options.enabled||self.relays[self.selected].dropped{return;}
         let Some(session)=self.relays[self.selected].session else{return;};
+        let is_silence = frame.is_none();
         let payload=if let Some(audio::PcmFrame {mut samples,microphone})=frame {
             let (blocked, erle_db) = if microphone {
                 let mut guard = self.shared.echo.lock().unwrap();
@@ -2173,7 +2223,12 @@ impl Worker {
             self.twcc_sent.record(self.tw,now,pkt_len,false);
         }
         self.pacer.note_audio_sent(now,pkt_len,self.bwe.estimate_kbps());
-        let mut stats=self.shared.stats.lock().unwrap();stats.tx=stats.tx.wrapping_add(1);stats.octets=stats.octets.wrapping_add(payload.len() as u32);
+        let mut stats=self.shared.stats.lock().unwrap();
+        stats.tx=stats.tx.wrapping_add(1);
+        stats.octets=stats.octets.wrapping_add(payload.len() as u32);
+        if is_silence && stats.mic_chunks_rx > 0 {
+            stats.mic_gap_samples = stats.mic_gap_samples.saturating_add(audio::SAMPLES as u64);
+        }
     }
     fn report(&mut self, bye: bool) {
         let now_ms = self.rtp_clock.elapsed().as_secs_f64() * 1000.0;
@@ -2268,6 +2323,7 @@ impl Worker {
                 self.peer_video_changed(enabled);
             }
             self.video_tick(now);
+            self.audio_tick(now);
             let audio_actions=self.jitter.poll(now);
             if !audio_actions.is_empty() {
                 self.emit_audio_actions(audio_actions);
@@ -2388,10 +2444,15 @@ impl Worker {
                     while self.pcm.try_recv().is_ok(){}
                     voice_until=None;
                 } else if let Ok(frame)=self.pcm.try_recv() {
+                    let depth = (self.shared.pcm_tx.max_capacity().saturating_sub(self.shared.pcm_tx.capacity())) as u32;
+                    self.shared.stats.lock().unwrap().mic_queue_depth = depth;
                     self.audio(Some(frame));
                     voice_until=Some(now+self.config.voice_hold());
-                } else if voice_until.is_none_or(|until|now>=until) {
-                    self.audio(None);
+                } else {
+                    self.shared.stats.lock().unwrap().mic_queue_depth = 0;
+                    if voice_until.is_none_or(|until|now>=until) {
+                        self.audio(None);
+                    }
                 }
                 due+=Duration::from_millis(20);
                 if now.saturating_duration_since(due)>Duration::from_millis(60){due=now+Duration::from_millis(20);}

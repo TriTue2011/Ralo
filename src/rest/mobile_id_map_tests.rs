@@ -2673,6 +2673,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
 
     let root = Fixture::new();
     let store = Store::open(&root.0, own_uid).unwrap();
+    let now: f64 = crate::auth::now();
 
     // Nhóm PC khớp 1 nhóm ĐT qua mã tin (cùng 2 thành viên như cả 6 nhóm ĐT)
     store
@@ -2685,7 +2686,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "sender_id": pc_u1,
                 "sender_name": "Bot Thử",
                 "text": "Tin 1",
-                "time": 100.0_f64,
+                "time": now - 500.0_f64,
                 "raw": { "msgId": "8559107037605", "dName": "Bot Thử", "phoneNumber": "0909000001" }
             }),
         )
@@ -2700,7 +2701,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "sender_id": pc_u2,
                 "sender_name": "Nguyễn Thử",
                 "text": "Tin 2",
-                "time": 101.0_f64,
+                "time": now - 490.0_f64,
                 "raw": { "msgId": "8559107037606", "dName": "Nguyễn Thử", "phoneNumber": "0909000002" }
             }),
         )
@@ -2717,7 +2718,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "sender_id": pc_u1,
                 "sender_name": "Bot Thử",
                 "text": "Tin trùng 2 nhóm",
-                "time": 102.0_f64,
+                "time": now - 480.0_f64,
                 "raw": { "msgId": "8559107099999", "dName": "Bot Thử" }
             }),
         )
@@ -2732,7 +2733,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "sender_id": pc_u2,
                 "sender_name": "Nguyễn Thử",
                 "text": "Tin thứ 2",
-                "time": 103.0_f64,
+                "time": now - 470.0_f64,
                 "raw": { "msgId": "8559107099998", "dName": "Nguyễn Thử" }
             }),
         )
@@ -2749,7 +2750,7 @@ async fn group_reconcile_by_message_ids_socket_pagination_and_ambiguity() {
                 "sender_id": own_uid,
                 "is_self": true,
                 "text": "Tin tự gửi",
-                "time": 104.0_f64,
+                "time": now - 460.0_f64,
                 "raw": { "msgId": "8559107088888" }
             }),
         )
@@ -3871,9 +3872,10 @@ async fn unmapped_pc_groups_with_single_ambiguous_mobile_candidate_keep_unnamed_
 
     let root = Fixture::new();
     let store = Store::open(&root.0, own_uid).unwrap();
+    let now: f64 = crate::auth::now();
     for (idx, (pc_g, msg_id, ts)) in [
-        (pc_g_1, "8559107073101", 100.0_f64),
-        (pc_g_2, "8559107073201", 101.0_f64),
+        (pc_g_1, "8559107073101", now - 120.0_f64),
+        (pc_g_2, "8559107073201", now - 60.0_f64),
     ]
     .into_iter()
     .enumerate()
@@ -3917,7 +3919,7 @@ async fn unmapped_pc_groups_with_single_ambiguous_mobile_candidate_keep_unnamed_
                     },
                 ],
             },
-            100.0_f64,
+            now,
         )
         .unwrap();
 

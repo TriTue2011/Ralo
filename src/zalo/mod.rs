@@ -17,6 +17,7 @@ pub(crate) mod reaction;
 pub(crate) mod voice2text;
 pub(crate) mod file_inbox;
 mod file_probe;
+pub(crate) use file_probe::IMAGE_THUMB_MAX_EDGE;
 pub mod rich_text;
 pub mod recall;
 pub mod phone_sync;

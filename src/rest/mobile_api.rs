@@ -15,7 +15,7 @@ use crate::mobile::{
     id_map::IdKind,
     login::{
         LoginOutcome, MobileError, QrLoginError, VerifyAnswerResult, VerifyQuestionResult,
-        confirm_pcweb_qr, decode_pcweb_qr,
+        confirm_pcweb_qr, decode_pcweb_qr_input,
     },
     redact::mask_id,
     session::DeviceProfile,
@@ -299,14 +299,8 @@ pub(super) async fn qr_login_decode(State(app): State<Arc<App>>, request: Reques
         Err(e) => return e,
     };
     let qr = match body.get("qr") {
-        None | Some(Value::Null) => {
-            return qr_login_json_error(
-                StatusCode::BAD_REQUEST,
-                "qr_khong_duoc_rong",
-                "Chưa cung cấp chuỗi mã QR.",
-            );
-        }
-        Some(Value::String(s)) => s.as_str(),
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
             return qr_login_json_error(
                 StatusCode::BAD_REQUEST,
@@ -315,15 +309,29 @@ pub(super) async fn qr_login_decode(State(app): State<Arc<App>>, request: Reques
             );
         }
     };
-    let decoded = match decode_pcweb_qr(qr) {
+    let tk = match body.get("tk") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return qr_login_json_error(
+                StatusCode::BAD_REQUEST,
+                "qr_token_phai_la_chuoi",
+                "Trường tk phải là chuỗi.",
+            );
+        }
+    };
+    let decoded = match decode_pcweb_qr_input(qr, tk) {
         Ok(v) => Ok(v),
         Err(QrLoginError::InvalidArgument(code)) => {
             let message = match code {
                 "qr_khong_duoc_rong" => "Chuỗi mã QR không được để trống.",
                 "qr_qua_dai" => "Chuỗi mã QR vượt quá độ dài cho phép.",
                 "qr_khong_dung_dinh_dang" => {
-                    "Chuỗi mã QR không đúng định dạng QR đăng nhập PC/Web (cần dạng Z<số>@<mã>)."
+                    "Chuỗi mã QR không đúng định dạng QR đăng nhập PC/Web (cần dạng Z<số>@<mã> hoặc URL /qr/l?tk=<mã>)."
                 }
+                "qr_token_khong_duoc_rong" => "qr_token không được để trống.",
+                "qr_token_qua_dai" => "qr_token vượt quá độ dài cho phép.",
+                "qr_token_khong_hop_le" => "qr_token không hợp lệ hoặc không khớp với URL /qr/l.",
                 _ => "Chuỗi mã QR không hợp lệ.",
             };
             return qr_login_json_error(StatusCode::BAD_REQUEST, code, message);
@@ -340,11 +348,17 @@ pub(super) async fn qr_login_decode(State(app): State<Arc<App>>, request: Reques
             "qr_token": decoded.qr_token,
         }))
         .into_response(),
-        Err(code) => qr_login_json_error(
-            StatusCode::NOT_IMPLEMENTED,
-            code,
-            "Chưa hỗ trợ giải mã QR đăng nhập máy tính (thiếu hàm socket gốc `c.h` và định dạng gói `cmd 80` trong tài liệu APK).",
-        ),
+        Err(code) => {
+            let message = match code {
+                "chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap" => {
+                    "Đã nhận mã QR đăng nhập (/qr/l?tk=), nhưng chưa có giao thức RPC tra cứu thông tin thiết bị đăng nhập (ez8.invokeSuspend trong tài liệu APK không dịch ngược được)."
+                }
+                _ => {
+                    "Chưa hỗ trợ giải mã QR đăng nhập máy tính (thiếu hàm socket gốc c.h và lệnh RPC tra cứu trong tài liệu APK)."
+                }
+            };
+            qr_login_json_error(StatusCode::NOT_IMPLEMENTED, code, message)
+        }
     }
 }
 

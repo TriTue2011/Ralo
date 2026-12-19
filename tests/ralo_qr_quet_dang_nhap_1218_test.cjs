@@ -546,10 +546,13 @@ function createQrVm(options = {}) {
       },
     },
     BarcodeDetector: options.BarcodeDetector,
-    createImageBitmap: options.createImageBitmap || (options.BarcodeDetector ? async (file) => ({
-      _file: file,
-      close() { bitmapCloses.push(file); },
-    }) : undefined),
+    createImageBitmap: Object.prototype.hasOwnProperty.call(options, "createImageBitmap")
+      ? options.createImageBitmap
+      : (options.BarcodeDetector ? async (file) => ({
+          _file: file,
+          close() { bitmapCloses.push(file); },
+        }) : undefined),
+    Image: options.Image,
     open: () => null,
     matchMedia: () => ({ matches: false }),
     MutationObserver: class { observe() {} disconnect() {} },
@@ -564,8 +567,8 @@ function createQrVm(options = {}) {
     prompt: () => null,
     Blob: class MockBlob {},
     URL: Object.assign(function MockURL(u) { return new URL(u); }, {
-      createObjectURL: () => "blob:mock-1",
-      revokeObjectURL: () => {},
+      createObjectURL: options.createObjectURL || (() => "blob:mock-1"),
+      revokeObjectURL: options.revokeObjectURL || (() => {}),
     }),
     fetch: async (url, init = {}) => {
       const urlStr = String(url);
@@ -675,10 +678,11 @@ function findButtonByText(root, label) {
   return root.querySelectorAll("button").find((b) => b.textContent.includes(label)) || null;
 }
 
-test("1. classifyScannedQr phân loại đúng ztoken đăng nhập, URL cũ, URL, số điện thoại, vCard, văn bản và chuỗi rỗng", () => {
+test("1. classifyScannedQr phân loại đúng ztoken đăng nhập, URL /qr/l?tk=, URL, số điện thoại, vCard, văn bản và chuỗi rỗng", () => {
   const env = createQrVm();
-  const { classifyScannedQr } = env.hooks;
+  const { classifyScannedQr, parseQrLoginUrl } = env.hooks;
 
+  assert.equal(typeof parseQrLoginUrl, "function");
   assert.deepEqual({ ...classifyScannedQr("   ") }, { kind: "empty", value: "" });
   assert.deepEqual({ ...classifyScannedQr("Z123456@Abc_def!") }, { kind: "qr_login", value: "Z123456@Abc_def!" });
   assert.deepEqual({ ...classifyScannedQr("  Z123456@Abc_def!  ") }, { kind: "text", value: "  Z123456@Abc_def!  " });
@@ -687,31 +691,47 @@ test("1. classifyScannedQr phân loại đúng ztoken đăng nhập, URL cũ, UR
 
   assert.deepEqual(
     { ...classifyScannedQr("https://zaloapp.com/qr/l?v=1&tk=abc123") },
-    { kind: "qr_login_legacy", value: "https://zaloapp.com/qr/l?v=1&tk=abc123" }
+    { kind: "qr_login", value: "https://zaloapp.com/qr/l?v=1&tk=abc123", tk: "abc123" }
   );
   assert.deepEqual(
     { ...classifyScannedQr("http://zalo.me/qr/l?tk=xyz") },
-    { kind: "qr_login_legacy", value: "http://zalo.me/qr/l?tk=xyz" }
+    { kind: "qr_login", value: "http://zalo.me/qr/l?tk=xyz", tk: "xyz" }
   );
   assert.deepEqual(
     { ...classifyScannedQr("https://qr.zalo.me/qr/l?tk=sub1") },
-    { kind: "qr_login_legacy", value: "https://qr.zalo.me/qr/l?tk=sub1" }
+    { kind: "qr_login", value: "https://qr.zalo.me/qr/l?tk=sub1", tk: "sub1" }
+  );
+  assert.deepEqual(
+    { ...classifyScannedQr("https://zaloapp.com/qr/l/?tk=sub1") },
+    { kind: "qr_login", value: "https://zaloapp.com/qr/l/?tk=sub1", tk: "sub1" }
   );
 
-  for (const normalUrl of [
+  for (const rejectedUrl of [
     "https://evil.com/qr/l?tk=abc",
     "https://fakezaloapp.com/qr/l?tk=abc",
     "https://zaloapp.com.evil.com/qr/l?tk=abc",
     "https://zaloapp.com/qr/l?v=1",
     "https://zaloapp.com/qr/l?tk=",
     "https://zaloapp.com/qr/p/123?tk=abc",
+    "https://zaloapp.com:443/qr/l?tk=abc",
+    "https://zaloapp.com:8443/qr/l?tk=abc",
+    "http://zalo.me:80/qr/l?tk=abc",
+    "https://user@zaloapp.com/qr/l?tk=abc",
+    "https://user:pass@zaloapp.com/qr/l?tk=abc",
+    "https://@zaloapp.com/qr/l?tk=abc",
+    "https://zaloapp.com/qr/l?tk=abc%20def",
+    "https://zaloapp.com/qr/l?tk=" + "a".repeat(4100),
   ]) {
-    assert.equal(classifyScannedQr(normalUrl).kind, "url", `URL phải là url thường: ${normalUrl}`);
+    assert.equal(parseQrLoginUrl(rejectedUrl), null, `parseQrLoginUrl phải từ chối: ${rejectedUrl}`);
+    const classified = classifyScannedQr(rejectedUrl);
+    assert.notEqual(classified.kind, "qr_login", `Không được coi là qr_login: ${rejectedUrl}`);
+    assert.equal(classified.kind, "url", `URL bị từ chối phải rơi về url thường: ${rejectedUrl}`);
   }
   assert.deepEqual(
     { ...classifyScannedQr("  https://zaloapp.com/qr/l?tk=abc  ") },
     { kind: "text", value: "  https://zaloapp.com/qr/l?tk=abc  " }
   );
+  assert.equal(parseQrLoginUrl("https://zaloapp.com/qr/l?tk=" + "a".repeat(1025)), null);
 
   assert.deepEqual({ ...classifyScannedQr("https://example.com/a?x=1") }, { kind: "url", value: "https://example.com/a?x=1" });
   assert.deepEqual({ ...classifyScannedQr("  https://example.com/a?x=1  ") }, { kind: "url", value: "https://example.com/a?x=1" });
@@ -739,6 +759,7 @@ test("2. errors.js chứa đủ thông báo tiếng Việt cho mã lỗi quét v
     "dong_y_phai_la_bool",
     "chua_ho_tro_giai_ma_qr_dang_nhap",
     "chua_ho_tro_xac_nhan_qr_dang_nhap",
+    "chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap",
   ];
   for (const code of codes) {
     const msg = env.ctx.RaloErrors.text(code);
@@ -1117,37 +1138,77 @@ test("9. Phản hồi /decode hoặc /confirm đến muộn/lỗi sau khi quét 
   dlg._close(false);
 });
 
-test("10. URL đăng nhập định dạng cũ (/qr/l) bị chặn an toàn, không gọi /decode và không hiện nút Mở liên kết", async () => {
-  let payload = "https://zaloapp.com/qr/l?v=1&tk=legacyTok";
+test("10. URL đăng nhập (/qr/l?tk=) gửi kèm qr và tk ở phiên Điện thoại, chặn tại chỗ ở PC/Web và giữ sai host là url thường", async () => {
+  let payload = "https://zaloapp.com/qr/l?v=1&tk=abc123";
   class FakeBarcodeDetector {
     async detect() {
       return [{ rawValue: payload }];
     }
   }
-  const env = createQrVm({ sessionMode: "mobile", BarcodeDetector: FakeBarcodeDetector });
+  const env = createQrVm({
+    sessionMode: "mobile",
+    BarcodeDetector: FakeBarcodeDetector,
+    fetchHandler: async (cleanUrl, _init, body) => {
+      if (cleanUrl === "/api/mobile/qr_login/decode") {
+        return {
+          ok: true,
+          qr_token: "tok-url-1",
+          thiet_bi: { ten: "Firefox trên macOS", loai: "Web", vi_tri: "TP.HCM" },
+        };
+      }
+      if (cleanUrl === "/api/mobile/qr_login/confirm") {
+        return { ok: true, message: body.dong_y ? "Đã đăng nhập thiết bị URL" : "Đã từ chối" };
+      }
+      return undefined;
+    },
+  });
 
   env.hooks.openQrScanner(env.byId.get("btn-list-plus"));
   await flush();
   env.advanceTimers(260);
   await flush();
 
+  const decodeCalls = env.fetchCalls.filter((c) => c.cleanUrl === "/api/mobile/qr_login/decode");
+  assert.equal(decodeCalls.length, 1);
+  assert.deepEqual(decodeCalls[0].body, {
+    account: "100",
+    qr: "https://zaloapp.com/qr/l?v=1&tk=abc123",
+    tk: "abc123",
+  });
   const dlg = env.doc.getElementById("qr-scan-dlg");
-  const statusEl = dlg.querySelector(".qr-scan-status");
-  assert.equal(env.fetchCalls.some((c) => c.cleanUrl === "/api/mobile/qr_login/decode"), false);
+  assert.match(dlg.textContent, /Firefox trên macOS/);
+  assert.ok(findButtonByText(dlg, "Đăng nhập"));
+  assert.ok(findButtonByText(dlg, "Từ chối"));
   assert.equal(findButtonByText(dlg, "Mở liên kết"), null);
-  assert.ok(statusEl.classList.contains("is-err"));
-  assert.match(statusEl.textContent, /chưa được hỗ trợ/i);
-  assert.ok(findButtonByText(dlg, "Quét lại"));
+
+  findButtonByText(dlg, "Đăng nhập").click();
+  await flush();
+  const confirmCalls = env.fetchCalls.filter((c) => c.cleanUrl === "/api/mobile/qr_login/confirm");
+  assert.equal(confirmCalls.length, 1);
+  assert.deepEqual(confirmCalls[0].body, { account: "100", qr_token: "tok-url-1", dong_y: true });
+  assert.match(dlg.querySelector(".qr-scan-status").textContent, /Đã đăng nhập thiết bị URL/);
 
   // Tên miền khác có đường dẫn /qr/l vẫn hiển thị như liên kết thông thường
-  payload = "https://evil.com/qr/l?tk=legacyTok";
+  payload = "https://evil.com/qr/l?tk=abc123";
   findButtonByText(dlg, "Quét lại").click();
   await flush();
   env.advanceTimers(260);
   await flush();
-
   assert.ok(findButtonByText(dlg, "Mở liên kết"));
   dlg._close(false);
+
+  // Phiên PC/Web chặn tại chỗ, không gọi /decode
+  const pcEnv = createQrVm({ sessionMode: "pc", BarcodeDetector: FakeBarcodeDetector });
+  payload = "https://zaloapp.com/qr/l?v=1&tk=abc123";
+  pcEnv.hooks.openQrScanner(pcEnv.byId.get("btn-list-plus"));
+  await flush();
+  pcEnv.advanceTimers(260);
+  await flush();
+  const pcDlg = pcEnv.doc.getElementById("qr-scan-dlg");
+  assert.equal(pcEnv.fetchCalls.some((c) => c.cleanUrl === "/api/mobile/qr_login/decode"), false);
+  assert.ok(pcDlg.querySelector(".qr-scan-status").classList.contains("is-err"));
+  assert.match(pcDlg.querySelector(".qr-scan-status").textContent, /chỉ hỗ trợ ở phiên Điện thoại/i);
+  pcDlg._close(false);
 });
 
 test("11. Điều hướng Tab / Shift+Tab trong #qr-scan-dlg xoay vòng hợp lệ và bỏ qua input ẩn / nút disabled", async () => {
@@ -1400,5 +1461,223 @@ test("13. Đang hiện thẻ A mà chọn ảnh không có QR hoặc đọc lỗ
   rescanAfterErr.click();
   await flush();
   assert.equal(env.getUserMediaCalls.length, 3);
+  dlg._close(false);
+});
+
+test("14. Thẻ video có đủ thuộc tính autoplay/muted/playsinline/webkit-playsinline, DOM props và phát lại khi loadedmetadata lúc paused", async () => {
+  const env = createQrVm({ sessionMode: "mobile" });
+  env.hooks.openQrScanner(env.byId.get("btn-list-qr"));
+  await flush();
+
+  const dlg = env.doc.getElementById("qr-scan-dlg");
+  const videoEl = dlg.querySelector("video.qr-scan-video");
+  const fileInput = dlg.querySelector("input.qr-scan-file");
+  assert.ok(videoEl);
+  assert.equal(videoEl.hasAttribute("autoplay"), true);
+  assert.equal(videoEl.hasAttribute("muted"), true);
+  assert.equal(videoEl.hasAttribute("playsinline"), true);
+  assert.equal(videoEl.hasAttribute("webkit-playsinline"), true);
+  assert.equal(videoEl.hasAttribute("disablepictureinpicture"), true);
+  assert.equal(videoEl.autoplay, true);
+  assert.equal(videoEl.muted, true);
+  assert.equal(videoEl.defaultMuted, true);
+  assert.equal(videoEl.playsInline, true);
+
+  assert.ok(fileInput);
+  assert.equal(fileInput.hasAttribute("capture"), false);
+  assert.equal(fileInput.getAttribute("tabindex"), "-1");
+  assert.equal(fileInput.getAttribute("aria-hidden"), "true");
+
+  // Theo dõi số lần gọi play() kể từ lúc mở mới
+  let playCalls = 0;
+  const env2 = createQrVm({
+    sessionMode: "mobile",
+    mediaDevices: {
+      async getUserMedia() {
+        return { getTracks: () => [{ stop() {} }] };
+      },
+    },
+  });
+  const origCreateElement = env2.doc.createElement.bind(env2.doc);
+  let capturedVideo = null;
+  env2.doc.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    if (String(tag).toLowerCase() === "video") {
+      el.paused = true;
+      el.play = () => {
+        playCalls++;
+        return Promise.resolve();
+      };
+      capturedVideo = el;
+    }
+    return el;
+  };
+  dlg._close(false);
+
+  env2.hooks.openQrScanner(env2.byId.get("btn-list-qr"));
+  await flush();
+  assert.ok(capturedVideo);
+  assert.ok(capturedVideo.srcObject);
+  assert.equal(playCalls, 1);
+
+  capturedVideo.paused = true;
+  capturedVideo.dispatchEvent({ type: "loadedmetadata", bubbles: false });
+  assert.equal(playCalls, 2);
+
+  capturedVideo.paused = false;
+  capturedVideo.dispatchEvent({ type: "loadedmetadata", bubbles: false });
+  assert.equal(playCalls, 2);
+
+  env2.doc.getElementById("qr-scan-dlg")._close(false);
+  // Sau khi đóng dialog, listener loadedmetadata đã bị gỡ
+  capturedVideo.paused = true;
+  capturedVideo.dispatchEvent({ type: "loadedmetadata", bubbles: false });
+  assert.equal(playCalls, 2);
+});
+
+test("15. getUserMedia ném NotAllowedError báo từ chối quyền kèm nút Quét lại; OverconstrainedError fallback sang { video: true, audio: false }", async () => {
+  const deniedEnv = createQrVm({
+    sessionMode: "mobile",
+    getUserMediaError: Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }),
+  });
+  deniedEnv.hooks.openQrScanner(deniedEnv.byId.get("btn-list-plus"));
+  await flush();
+
+  const deniedDlg = deniedEnv.doc.getElementById("qr-scan-dlg");
+  const statusEl = deniedDlg.querySelector(".qr-scan-status");
+  assert.ok(statusEl.classList.contains("is-err"));
+  assert.match(statusEl.textContent, /từ chối quyền truy cập camera/i);
+  assert.ok(findButtonByText(deniedDlg, "Quét lại"));
+  deniedDlg._close(false);
+
+  const calls = [];
+  const stopped = [];
+  const fallbackEnv = createQrVm({
+    sessionMode: "mobile",
+    mediaDevices: {
+      async getUserMedia(constraints) {
+        calls.push(JSON.parse(JSON.stringify(constraints)));
+        if (calls.length === 1) {
+          throw Object.assign(new Error("Overconstrained"), { name: "OverconstrainedError" });
+        }
+        return {
+          getTracks: () => [{ stop() { stopped.push(1); } }],
+        };
+      },
+    },
+  });
+  fallbackEnv.hooks.openQrScanner(fallbackEnv.byId.get("btn-list-plus"));
+  await flush();
+
+  assert.deepEqual(calls, [
+    { video: { facingMode: "environment" }, audio: false },
+    { video: true, audio: false },
+  ]);
+  const fbDlg = fallbackEnv.doc.getElementById("qr-scan-dlg");
+  assert.ok(fbDlg.querySelector("video.qr-scan-video").srcObject);
+  fbDlg._close(false);
+  assert.equal(stopped.length, 1);
+});
+
+test("16. Chọn ảnh QR chứa URL /qr/l?tk= giải mã và gọi /api/mobile/qr_login/decode kèm qr và tk", async () => {
+  class FakeBarcodeDetector {
+    async detect(source) {
+      return source && source._file && source._file.name === "qr-url.png"
+        ? [{ rawValue: "https://zaloapp.com/qr/l?v=2&tk=imgTok99" }]
+        : [];
+    }
+  }
+  const env = createQrVm({
+    sessionMode: "mobile",
+    BarcodeDetector: FakeBarcodeDetector,
+    fetchHandler: async (cleanUrl) => {
+      if (cleanUrl === "/api/mobile/qr_login/decode") {
+        return { _status: 501, _body: { ok: false, error: "chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap" } };
+      }
+      return undefined;
+    },
+  });
+
+  env.hooks.openQrScanner(env.byId.get("btn-list-plus"));
+  await flush();
+  const dlg = env.doc.getElementById("qr-scan-dlg");
+  const fileInput = dlg.querySelector("input.qr-scan-file");
+  fileInput.files = [{ name: "qr-url.png" }];
+  fileInput.dispatchEvent({ type: "change", bubbles: true });
+  await flush();
+
+  const decodeCalls = env.fetchCalls.filter((c) => c.cleanUrl === "/api/mobile/qr_login/decode");
+  assert.equal(decodeCalls.length, 1);
+  assert.deepEqual(decodeCalls[0].body, {
+    account: "100",
+    qr: "https://zaloapp.com/qr/l?v=2&tk=imgTok99",
+    tk: "imgTok99",
+  });
+  assert.equal(fileInput.value, "");
+  assert.match(dlg.querySelector(".qr-scan-status").textContent, /\/qr\/l\?tk=/);
+  dlg._close(false);
+});
+
+test("17. Chọn ảnh QR fallback qua Image + URL.createObjectURL khi thiếu createImageBitmap và thu hồi objectURL", async () => {
+  const created = [];
+  const revoked = [];
+  const detectedSources = [];
+  class FakeImage {
+    constructor() {
+      this._src = "";
+      this.onload = null;
+      this.onerror = null;
+    }
+    get src() { return this._src; }
+    set src(v) {
+      this._src = v;
+      setImmediate(() => { if (typeof this.onload === "function") this.onload(); });
+    }
+  }
+  class FakeBarcodeDetector {
+    async detect(source) {
+      detectedSources.push(source);
+      return [{ rawValue: "https://zalo.me/qr/l?tk=fallbackImgTk" }];
+    }
+  }
+  const env = createQrVm({
+    sessionMode: "mobile",
+    BarcodeDetector: FakeBarcodeDetector,
+    createImageBitmap: null,
+    Image: FakeImage,
+    createObjectURL: (file) => {
+      const url = `blob:mock-${file.name}`;
+      created.push(url);
+      return url;
+    },
+    revokeObjectURL: (url) => { revoked.push(url); },
+    fetchHandler: async (cleanUrl) => {
+      if (cleanUrl === "/api/mobile/qr_login/decode") {
+        return { ok: true, qr_token: "tok-img", thiet_bi: { ten: "Ảnh Fallback" } };
+      }
+      return undefined;
+    },
+  });
+
+  env.hooks.openQrScanner(env.byId.get("btn-list-plus"));
+  await flush();
+  const dlg = env.doc.getElementById("qr-scan-dlg");
+  const fileInput = dlg.querySelector("input.qr-scan-file");
+  fileInput.files = [{ name: "fallback.jpg" }];
+  fileInput.dispatchEvent({ type: "change", bubbles: true });
+  await flush();
+
+  assert.deepEqual(created, ["blob:mock-fallback.jpg"]);
+  assert.deepEqual(revoked, ["blob:mock-fallback.jpg"]);
+  assert.equal(detectedSources.length, 1);
+  assert.equal(detectedSources[0].src, "blob:mock-fallback.jpg");
+  const decodeCalls = env.fetchCalls.filter((c) => c.cleanUrl === "/api/mobile/qr_login/decode");
+  assert.equal(decodeCalls.length, 1);
+  assert.deepEqual(decodeCalls[0].body, {
+    account: "100",
+    qr: "https://zalo.me/qr/l?tk=fallbackImgTk",
+    tk: "fallbackImgTk",
+  });
+  assert.match(dlg.textContent, /Ảnh Fallback/);
   dlg._close(false);
 });

@@ -4,14 +4,24 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -19,6 +29,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
@@ -52,10 +63,14 @@ import androidx.core.view.WindowInsetsCompat;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -64,6 +79,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String USER_AGENT_SUFFIX = " RaloClient/0.2.52";
     private static final int REQ_MEDIA_PERMISSIONS = 2001;
     private static final int REQ_CAMERA_FOR_CAPTURE = 2002;
+    private static final int REQ_BLUETOOTH_CONNECT = 2003;
 
     private WebView webView;
     private ScrollView setupOverlay;
@@ -73,8 +89,17 @@ public class MainActivity extends AppCompatActivity {
 
     private String savedServerUrl;
     private String savedServerOrigin;
+    private AudioManager audioManager;
     private boolean callMediaActive = false;
     private boolean keepAliveStarted = false;
+    private boolean callAudioModeActive = false;
+    private boolean preferSpeakerRoute = false;
+    private boolean bluetoothPermissionRequested = false;
+    private AudioDeviceCallback audioDeviceCallback;
+    private boolean audioDeviceCallbackRegistered = false;
+    private final Set<Integer> knownExternalAudioDeviceIds = new HashSet<>();
+    private int previousAudioMode = AudioManager.MODE_NORMAL;
+    private AudioFocusRequest audioFocusRequest = null;
     private PermissionRequest pendingPermissionRequest;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
     private ValueCallback<Uri[]> filePathCallback;
@@ -86,6 +111,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         fileChooserLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
@@ -273,7 +300,14 @@ public class MainActivity extends AppCompatActivity {
         cookieManager.setAcceptCookie(true);
         cookieManager.setAcceptThirdPartyCookies(webView, true);
 
+        webView.addJavascriptInterface(new RaloAndroidBridge(), "RaloAndroid");
+
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public Bitmap getDefaultVideoPoster() {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            }
+
             @Override
             public void onPermissionRequest(PermissionRequest request) {
                 runOnUiThread(() -> handleWebPermissionRequest(request));
@@ -322,7 +356,7 @@ public class MainActivity extends AppCompatActivity {
                     return true;
                 }
 
-                launchFileChooser(acceptTypes, allowMultiple);
+                launchFileChooser(acceptTypes, allowMultiple, captureEnabled);
                 return true;
             }
         });
@@ -401,6 +435,7 @@ public class MainActivity extends AppCompatActivity {
         savedServerUrl = normalizedUrl;
         savedServerOrigin = ServerUrlValidator.originOf(normalizedUrl);
         setCallMediaActive(false);
+        exitCallAudioMode();
         setupErrorText.setVisibility(View.GONE);
         setupOverlay.setVisibility(View.GONE);
         webView.loadUrl(normalizedUrl);
@@ -422,9 +457,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleWebPermissionRequest(PermissionRequest request) {
+        if (request == null) {
+            return;
+        }
         Uri originUri = request.getOrigin();
         String originStr = originUri != null ? originUri.toString() : null;
         if (savedServerOrigin == null || !ServerUrlValidator.isSameOrigin(originStr, savedServerOrigin)) {
+            request.deny();
+            return;
+        }
+        String[] resources = request.getResources();
+        if (resources == null || resources.length == 0) {
             request.deny();
             return;
         }
@@ -432,7 +475,7 @@ public class MainActivity extends AppCompatActivity {
         List<String> neededAndroidPerms = new ArrayList<>();
         boolean wantsAudio = false;
         boolean wantsVideo = false;
-        for (String res : request.getResources()) {
+        for (String res : resources) {
             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
                 wantsAudio = true;
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -453,9 +496,23 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        boolean needsBluetoothPerm = wantsAudio
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED
+                && !bluetoothPermissionRequested;
+
         if (neededAndroidPerms.isEmpty()) {
             grantWebResources(request, wantsAudio, wantsVideo);
+            if (needsBluetoothPerm) {
+                ensureBluetoothConnectPermission();
+            }
             return;
+        }
+
+        if (needsBluetoothPerm) {
+            bluetoothPermissionRequested = true;
+            neededAndroidPerms.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
 
         if (pendingPermissionRequest != null) {
@@ -470,8 +527,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void grantWebResources(PermissionRequest request, boolean grantAudio, boolean grantVideo) {
+        String[] resources = request.getResources();
+        if (resources == null) {
+            request.deny();
+            return;
+        }
         List<String> granted = new ArrayList<>();
-        for (String res : request.getResources()) {
+        for (String res : resources) {
             if (grantAudio && PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
                 granted.add(res);
             } else if (grantVideo && PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
@@ -501,7 +563,13 @@ public class MainActivity extends AppCompatActivity {
             pendingCaptureAcceptTypes = null;
             pendingCaptureMultiple = false;
             if (filePathCallback != null) {
-                launchFileChooser(acceptTypes, allowMultiple);
+                launchFileChooser(acceptTypes, allowMultiple, true);
+            }
+            return;
+        }
+        if (requestCode == REQ_BLUETOOTH_CONNECT) {
+            if (callAudioModeActive) {
+                applyAudioRoute(preferSpeakerRoute);
             }
             return;
         }
@@ -515,50 +583,106 @@ public class MainActivity extends AppCompatActivity {
                 == PackageManager.PERMISSION_GRANTED;
         boolean hasVideo = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED;
+        if (webView != null) {
+            webView.onResume();
+        }
         grantWebResources(req, hasAudio, hasVideo);
+        if (callAudioModeActive) {
+            applyAudioRoute(preferSpeakerRoute);
+        }
     }
 
-    private void launchFileChooser(String[] acceptTypes, boolean allowMultiple) {
-        Intent contentIntent = new Intent(Intent.ACTION_GET_CONTENT);
-        contentIntent.addCategory(Intent.CATEGORY_OPENABLE);
-        if (allowMultiple) {
-            contentIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        }
-
+    private void launchFileChooser(String[] acceptTypes, boolean allowMultiple, boolean captureEnabled) {
         List<String> mimeTypes = extractMimeTypes(acceptTypes);
-        if (mimeTypes.isEmpty() || mimeTypes.contains("*/*")) {
-            contentIntent.setType("*/*");
-        } else if (mimeTypes.size() == 1) {
-            contentIntent.setType(mimeTypes.get(0));
-        } else {
-            boolean allImages = true;
-            for (String mime : mimeTypes) {
-                if (!mime.startsWith("image/")) {
-                    allImages = false;
-                    break;
-                }
-            }
-            contentIntent.setType(allImages ? "image/*" : "*/*");
-            contentIntent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toArray(new String[0]));
-        }
+        String primaryType = resolvePrimaryMimeType(mimeTypes);
+        boolean wantsImages = acceptsImages(acceptTypes);
+
+        Intent contentIntent = buildOpenableIntent(
+                Intent.ACTION_GET_CONTENT, primaryType, mimeTypes, allowMultiple
+        );
 
         Intent captureIntent = null;
-        if (acceptsImages(acceptTypes)
+        if (captureEnabled
+                && wantsImages
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                         == PackageManager.PERMISSION_GRANTED) {
             captureIntent = createCameraCaptureIntent();
         }
 
-        String chooserTitle = captureIntent != null ? "Chọn ảnh hoặc chụp ảnh" : "Chọn tệp";
+        String chooserTitle = captureIntent != null
+                ? "Chọn ảnh hoặc chụp ảnh"
+                : (wantsImages ? "Chọn ảnh" : "Chọn tệp");
         Intent chooserIntent = Intent.createChooser(contentIntent, chooserTitle);
         if (captureIntent != null) {
             chooserIntent.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{captureIntent});
         }
         try {
             fileChooserLauncher.launch(chooserIntent);
-        } catch (ActivityNotFoundException e) {
-            cancelFileChooser();
+            return;
+        } catch (ActivityNotFoundException ignored) {
+            cleanupPendingCameraFile();
         }
+
+        try {
+            Intent docIntent = buildOpenableIntent(
+                    Intent.ACTION_OPEN_DOCUMENT, primaryType, mimeTypes, allowMultiple
+            );
+            fileChooserLauncher.launch(docIntent);
+            return;
+        } catch (ActivityNotFoundException ignored) {
+            cleanupPendingCameraFile();
+        }
+
+        if (wantsImages) {
+            try {
+                Intent pickIntent = new Intent(Intent.ACTION_PICK);
+                pickIntent.setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*");
+                pickIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (allowMultiple) {
+                    pickIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+                fileChooserLauncher.launch(pickIntent);
+                return;
+            } catch (ActivityNotFoundException ignored) {
+                cleanupPendingCameraFile();
+            }
+        }
+
+        cancelFileChooser();
+    }
+
+    private static String resolvePrimaryMimeType(List<String> mimeTypes) {
+        if (mimeTypes.isEmpty() || mimeTypes.contains("*/*")) {
+            return "*/*";
+        }
+        if (mimeTypes.size() == 1) {
+            return mimeTypes.get(0);
+        }
+        for (String mime : mimeTypes) {
+            if (!mime.startsWith("image/")) {
+                return "*/*";
+            }
+        }
+        return "image/*";
+    }
+
+    private static Intent buildOpenableIntent(
+            String action,
+            String primaryType,
+            List<String> mimeTypes,
+            boolean allowMultiple
+    ) {
+        Intent intent = new Intent(action);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (allowMultiple) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        intent.setType(primaryType);
+        if (mimeTypes.size() > 1 && !mimeTypes.contains("*/*")) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toArray(new String[0]));
+        }
+        return intent;
     }
 
     private Intent createCameraCaptureIntent() {
@@ -619,6 +743,9 @@ public class MainActivity extends AppCompatActivity {
         }
         if (uris == null || uris.length == 0) {
             uris = WebChromeClient.FileChooserParams.parseResult(result.getResultCode(), data);
+        }
+        if ((uris == null || uris.length == 0) && data != null && data.getData() != null) {
+            uris = new Uri[]{data.getData()};
         }
         if ((uris == null || uris.length == 0) && data != null && data.getClipData() != null) {
             uris = extractClipDataUris(data.getClipData());
@@ -759,6 +886,347 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean isWebViewOnSavedOrigin() {
+        return savedServerOrigin != null
+                && webView != null
+                && ServerUrlValidator.isSameOrigin(webView.getUrl(), savedServerOrigin);
+    }
+
+    private void ensureBluetoothConnectPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED
+                && !bluetoothPermissionRequested) {
+            bluetoothPermissionRequested = true;
+            ActivityCompat.requestPermissions(
+                    this,
+                    new String[]{Manifest.permission.BLUETOOTH_CONNECT},
+                    REQ_BLUETOOTH_CONNECT
+            );
+        }
+    }
+
+    private static boolean isExternalCallAudioDevice(AudioDeviceInfo device) {
+        if (device == null) {
+            return false;
+        }
+        int type = device.getType();
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                || type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                || type == AudioDeviceInfo.TYPE_USB_DEVICE;
+    }
+
+    private void registerCallAudioDeviceCallback() {
+        if (audioManager == null || audioDeviceCallbackRegistered) {
+            return;
+        }
+        knownExternalAudioDeviceIds.clear();
+        try {
+            AudioDeviceInfo[] existing = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            if (existing != null) {
+                for (AudioDeviceInfo device : existing) {
+                    if (isExternalCallAudioDevice(device)) {
+                        knownExternalAudioDeviceIds.add(device.getId());
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (audioDeviceCallback == null) {
+            audioDeviceCallback = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    boolean hasNewExternal = false;
+                    if (addedDevices != null) {
+                        for (AudioDeviceInfo device : addedDevices) {
+                            if (isExternalCallAudioDevice(device)
+                                    && knownExternalAudioDeviceIds.add(device.getId())) {
+                                hasNewExternal = true;
+                            }
+                        }
+                    }
+                    if (callAudioModeActive && hasNewExternal) {
+                        preferSpeakerRoute = false;
+                        applyAudioRoute(false);
+                    }
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    boolean hadExternal = false;
+                    if (removedDevices != null) {
+                        for (AudioDeviceInfo device : removedDevices) {
+                            if (isExternalCallAudioDevice(device)) {
+                                knownExternalAudioDeviceIds.remove(device.getId());
+                                hadExternal = true;
+                            }
+                        }
+                    }
+                    if (callAudioModeActive && hadExternal) {
+                        applyAudioRoute(preferSpeakerRoute);
+                    }
+                }
+            };
+        }
+        try {
+            audioManager.registerAudioDeviceCallback(
+                    audioDeviceCallback,
+                    new Handler(Looper.getMainLooper())
+            );
+            audioDeviceCallbackRegistered = true;
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void unregisterCallAudioDeviceCallback() {
+        knownExternalAudioDeviceIds.clear();
+        if (audioManager == null || audioDeviceCallback == null || !audioDeviceCallbackRegistered) {
+            return;
+        }
+        try {
+            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+        } catch (RuntimeException ignored) {
+        } finally {
+            audioDeviceCallbackRegistered = false;
+        }
+    }
+
+    private void enterCallAudioMode(boolean preferSpeaker) {
+        if (audioManager == null) {
+            return;
+        }
+        preferSpeakerRoute = preferSpeaker;
+        try {
+            if (audioFocusRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(focusChange -> {
+                        })
+                        .build();
+                audioManager.requestAudioFocus(audioFocusRequest);
+            }
+            if (!callAudioModeActive) {
+                previousAudioMode = audioManager.getMode();
+                callAudioModeActive = true;
+            }
+            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
+        } catch (RuntimeException ignored) {
+        }
+        ensureBluetoothConnectPermission();
+        registerCallAudioDeviceCallback();
+        applyAudioRoute(preferSpeakerRoute);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyAudioRoute(boolean preferSpeaker) {
+        preferSpeakerRoute = preferSpeaker;
+        if (audioManager == null) {
+            return;
+        }
+        boolean routed = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                boolean canCheckBt = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED;
+                List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
+                AudioDeviceInfo bluetoothDevice = null;
+                AudioDeviceInfo wiredDevice = null;
+                AudioDeviceInfo speakerDevice = null;
+                AudioDeviceInfo earpieceDevice = null;
+                for (AudioDeviceInfo device : devices) {
+                    int type = device.getType();
+                    if (canCheckBt && (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
+                        if (bluetoothDevice == null) {
+                            bluetoothDevice = device;
+                        }
+                    } else if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            || type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                        if (wiredDevice == null) {
+                            wiredDevice = device;
+                        }
+                    } else if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        if (speakerDevice == null) {
+                            speakerDevice = device;
+                        }
+                    } else if (type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                        if (earpieceDevice == null) {
+                            earpieceDevice = device;
+                        }
+                    }
+                }
+                AudioDeviceInfo chosen;
+                if (preferSpeaker) {
+                    chosen = speakerDevice;
+                } else if (bluetoothDevice != null) {
+                    chosen = bluetoothDevice;
+                } else if (wiredDevice != null) {
+                    chosen = wiredDevice;
+                } else if (earpieceDevice != null) {
+                    chosen = earpieceDevice;
+                } else {
+                    chosen = speakerDevice;
+                }
+                if (chosen != null) {
+                    routed = audioManager.setCommunicationDevice(chosen);
+                }
+            } catch (RuntimeException ignored) {
+                routed = false;
+            }
+        }
+        if (!routed) {
+            try {
+                audioManager.setSpeakerphoneOn(preferSpeaker);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void exitCallAudioMode() {
+        unregisterCallAudioDeviceCallback();
+        preferSpeakerRoute = false;
+        if (audioManager == null) {
+            callAudioModeActive = false;
+            audioFocusRequest = null;
+            return;
+        }
+        if (callAudioModeActive) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager.clearCommunicationDevice();
+                } else {
+                    audioManager.setSpeakerphoneOn(false);
+                }
+            } catch (RuntimeException ignored) {
+            }
+            try {
+                audioManager.setMode(previousAudioMode);
+            } catch (RuntimeException ignored) {
+            }
+            try {
+                setVolumeControlStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (audioFocusRequest != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        audioFocusRequest = null;
+        callAudioModeActive = false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private String getCurrentAudioRoute() {
+        if (audioManager == null) {
+            return "earpiece";
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AudioDeviceInfo current = audioManager.getCommunicationDevice();
+                if (current != null) {
+                    int type = current.getType();
+                    if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || type == AudioDeviceInfo.TYPE_BLE_SPEAKER) {
+                        return "bluetooth";
+                    }
+                    if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            || type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                        return "wired";
+                    }
+                    if (type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        return "speaker";
+                    }
+                    if (type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                        return "earpiece";
+                    }
+                }
+            }
+            if (audioManager.isBluetoothScoOn()) {
+                return "bluetooth";
+            }
+            if (audioManager.isWiredHeadsetOn()) {
+                return "wired";
+            }
+            if (audioManager.isSpeakerphoneOn()) {
+                return "speaker";
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return "earpiece";
+    }
+
+    private final class RaloAndroidBridge {
+        @JavascriptInterface
+        public void setCallActive(boolean active, boolean preferSpeaker) {
+            runOnUiThread(() -> {
+                if (!isWebViewOnSavedOrigin()) {
+                    return;
+                }
+                setCallMediaActive(active);
+                if (active) {
+                    enterCallAudioMode(preferSpeaker);
+                } else {
+                    exitCallAudioMode();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setSpeakerphone(boolean on) {
+            runOnUiThread(() -> {
+                if (!isWebViewOnSavedOrigin()) {
+                    return;
+                }
+                applyAudioRoute(on);
+            });
+        }
+
+        @JavascriptInterface
+        public String getAudioRoute() {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return isWebViewOnSavedOrigin() ? getCurrentAudioRoute() : "earpiece";
+            }
+            AtomicReference<String> result = new AtomicReference<>("earpiece");
+            CountDownLatch latch = new CountDownLatch(1);
+            runOnUiThread(() -> {
+                try {
+                    if (isWebViewOnSavedOrigin()) {
+                        result.set(getCurrentAudioRoute());
+                    }
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(250, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            return result.get();
+        }
+    }
+
     private void openExternalUri(Uri uri) {
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, uri);
@@ -793,7 +1261,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         CookieManager.getInstance().flush();
-        if (webView != null && !callMediaActive) {
+        if (webView != null && !callMediaActive && pendingPermissionRequest == null && filePathCallback == null) {
             webView.onPause();
         }
         super.onPause();
@@ -813,6 +1281,7 @@ public class MainActivity extends AppCompatActivity {
         }
         cancelFileChooser();
         setCallMediaActive(false);
+        exitCallAudioMode();
         if (webView != null) {
             if (webView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) webView.getParent()).removeView(webView);

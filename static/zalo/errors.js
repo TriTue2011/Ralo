@@ -66,6 +66,7 @@
     dong_y_phai_la_bool: "Giá trị xác nhận đăng nhập không hợp lệ.",
     chua_ho_tro_giai_ma_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ giải mã QR đăng nhập máy tính.",
     chua_ho_tro_xac_nhan_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ xác nhận QR đăng nhập máy tính.",
+    chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap: "Đã nhận mã QR đăng nhập (/qr/l?tk=), nhưng máy chủ chưa có lệnh tra cứu thông tin thiết bị đăng nhập.",
   });
   const BARE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
   const HAS_VI_ACCENT_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/;

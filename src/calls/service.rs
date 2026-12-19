@@ -295,6 +295,149 @@ impl CallSignaling {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientAudioMetrics {
+    pub spk_buf_ms: Option<u64>,
+    pub spk_target_ms: Option<u64>,
+    pub spk_underruns: Option<u64>,
+    pub spk_silence_ms: Option<u64>,
+    pub spk_plc_ms: Option<u64>,
+    pub spk_dropped_late: Option<u64>,
+    pub spk_rate_milli: Option<u64>,
+    pub mic_chunk_ms: Option<u64>,
+    pub mic_chunks_sent: Option<u64>,
+    pub mic_dropped_local: Option<u64>,
+    pub mic_recoveries: Option<u64>,
+    pub mic_rtt_ms: Option<u64>,
+}
+
+impl ClientAudioMetrics {
+    fn fields(&self) -> [(&'static str, Option<u64>); 12] {
+        [
+            ("spk_buf_ms", self.spk_buf_ms),
+            ("spk_target_ms", self.spk_target_ms),
+            ("spk_underruns", self.spk_underruns),
+            ("spk_silence_ms", self.spk_silence_ms),
+            ("spk_plc_ms", self.spk_plc_ms),
+            ("spk_dropped_late", self.spk_dropped_late),
+            ("spk_rate_milli", self.spk_rate_milli),
+            ("mic_chunk_ms", self.mic_chunk_ms),
+            ("mic_chunks_sent", self.mic_chunks_sent),
+            ("mic_dropped_local", self.mic_dropped_local),
+            ("mic_recoveries", self.mic_recoveries),
+            ("mic_rtt_ms", self.mic_rtt_ms),
+        ]
+    }
+
+    fn merge_from(&mut self, other: ClientAudioMetrics) {
+        if let Some(v) = other.spk_buf_ms { self.spk_buf_ms = Some(v); }
+        if let Some(v) = other.spk_target_ms { self.spk_target_ms = Some(v); }
+        if let Some(v) = other.spk_underruns { self.spk_underruns = Some(v); }
+        if let Some(v) = other.spk_silence_ms { self.spk_silence_ms = Some(v); }
+        if let Some(v) = other.spk_plc_ms { self.spk_plc_ms = Some(v); }
+        if let Some(v) = other.spk_dropped_late { self.spk_dropped_late = Some(v); }
+        if let Some(v) = other.spk_rate_milli { self.spk_rate_milli = Some(v); }
+        if let Some(v) = other.mic_chunk_ms { self.mic_chunk_ms = Some(v); }
+        if let Some(v) = other.mic_chunks_sent { self.mic_chunks_sent = Some(v); }
+        if let Some(v) = other.mic_dropped_local { self.mic_dropped_local = Some(v); }
+        if let Some(v) = other.mic_recoveries { self.mic_recoveries = Some(v); }
+        if let Some(v) = other.mic_rtt_ms { self.mic_rtt_ms = Some(v); }
+    }
+
+    fn merge_into_json(&self, obj: &mut serde_json::Map<String, Value>) {
+        for (k, v) in self.fields() {
+            if let Some(val) = v {
+                obj.insert(k.to_owned(), json!(val));
+            }
+        }
+    }
+
+    fn format_detail(&self) -> String {
+        let mut parts = Vec::new();
+        for (k, v) in self.fields() {
+            if let Some(val) = v {
+                parts.push(format!("{k}={val}"));
+            }
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoAnswerDecision {
+    Accept { delay_s: u64 },
+    Skip { reason: &'static str },
+}
+
+pub fn evaluate_auto_answer(
+    settings: &Value,
+    call_type: &str,
+    caller_id: &str,
+    caller_aliases: &[String],
+    contact_status: &str,
+) -> AutoAnswerDecision {
+    if settings["auto_answer"].as_bool() != Some(true) {
+        return AutoAnswerDecision::Skip { reason: "disabled" };
+    }
+    if call_type == "group" {
+        return AutoAnswerDecision::Skip { reason: "group_call_unsupported" };
+    }
+    let delay_s: u64 = settings["auto_answer_delay"]
+        .as_u64()
+        .or_else(|| {
+            settings["auto_answer_delay"]
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round_ties_even().max(0.0) as u64)
+        })
+        .unwrap_or(2)
+        .min(60);
+    match settings["auto_answer_scope"].as_str().unwrap_or("all") {
+        "all" => AutoAnswerDecision::Accept { delay_s },
+        "contacts" => {
+            if contact_status == "friend" {
+                AutoAnswerDecision::Accept { delay_s }
+            } else {
+                AutoAnswerDecision::Skip { reason: "not_in_contacts" }
+            }
+        }
+        "selected" => {
+            let caller_trimmed = caller_id.trim();
+            let matched = settings["auto_answer_allowlist"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_str).any(|raw| {
+                        let entry = raw.trim();
+                        !entry.is_empty()
+                            && ((!caller_trimmed.is_empty() && entry == caller_trimmed)
+                                || caller_aliases.iter().any(|a| a.trim() == entry))
+                    })
+                });
+            if matched {
+                AutoAnswerDecision::Accept { delay_s }
+            } else {
+                AutoAnswerDecision::Skip { reason: "not_in_allowlist" }
+            }
+        }
+        _ => AutoAnswerDecision::Skip { reason: "invalid_scope" },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendPcmError {
+    NoMedia,
+    MicInUse,
+}
+
+const MIC_OWNER_LEASE: Duration = Duration::from_secs(3);
+
+struct EndedAudioSummary {
+    duration: u64,
+    counters: Value,
+    srtp_key_probe: Option<String>,
+    ended_at: Instant,
+}
+
 pub struct CallService {
     pub store: Arc<CallStore>,
     signaling: CallSignaling,
@@ -329,8 +472,12 @@ pub struct CallService {
     media_state:Mutex<HashMap<u32,super::media::MediaState>>,
     contacts:Mutex<Option<Arc<ContactBook>>>,
     id_map:Mutex<Option<Arc<crate::mobile::id_map::IdMapStore>>>,
+    devices:Mutex<Option<(Arc<super::devices::Devices>, String)>>,
+    client_audio_metrics:Mutex<HashMap<u32, ClientAudioMetrics>>,
+    ended_audio_summaries:Mutex<HashMap<u32, EndedAudioSummary>>,
     call_gains:Mutex<HashMap<u32,(Option<u64>,Option<u64>)>>,
     pcm_rem:Mutex<HashMap<u32,Vec<u8>>>,
+    mic_owner:Mutex<HashMap<u32,(String,Instant)>>,
     /// Bên gửi huỷ theo cuộc gọi cho các bộ hẹn giờ đang ngủ (xem `call_cancel_rx`); thả khi cuộc gọi kết thúc.
     call_cancel:Mutex<HashMap<u32,tokio::sync::watch::Sender<()>>>,
     video_upgrade: Mutex<HashMap<u32, VideoUpgradeState>>,
@@ -431,7 +578,7 @@ impl CallService {
             answer_retry:std::env::var("ZALO_PC_INCOMING_ANSWER_RETRY").as_deref()==Ok("1"),
             early_p2p:std::env::var("ZALO_PC_INCOMING_EARLY_P2P").as_deref()==Ok("1"),
             modes:Arc::new(AnswerModes::new(dir)),trace,media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
-            contacts:Mutex::new(None),id_map:Mutex::new(None),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(None),id_map:Mutex::new(None),devices:Mutex::new(None),client_audio_metrics:Mutex::new(HashMap::new()),ended_audio_summaries:Mutex::new(HashMap::new()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),mic_owner:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
             video_upgrade: Mutex::new(HashMap::new()),
             video_upgrade_seq: AtomicU64::new(0),
             video_upgrade_timeout: Duration::from_secs(30),
@@ -475,7 +622,7 @@ impl CallService {
             incoming_ring_timeout:self.incoming_ring_timeout,
             answer_order:self.answer_order,answer_retry:self.answer_retry,early_p2p:self.early_p2p,
             modes:self.modes.clone(),trace:self.trace.clone(),media_sessions:Mutex::new(HashMap::new()),connected:Mutex::new(HashMap::new()),device_options:Mutex::new(HashMap::new()),media_state:Mutex::new(HashMap::new()),
-            contacts:Mutex::new(self.contacts.lock().unwrap().clone()),id_map:Mutex::new(self.id_map.lock().unwrap().clone()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
+            contacts:Mutex::new(self.contacts.lock().unwrap().clone()),id_map:Mutex::new(self.id_map.lock().unwrap().clone()),devices:Mutex::new(self.devices.lock().unwrap().clone()),client_audio_metrics:Mutex::new(HashMap::new()),ended_audio_summaries:Mutex::new(HashMap::new()),call_gains:Mutex::new(HashMap::new()),pcm_rem:Mutex::new(HashMap::new()),mic_owner:Mutex::new(HashMap::new()),call_cancel:Mutex::new(HashMap::new()),
             video_upgrade: Mutex::new(HashMap::new()),
             video_upgrade_seq: AtomicU64::new(self.video_upgrade_seq.load(Ordering::Acquire)),
             video_upgrade_timeout: self.video_upgrade_timeout,
@@ -507,6 +654,178 @@ impl CallService {
 
     pub fn set_id_map(&self, id_map: Arc<crate::mobile::id_map::IdMapStore>) {
         *self.id_map.lock().unwrap() = Some(id_map);
+    }
+
+    pub fn set_devices(&self, devices: Arc<super::devices::Devices>, client: &str) {
+        *self.devices.lock().unwrap() = Some((devices, client.to_owned()));
+    }
+
+    pub fn record_client_audio_metrics(&self, call_id: u32, metrics: ClientAudioMetrics) {
+        self.record_client_audio_metrics_stage(call_id, metrics, true);
+    }
+
+    pub fn record_client_audio_metrics_stage(&self, call_id: u32, metrics: ClientAudioMetrics, is_final: bool) {
+        if call_id == 0 {
+            return;
+        }
+        let ended = self.store.find(call_id).is_some_and(|c| !c.live());
+        if ended {
+            let detail = {
+                let mut summaries = self.ended_audio_summaries.lock().unwrap();
+                let now = Instant::now();
+                summaries.retain(|_, s| now.saturating_duration_since(s.ended_at) <= Duration::from_secs(60));
+                if let Some(summary) = summaries.get_mut(&call_id) {
+                    if !summary.counters.is_object() {
+                        summary.counters = json!({});
+                    }
+                    if let Some(obj) = summary.counters.as_object_mut() {
+                        metrics.merge_into_json(obj);
+                    }
+                    if is_final {
+                        Some(media_summary_detail(
+                            summary.duration,
+                            &summary.counters,
+                            summary.srtp_key_probe.as_deref(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(detail) = detail {
+                self.trace.note(call_id, "media_summary", &detail);
+            }
+            return;
+        }
+        let mut map = self.client_audio_metrics.lock().unwrap();
+        if map.len() >= 64 && !map.contains_key(&call_id) {
+            map.retain(|id, _| self.store.find(*id).is_some_and(|call| call.live()));
+        }
+        map.entry(call_id).or_default().merge_from(metrics);
+    }
+
+    fn caller_aliases(&self, call_type: &str, caller_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let trimmed = caller_id.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        let id_map = self.id_map.lock().unwrap().clone();
+        if let Some(map) = id_map {
+            let kind = if call_type == "group" {
+                crate::mobile::id_map::IdKind::Group
+            } else {
+                crate::mobile::id_map::IdKind::User
+            };
+            for alias in map.alias_ids(kind, trimmed) {
+                if !alias.is_empty() && !out.iter().any(|existing| existing == &alias) {
+                    out.push(alias);
+                }
+            }
+        }
+        out
+    }
+
+    fn maybe_schedule_auto_answer(self: &Arc<Self>, call_id: u32, call_type: &str, caller_id: &str) {
+        let Some((devices, client)) = self.devices.lock().unwrap().clone() else {
+            return;
+        };
+        let settings = devices.get(&client);
+        let aliases = self.caller_aliases(call_type, caller_id);
+        let contact_status = self.contact_status(call_type, caller_id);
+        let scope_raw = settings["auto_answer_scope"].as_str().unwrap_or("all");
+        let scope_tok = if matches!(scope_raw, "all" | "contacts" | "selected") {
+            scope_raw
+        } else {
+            "invalid"
+        };
+        match evaluate_auto_answer(&settings, call_type, caller_id, &aliases, contact_status) {
+            AutoAnswerDecision::Skip { reason } => {
+                if reason != "disabled" {
+                    self.trace.note(
+                        call_id,
+                        "auto_rule_eval",
+                        &format!("rule=auto_answer scope={scope_tok} reason={reason}"),
+                    );
+                    self.trace.note(
+                        call_id,
+                        "auto_answer_decision",
+                        &format!("rule=auto_answer action=skip accept=false reason={reason}"),
+                    );
+                }
+            }
+            AutoAnswerDecision::Accept { delay_s } => {
+                self.trace.note(
+                    call_id,
+                    "auto_rule_eval",
+                    &format!("rule=auto_answer scope={scope_tok} delay_s={delay_s}"),
+                );
+                let cancel = self.call_cancel_rx(call_id);
+                let weak = Arc::downgrade(self);
+                let call_type = call_type.to_owned();
+                let caller_id = caller_id.to_owned();
+                tokio::spawn(async move {
+                    if delay_s > 0 {
+                        if !sleep_or_cancelled(Duration::from_secs(delay_s), cancel).await {
+                            if let Some(service) = weak.upgrade() {
+                                service.trace.note(
+                                    call_id,
+                                    "auto_answer_decision",
+                                    "rule=auto_answer action=skip accept=false reason=call_ended_before_delay",
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    let Some(service) = weak.upgrade() else {
+                        return;
+                    };
+                    if !service.store.find(call_id).is_some_and(|c| c.status == "incoming") {
+                        service.trace.note(
+                            call_id,
+                            "auto_answer_decision",
+                            "rule=auto_answer action=skip accept=false reason=call_ended_before_delay",
+                        );
+                        return;
+                    }
+                    let Some((latest_devices, latest_client)) = service.devices.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let latest_settings = latest_devices.get(&latest_client);
+                    let latest_aliases = service.caller_aliases(&call_type, &caller_id);
+                    let latest_status = service.contact_status(&call_type, &caller_id);
+                    if let AutoAnswerDecision::Skip { reason } = evaluate_auto_answer(
+                        &latest_settings,
+                        &call_type,
+                        &caller_id,
+                        &latest_aliases,
+                        latest_status,
+                    ) {
+                        service.trace.note(
+                            call_id,
+                            "auto_answer_decision",
+                            &format!("rule=auto_answer action=skip accept=false reason={reason}"),
+                        );
+                        return;
+                    }
+                    if let Err(err) = service
+                        .answer_with(
+                            Some(call_id),
+                            &json!({"source": "auto_answer", "rule": "auto_answer"}),
+                        )
+                        .await
+                    {
+                        service.trace.note(
+                            call_id,
+                            "auto_answer_decision",
+                            &format!("rule=auto_answer action=skip accept=false reason={}", trace::safe_reason(err.error())),
+                        );
+                    }
+                });
+            }
+        }
     }
 
     fn canonical_thread(&self, call_type: &str, raw: &str) -> String {
@@ -790,6 +1109,7 @@ impl CallService {
                         );
                         self.changed(&entry, "incoming");
                         self.arm_incoming_timeout(event.call_id);
+                        self.maybe_schedule_auto_answer(event.call_id, "group", &group);
                     } else {
                         self.trace.note(event.call_id, "incoming_request", &format!("via={via} {request_timing} ignored=true reason=duplicate"));
                     }
@@ -1091,6 +1411,7 @@ impl CallService {
         );
         self.answered_results.lock().unwrap().remove(&event.call_id);
         self.incoming_raw.lock().unwrap().insert(event.call_id, event.raw.clone());
+        let auto_caller_id = canon_caller_id.clone();
         self.offers.lock().unwrap().insert(event.call_id, IncomingOffer {
             caller_id: canon_caller_id,
             session_id: event.session_id,
@@ -1111,6 +1432,7 @@ impl CallService {
                 let _ = service.ring_incoming(call_id, "async").await;
             }
         });
+        self.maybe_schedule_auto_answer(event.call_id, call_type, &auto_caller_id);
     }
 
     async fn ring_incoming(&self, call_id: u32, mode: &str) -> Result<(), CallServiceError> {
@@ -1244,6 +1566,8 @@ impl CallService {
         self.media_state.lock().unwrap().remove(&call_id);
         self.call_gains.lock().unwrap().remove(&call_id);
         self.pcm_rem.lock().unwrap().remove(&call_id);
+        self.mic_owner.lock().unwrap().remove(&call_id);
+        self.client_audio_metrics.lock().unwrap().remove(&call_id);
         self.answered_results.lock().unwrap().remove(&call_id);
         self.video_upgrade.lock().unwrap().remove(&call_id);
         if let Some(media) = &self.media {
@@ -1266,16 +1590,26 @@ impl CallService {
         self.media_sessions.lock().unwrap().remove(&call_id);self.connected.lock().unwrap().remove(&call_id);
         self.device_options.lock().unwrap().remove(&call_id);self.media_state.lock().unwrap().remove(&call_id);
         self.call_gains.lock().unwrap().remove(&call_id);self.pcm_rem.lock().unwrap().remove(&call_id);
+        self.mic_owner.lock().unwrap().remove(&call_id);
+        let client_audio = self.client_audio_metrics.lock().unwrap().remove(&call_id);
         self.answered_results.lock().unwrap().remove(&call_id);
         self.video_upgrade.lock().unwrap().remove(&call_id);
         self.video_upgrade.lock().unwrap().remove(&call_id);
         if let Some(media)=&self.media {let _=media.stop(call_id);}
-        let final_counters = self
+        let mut final_counters = self
             .media
             .as_ref()
             .and_then(|m| m.diagnostics(call_id))
             .or_else(|| final_media.as_ref().map(|s| s.counters.clone()))
             .unwrap_or(Value::Null);
+        if let Some(ca) = client_audio {
+            if !final_counters.is_object() {
+                final_counters = json!({});
+            }
+            if let Some(obj) = final_counters.as_object_mut() {
+                ca.merge_into_json(obj);
+            }
+        }
         {
             let c = &final_counters;
             let has_video = c["video_mode"].is_string()
@@ -1418,6 +1752,22 @@ impl CallService {
                     .map(|at| (entry.ended_at.unwrap_or(at) - at).max(0.0).round() as u64)
                     .unwrap_or(0);
                 let srtp_key_probe = self.trace.take_srtp_key_probe_summary(call_id);
+                {
+                    let mut summaries = self.ended_audio_summaries.lock().unwrap();
+                    let now = Instant::now();
+                    if summaries.len() >= 32 {
+                        summaries.retain(|_, s| now.saturating_duration_since(s.ended_at) <= Duration::from_secs(60));
+                    }
+                    summaries.insert(
+                        call_id,
+                        EndedAudioSummary {
+                            duration,
+                            counters: final_counters.clone(),
+                            srtp_key_probe: srtp_key_probe.clone(),
+                            ended_at: now,
+                        },
+                    );
+                }
                 self.trace.note(
                     call_id,
                     "media_summary",
@@ -1886,7 +2236,6 @@ impl CallService {
         if let Some(src) = body.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             let rule = body.get("rule").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(src);
             self.trace.note(call_id, "auto_rule_eval", &format!("rule={} source={}", safe_act(rule), safe_act(src)));
-            self.trace.note(call_id, "auto_answer_decision", &format!("rule={} action=answer accept=true", safe_act(rule)));
         }
         self.trace.note(call_id, "answer_gate", &format!("acquired=true wait_ms={} call_type={}", gate_t0.elapsed().as_millis(), target.call_type));
         let ring_started = self.offers.lock().unwrap().get(&call_id)
@@ -2436,7 +2785,7 @@ impl CallService {
             let reason = if warning.is_some() { "zalo_answer_-101" } else { "recovered" };
             self.trace.note(call_id, "answer_mode", &format!("step_changed={prev}->{next} reason={reason}"));
         }
-        let Some(entry) = self.store.answered(call_id, "api", crate::auth::now()) else {
+        let Some(mut entry) = self.store.answered(call_id, "api", crate::auth::now()) else {
             self.stop_media(call_id);
             media_guard.armed = false;
             self.trace.note(call_id, "error", "from=answer_complete reason=no_incoming_call");
@@ -2445,6 +2794,33 @@ impl CallService {
         media_guard.armed = false;
         if let Some(media)=&self.media {media.mark_answered(call_id);}
         if warning.is_some(){self.trace.record(&entry,"warning");}
+        if let Some(src) = body.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let rule = body.get("rule").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(src);
+            self.trace.note(call_id, "auto_answer_decision", &format!("rule={} action=answer accept=true", safe_act(rule)));
+        }
+        if body.get("source").and_then(Value::as_str) == Some("auto_answer") {
+            if let Some((latest_devices, latest_client)) = self.devices.lock().unwrap().clone() {
+                let latest_settings = latest_devices.get(&latest_client);
+                let auto_mic = latest_settings["auto_mic"] != false;
+                let mic_url = latest_settings["mic_url"].as_str().unwrap_or("");
+                let speaker_url = latest_settings["speaker_url"].as_str().unwrap_or("");
+                let auto_browser_mic = auto_mic && (mic_url.is_empty() || mic_url == "browser");
+                let auto_browser_speaker = speaker_url.is_empty();
+                if let Some(updated) = self.store.diagnostic(
+                    call_id,
+                    json!({
+                        "auto_answered": true,
+                        "auto_mic": auto_mic,
+                        "auto_browser_mic": auto_browser_mic,
+                        "auto_browser_speaker": auto_browser_speaker,
+                    }),
+                ) {
+                    entry = updated;
+                }
+                self.remember_devices(call_id, latest_settings);
+                self.auto_media_devices(call_id);
+            }
+        }
         self.changed(&entry, "answered");
         self.offers.lock().unwrap().remove(&call_id);
         let start=Instant::now();
@@ -3698,6 +4074,37 @@ impl CallService {
                     MediaEvent::SrtpKeyProbe { tried, ok, packets } => {
                         service.trace.note(call_id, "srtp_key_probe", &format!("tried={} ok={ok} packets={packets}", tried.join(",")));
                     }
+                    MediaEvent::AudioStats {
+                        mic_chunks_rx,
+                        mic_late_60ms,
+                        mic_gap_samples,
+                        mic_queue_depth,
+                        mic_dropped,
+                        rtp_rx,
+                        rtp_tx,
+                        audio_plc_frames,
+                        audio_fec_frames,
+                        jitter_target_ms,
+                        jitter_dropped_late,
+                        jitter_reordered,
+                    } => {
+                        let client_metrics = service
+                            .client_audio_metrics
+                            .lock()
+                            .unwrap()
+                            .get(&call_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut detail = format!(
+                            "mic_chunks_rx={mic_chunks_rx} mic_late_60ms={mic_late_60ms} mic_gap_samples={mic_gap_samples} mic_queue_depth={mic_queue_depth} mic_dropped={mic_dropped} rtp_rx={rtp_rx} rtp_tx={rtp_tx} audio_plc_frames={audio_plc_frames} audio_fec_frames={audio_fec_frames} jitter_target_ms={jitter_target_ms} jitter_dropped_late={jitter_dropped_late} jitter_reordered={jitter_reordered}"
+                        );
+                        let client_part = client_metrics.format_detail();
+                        if !client_part.is_empty() {
+                            detail.push(' ');
+                            detail.push_str(&client_part);
+                        }
+                        service.trace.note(call_id, "audio_stats", &detail);
+                    }
                 }
             }
         });
@@ -3711,23 +4118,57 @@ impl CallService {
         Ok(())
     }
     pub fn subscribe_audio(&self,token:&str)->Option<tokio::sync::broadcast::Receiver<Vec<u8>>>{self.media.as_ref()?.subscribe_audio(token)}
-    pub fn send_pcm(&self,id:u32,pcm:&[u8])->Result<usize,super::media::MediaError> {
-        let media=self.media.as_ref().ok_or(super::media::MediaError::Control)?;
-        let active=self.media_sessions.lock().unwrap().contains_key(&id)||media.snapshot(id).is_some();
-        if !active {return Err(super::media::MediaError::Control);}
-        let mut rems=self.pcm_rem.lock().unwrap();
-        let mut buf=rems.remove(&id).unwrap_or_default();
+    pub fn send_pcm(&self, id: u32, pcm: &[u8]) -> Result<usize, super::media::MediaError> {
+        self.send_pcm_from(id, pcm, None, false)
+            .map_err(|_| super::media::MediaError::Control)
+    }
+    pub fn send_pcm_from(
+        &self,
+        id: u32,
+        pcm: &[u8],
+        client_id: Option<&str>,
+        takeover: bool,
+    ) -> Result<usize, SendPcmError> {
+        let media = self.media.as_ref().ok_or(SendPcmError::NoMedia)?;
+        let active = self.media_sessions.lock().unwrap().contains_key(&id) || media.snapshot(id).is_some();
+        if !active {
+            return Err(SendPcmError::NoMedia);
+        }
+        let owner = client_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+        let switched = {
+            let mut owners = self.mic_owner.lock().unwrap();
+            let now = Instant::now();
+            let switched = match owners.get(&id) {
+                Some((cur, last_at))
+                    if cur != owner && now.saturating_duration_since(*last_at) < MIC_OWNER_LEASE =>
+                {
+                    if !takeover {
+                        return Err(SendPcmError::MicInUse);
+                    }
+                    true
+                }
+                Some((cur, _)) => cur != owner,
+                None => false,
+            };
+            owners.insert(id, (owner.to_owned(), now));
+            switched
+        };
+        let mut rems = self.pcm_rem.lock().unwrap();
+        if switched {
+            rems.remove(&id);
+        }
+        let mut buf = rems.remove(&id).unwrap_or_default();
         buf.extend_from_slice(pcm);
-        let frames=buf.len()/640;
-        let full=frames*640;
-        if full>0 {
+        let frames = buf.len() / 640;
+        let full = frames * 640;
+        if full > 0 {
             for piece in buf[..full].chunks(64000) {
-                media.send_pcm(id,piece)?;
+                media.send_pcm(id, piece).map_err(|_| SendPcmError::NoMedia)?;
             }
         }
-        let rem=buf.split_off(full);
-        if !rem.is_empty() && (self.media_sessions.lock().unwrap().contains_key(&id)||media.snapshot(id).is_some()) {
-            rems.insert(id,rem);
+        let rem = buf.split_off(full);
+        if !rem.is_empty() && (self.media_sessions.lock().unwrap().contains_key(&id) || media.snapshot(id).is_some()) {
+            rems.insert(id, rem);
         }
         Ok(frames)
     }
@@ -4249,6 +4690,23 @@ fn media_summary_detail(duration: u64, counters: &Value, srtp_key_probe: Option<
         "jitter_target_ms",
         "jitter_dropped_late",
         "jitter_reordered",
+        "mic_chunks_rx",
+        "mic_late_60ms",
+        "mic_gap_samples",
+        "mic_queue_depth",
+        "mic_dropped",
+        "spk_buf_ms",
+        "spk_target_ms",
+        "spk_underruns",
+        "spk_silence_ms",
+        "spk_plc_ms",
+        "spk_dropped_late",
+        "spk_rate_milli",
+        "mic_recoveries",
+        "mic_chunk_ms",
+        "mic_chunks_sent",
+        "mic_dropped_local",
+        "mic_rtt_ms",
         "video_encoder_restarts",
         "pli_to_idr_ms",
         "bwe_kbps",
@@ -5013,6 +5471,346 @@ mod tests {
             mob_service.resolve_peer("group", "7400000000000005999", ""),
             contacts::fallback_group_name(&[], "7400000000000005999")
         );
+    }
+
+    #[test]
+    fn evaluate_auto_answer_covers_all_scopes_group_and_clamping() {
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": false}), "user", "123", &[], "friend"),
+            AutoAnswerDecision::Skip { reason: "disabled" }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": true, "auto_answer_delay": 99}), "user", "123", &[], "unknown"),
+            AutoAnswerDecision::Accept { delay_s: 60 }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": true, "auto_answer_delay": 0, "auto_answer_scope": "all"}), "group", "g1", &[], "group"),
+            AutoAnswerDecision::Skip { reason: "group_call_unsupported" }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": true, "auto_answer_scope": "contacts"}), "user", "123", &[], "friend"),
+            AutoAnswerDecision::Accept { delay_s: 2 }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": true, "auto_answer_scope": "contacts"}), "user", "123", &[], "stranger"),
+            AutoAnswerDecision::Skip { reason: "not_in_contacts" }
+        );
+        let selected = json!({
+            "auto_answer": true,
+            "auto_answer_delay": 3,
+            "auto_answer_scope": "selected",
+            "auto_answer_allowlist": [" 999 ", "888"]
+        });
+        assert_eq!(
+            evaluate_auto_answer(&selected, "user", "999", &[], "unknown"),
+            AutoAnswerDecision::Accept { delay_s: 3 }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&selected, "user", "111", &["888".to_owned()], "unknown"),
+            AutoAnswerDecision::Accept { delay_s: 3 }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&selected, "user", "111", &["222".to_owned()], "friend"),
+            AutoAnswerDecision::Skip { reason: "not_in_allowlist" }
+        );
+        assert_eq!(
+            evaluate_auto_answer(
+                &json!({"auto_answer": true, "auto_answer_scope": "selected", "auto_answer_allowlist": []}),
+                "user",
+                "111",
+                &[],
+                "friend"
+            ),
+            AutoAnswerDecision::Skip { reason: "not_in_allowlist" }
+        );
+        assert_eq!(
+            evaluate_auto_answer(&json!({"auto_answer": true, "auto_answer_scope": "bogus"}), "user", "111", &[], "friend"),
+            AutoAnswerDecision::Skip { reason: "invalid_scope" }
+        );
+    }
+
+    #[test]
+    fn media_summary_includes_bidirectional_audio_metrics() {
+        let counters = json!({
+            "rtp_rx": 100,
+            "rtp_tx": 95,
+            "video_rx": 0,
+            "relay_selected": 0,
+            "relay_switched": 0,
+            "relays": [{"index": 0, "family": "IPv4", "joined": true, "probe_tx": 2, "type02_rx": 1, "rx_total": 10}],
+            "srtp_key_src": "probe",
+            "srtp_key_probe_ok": true,
+            "srtp_key_probe_packets": 3,
+            "mic_chunks_rx": 250,
+            "mic_late_60ms": 4,
+            "mic_gap_samples": 640,
+            "mic_queue_depth": 2,
+            "mic_dropped": 1,
+            "spk_buf_ms": 80,
+            "spk_target_ms": 60,
+            "spk_underruns": 2,
+            "spk_silence_ms": 40,
+            "spk_plc_ms": 20,
+            "spk_dropped_late": 3,
+            "spk_rate_milli": 1002,
+            "mic_recoveries": 1,
+            "mic_chunk_ms": 20,
+            "mic_chunks_sent": 249,
+            "mic_dropped_local": 5,
+            "mic_rtt_ms": 17
+        });
+        let detail = media_summary_detail(10, &counters, Some("ok=true packets=3"));
+        let sanitized = trace::sanitize_detail(&detail);
+        assert!(!sanitized.contains("<an>"), "{sanitized}");
+        for expected in [
+            "mic_chunks_rx=250",
+            "mic_late_60ms=4",
+            "mic_gap_samples=640",
+            "mic_queue_depth=2",
+            "mic_dropped=1",
+            "spk_buf_ms=80",
+            "spk_target_ms=60",
+            "spk_underruns=2",
+            "spk_silence_ms=40",
+            "spk_plc_ms=20",
+            "spk_dropped_late=3",
+            "spk_rate_milli=1002",
+            "mic_recoveries=1",
+            "mic_chunk_ms=20",
+            "mic_chunks_sent=249",
+            "mic_dropped_local=5",
+            "mic_rtt_ms=17",
+        ] {
+            assert!(detail.contains(expected), "missing {expected} in:\n{detail}");
+            assert!(sanitized.contains(expected), "missing {expected} in:\n{sanitized}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_answer_accepts_delay_zero_and_records_decision_and_diag() {
+        let media: Arc<dyn MediaTransport> = Arc::new(StubMedia { diagnostics: json!({}) });
+        let (base, _wire, root, _server) = service_with_media(Some(media)).await;
+        let service = base.with_min_ring(Duration::ZERO);
+        let devices = Arc::new(crate::calls::devices::Devices::open(&root.0));
+        devices
+            .update("pc", &json!({"auto_answer": true, "auto_answer_delay": 0, "auto_answer_scope": "all"}))
+            .unwrap();
+        service.set_devices(devices, "pc");
+
+        let req = json!({"controls": [{"content": {"act_type": "voip", "data": {
+            "act": "request",
+            "callId": 5001,
+            "callerId": "peer-5001",
+            "session": "synthetic-session-5001",
+            "rtpAddress": "127.0.0.1:4200",
+            "rtcpAddress": "127.0.0.1:4201",
+            "ts": crate::auth::now() * 1000.0
+        }}}]});
+        service.handle_batch_from(&req, "ws");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service
+                .store
+                .find(5001)
+                .is_none_or(|c| c.status != "answered" || c.diag["auto_answered"] != true)
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let entry = service.store.find(5001).unwrap();
+        assert_eq!(entry.diag["auto_answered"], true);
+        let log = service.trace_read("5001").unwrap();
+        assert!(log.contains("stage=auto_answer_decision rule=auto_answer action=answer accept=true"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn auto_answer_skips_when_call_ended_before_delay_elapses() {
+        let media: Arc<dyn MediaTransport> = Arc::new(StubMedia { diagnostics: json!({}) });
+        let (base, wire, root, _server) = service_with_media(Some(media)).await;
+        let service = base.with_min_ring(Duration::ZERO);
+        let devices = Arc::new(crate::calls::devices::Devices::open(&root.0));
+        devices
+            .update("pc", &json!({"auto_answer": true, "auto_answer_delay": 5, "auto_answer_scope": "all"}))
+            .unwrap();
+        service.set_devices(devices, "pc");
+
+        let req = json!({"controls": [{"content": {"act_type": "voip", "data": {
+            "act": "request",
+            "callId": 5002,
+            "callerId": "peer-5002",
+            "session": "synthetic-session-5002",
+            "rtpAddress": "127.0.0.1:4200",
+            "rtcpAddress": "127.0.0.1:4201",
+            "ts": crate::auth::now() * 1000.0
+        }}}]});
+        service.handle_batch_from(&req, "ws");
+        assert_eq!(service.store.find(5002).unwrap().status, "incoming");
+
+        service.finish(5002, "cancel_remote");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(service.store.find(5002).unwrap().status, "ended");
+        let answer_sent = wire.requests.lock().unwrap().iter().any(|(path, _, _, _)| path.ends_with("answer"));
+        assert!(!answer_sent, "must not send answer after call ended before delay");
+        let log = service.trace_read("5002").unwrap();
+        assert!(log.contains("reason=call_ended_before_delay"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn auto_answer_skips_group_call_with_unsupported_reason() {
+        let (service, wire, root, _server) = service().await;
+        let devices = Arc::new(crate::calls::devices::Devices::open(&root.0));
+        devices
+            .update("pc", &json!({"auto_answer": true, "auto_answer_delay": 0, "auto_answer_scope": "all"}))
+            .unwrap();
+        service.set_devices(devices, "pc");
+
+        let req = json!({"controls": [{"content": {"act_type": "voip", "data": {
+            "act": "grouprequest",
+            "callId": 5003,
+            "groupId": "group-5003",
+            "callerId": "peer-5003",
+            "ts": crate::auth::now() * 1000.0
+        }}}]});
+        service.handle_batch_from(&req, "ws");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(service.store.find(5003).unwrap().status, "incoming");
+        let answer_sent = wire.requests.lock().unwrap().iter().any(|(path, _, _, _)| path.ends_with("answer"));
+        assert!(!answer_sent, "group call must never be auto-answered");
+        let log = service.trace_read("5003").unwrap();
+        assert!(log.contains("reason=group_call_unsupported"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn send_pcm_from_enforces_single_mic_owner_and_supports_takeover() {
+        struct RecordingPcmMedia {
+            chunks: Mutex<Vec<Vec<u8>>>,
+        }
+        impl MediaTransport for RecordingPcmMedia {
+            fn start(
+                &self,
+                _call_id: u32,
+                _relay: &RelayInfo,
+                _role: CallRole,
+                _options: MediaOptions,
+                _events: tokio::sync::mpsc::UnboundedSender<MediaEvent>,
+            ) -> Result<(), crate::calls::MediaError> {
+                Ok(())
+            }
+            fn send_init(&self, _: u32) -> Result<(), crate::calls::MediaError> { Ok(()) }
+            fn set_hold_media(&self, _: u32, _: bool) -> Result<(), crate::calls::MediaError> { Ok(()) }
+            fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+            fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> { Ok(()) }
+            fn snapshot(&self, _call_id: u32) -> Option<crate::calls::media::MediaState> {
+                Some(crate::calls::media::MediaState::default())
+            }
+            fn send_pcm(&self, _call_id: u32, pcm: &[u8]) -> Result<(), crate::calls::MediaError> {
+                self.chunks.lock().unwrap().push(pcm.to_vec());
+                Ok(())
+            }
+        }
+
+        let media = Arc::new(RecordingPcmMedia { chunks: Mutex::new(Vec::new()) });
+        let (service, _wire, _root, _server) = service_with_media(Some(media.clone())).await;
+
+        let mut a_chunk = vec![1u8; 640];
+        a_chunk.extend_from_slice(&[2u8; 100]);
+        assert_eq!(service.send_pcm_from(4242, &a_chunk, Some("phone-1"), false), Ok(1));
+        assert_eq!(media.chunks.lock().unwrap().len(), 1);
+        assert_eq!(media.chunks.lock().unwrap()[0], vec![1u8; 640]);
+
+        let b_chunk = [3u8; 640];
+        assert_eq!(
+            service.send_pcm_from(4242, &b_chunk, Some("pc-1"), false),
+            Err(SendPcmError::MicInUse)
+        );
+        assert_eq!(media.chunks.lock().unwrap().len(), 1);
+        assert_eq!(service.pcm_rem.lock().unwrap().get(&4242).map(Vec::len), Some(100));
+
+        assert_eq!(service.send_pcm_from(4242, &b_chunk, Some("pc-1"), true), Ok(1));
+        assert_eq!(media.chunks.lock().unwrap().len(), 2);
+        assert_eq!(media.chunks.lock().unwrap()[1], vec![3u8; 640]);
+        assert!(service.pcm_rem.lock().unwrap().get(&4242).is_none());
+
+        let a_next = [4u8; 640];
+        assert_eq!(
+            service.send_pcm_from(4242, &a_next, Some("phone-1"), false),
+            Err(SendPcmError::MicInUse)
+        );
+    }
+
+    #[tokio::test]
+    async fn late_final_client_audio_metrics_merges_into_ended_media_summary() {
+        let media: Arc<dyn MediaTransport> = Arc::new(StubMedia {
+            diagnostics: json!({
+                "rtp_rx": 25,
+                "rtp_tx": 20,
+                "mic_chunks_rx": 15
+            }),
+        });
+        let (base, _wire, root, _server) = service_with_media(Some(media)).await;
+        let service = base.with_min_ring(Duration::ZERO);
+        let devices = Arc::new(crate::calls::devices::Devices::open(&root.0));
+        devices
+            .update("pc", &json!({"auto_answer": true, "auto_answer_delay": 0, "auto_answer_scope": "all"}))
+            .unwrap();
+        service.set_devices(devices, "pc");
+
+        let req = json!({"controls": [{"content": {"act_type": "voip", "data": {
+            "act": "request",
+            "callId": 5004,
+            "callerId": "peer-5004",
+            "session": "synthetic-session-5004",
+            "rtpAddress": "127.0.0.1:4200",
+            "rtcpAddress": "127.0.0.1:4201",
+            "ts": crate::auth::now() * 1000.0
+        }}}]});
+        service.handle_batch_from(&req, "ws");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.store.find(5004).is_none_or(|c| c.status != "answered") {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        service.finish(5004, "peer_ended");
+        let initial_log = service.trace_read("5004").unwrap();
+        let initial_summary = initial_log
+            .lines()
+            .rev()
+            .find(|line| line.contains("stage=media_summary"))
+            .unwrap();
+        assert!(initial_summary.contains("rtp_rx=25"), "{initial_summary}");
+        assert!(initial_summary.contains("mic_chunks_rx=15"), "{initial_summary}");
+        assert!(!initial_summary.contains("spk_underruns="), "{initial_summary}");
+
+        service.record_client_audio_metrics_stage(
+            5004,
+            ClientAudioMetrics {
+                spk_buf_ms: Some(72),
+                spk_underruns: Some(2),
+                spk_silence_ms: Some(120),
+                ..Default::default()
+            },
+            true,
+        );
+        let updated_log = service.trace_read("5004").unwrap();
+        let updated_summary = updated_log
+            .lines()
+            .rev()
+            .find(|line| line.contains("stage=media_summary"))
+            .unwrap();
+        assert!(updated_summary.contains("rtp_rx=25"), "{updated_summary}");
+        assert!(updated_summary.contains("mic_chunks_rx=15"), "{updated_summary}");
+        assert!(updated_summary.contains("spk_buf_ms=72"), "{updated_summary}");
+        assert!(updated_summary.contains("spk_underruns=2"), "{updated_summary}");
+        assert!(updated_summary.contains("spk_silence_ms=120"), "{updated_summary}");
     }
 }
 

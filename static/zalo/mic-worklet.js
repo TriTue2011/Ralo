@@ -1,16 +1,43 @@
-// AudioWorklet gom mẫu micro ở luồng âm thanh và hạ tần số về PCM16 16 kHz (640 mẫu = 40 ms).
+// AudioWorklet gom mẫu micro ở luồng âm thanh và hạ tần số về PCM16 16 kHz (mặc định 640 mẫu = 40 ms; hỗ trợ 320 mẫu = 20 ms).
 const MIC_CHUNK = 640;
+const MIC_CHUNK_20MS = 320;
+const MIC_CHUNK_40MS = 640;
 const OUT_RATE = 16000;
+
+function validChunkSize(v) {
+  return (v === MIC_CHUNK_20MS || v === MIC_CHUNK_40MS) ? v : MIC_CHUNK;
+}
 
 function resampleTo16kInt16(input, inRate, state) {
   if (!state || typeof state !== "object") state = {};
   if (typeof state.pos !== "number") state.pos = 0;
   if (typeof state.prev !== "number") state.prev = 0;
   if (typeof state.hasPrev !== "boolean") state.hasPrev = false;
-  if (!state.buf || state.buf.length !== MIC_CHUNK) state.buf = new Int16Array(MIC_CHUNK);
   if (typeof state.bufLen !== "number") state.bufLen = 0;
-
+  const chunkSize = validChunkSize(state.chunkSamples);
   const chunks = [];
+
+  if (!state.buf || state.buf.length !== chunkSize) {
+    const oldBuf = state.buf;
+    const oldLen = oldBuf ? Math.max(0, Math.min(state.bufLen, oldBuf.length)) : 0;
+    let nextBuf = new Int16Array(chunkSize);
+    let nextLen = 0;
+    if (oldLen > 0) {
+      let off = 0;
+      while (oldLen - off >= chunkSize) {
+        chunks.push(oldBuf.slice(off, off + chunkSize));
+        off += chunkSize;
+      }
+      const rem = oldLen - off;
+      if (rem > 0) {
+        nextBuf.set(oldBuf.subarray(off, oldLen), 0);
+        nextLen = rem;
+      }
+    }
+    state.buf = nextBuf;
+    state.bufLen = nextLen;
+  }
+
   if (!input || !input.length) return chunks;
   const rate = Number(inRate) > 0 ? Number(inRate) : 48000;
   const step = rate / OUT_RATE;
@@ -41,9 +68,9 @@ function resampleTo16kInt16(input, inRate, state) {
 
     const clamped = val < -1 ? -1 : val > 1 ? 1 : val;
     state.buf[state.bufLen++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    if (state.bufLen >= MIC_CHUNK) {
+    if (state.bufLen >= chunkSize) {
       chunks.push(state.buf);
-      state.buf = new Int16Array(MIC_CHUNK);
+      state.buf = new Int16Array(chunkSize);
       state.bufLen = 0;
     }
     pos += step;
@@ -57,9 +84,17 @@ function resampleTo16kInt16(input, inRate, state) {
 
 if (typeof AudioWorkletProcessor === "function" && typeof registerProcessor === "function") {
   class RaloMicProcessor extends AudioWorkletProcessor {
-    constructor() {
+    constructor(options) {
       super();
-      this._state = {};
+      const initChunk = options && options.processorOptions && options.processorOptions.chunkSamples;
+      this._state = { chunkSamples: validChunkSize(initChunk) };
+      if (this.port) {
+        this.port.onmessage = (ev) => {
+          const d = ev && ev.data;
+          const next = d && d.chunkSamples;
+          if (next === MIC_CHUNK_20MS || next === MIC_CHUNK_40MS) this._state.chunkSamples = next;
+        };
+      }
     }
     process(inputs) {
       const input = inputs && inputs[0] && inputs[0][0];
@@ -77,5 +112,5 @@ if (typeof AudioWorkletProcessor === "function" && typeof registerProcessor === 
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { resampleTo16kInt16, MIC_CHUNK };
+  module.exports = { resampleTo16kInt16, MIC_CHUNK, MIC_CHUNK_20MS, MIC_CHUNK_40MS };
 }

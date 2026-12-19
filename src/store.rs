@@ -37,6 +37,16 @@ const SEARCH_SCAN_BATCH: usize = 1000;
 const SEARCH_FETCH_BATCH: usize = 100;
 const TTL_CANDIDATE_SQL: &str = "(instr(raw_json, '\"ttl\"') > 0 OR instr(raw_json, '\"msgTtl\"') > 0)";
 const HIDDEN_CANDIDATE_SQL: &str = "(instr(raw_json, '\"ttl\"') > 0 OR instr(raw_json, '\"msgTtl\"') > 0 OR instr(raw_json, '\"ralo_deleted_at\"') > 0 OR instr(raw_json, '\"ralo_deleted\"') > 0)";
+/// Tin chưa đọc theo TỪNG hội thoại: lấy danh sách hội thoại từ index phủ rồi chỉ quét phần
+/// `ts > mốc đã đọc` qua idx_messages_thread_ts. Bản cũ (LEFT JOIN reads trên cả bảng) quét mọi
+/// tin: 116 nghìn tin ⇒ ~300 ms mỗi lần mở danh sách tài khoản; bản này ~40 ms, cùng kết quả.
+const UNREAD_FROM_SQL: &str = "FROM (SELECT DISTINCT thread_type, thread_id FROM messages WHERE thread_id NOT IN ('', '0')) t
+             CROSS JOIN messages m
+               ON m.thread_type = t.thread_type AND m.thread_id = t.thread_id
+              AND m.ts > COALESCE((SELECT r.ts FROM reads r WHERE r.thread_type = t.thread_type AND r.thread_id = t.thread_id), 0)
+             WHERE NOT (t.thread_type = 'group' AND t.thread_id IN (SELECT thread_id FROM left_groups))
+               AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
+                    OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))";
 const HIDDEN_CANDIDATE_M_SQL: &str = "(instr(m.raw_json, '\"ttl\"') > 0 OR instr(m.raw_json, '\"msgTtl\"') > 0 OR instr(m.raw_json, '\"ralo_deleted_at\"') > 0 OR instr(m.raw_json, '\"ralo_deleted\"') > 0)";
 
 fn parse_positive_f64(v: Option<&Value>) -> Option<f64> {
@@ -1867,6 +1877,11 @@ impl Store {
         let page_size: u64 = conn.query_row("PRAGMA page_size",[],|r|r.get(0))?;
         conn.pragma_update(None,"max_page_count",(1024 * 1024 * 1024u64) / page_size)?;
         conn.execute_batch(SCHEMA)?;
+        // Index một phần cho tin có thể bị ẩn (TTL / Ralo tự xoá): danh sách hội thoại đếm và lấy
+        // các tin này theo từng hội thoại. Không có index ⇒ mỗi lần mở danh sách phải dò chữ trong
+        // raw_json của MỌI tin (116 nghìn tin ⇒ ~3 s) và giữ khoá kho suốt thời gian đó, làm mở một
+        // hội thoại cũng phải chờ. Biểu thức phải trùng HIDDEN_CANDIDATE_SQL để SQLite dùng được index.
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS idx_messages_hidden_cand ON messages (thread_type, thread_id) WHERE {HIDDEN_CANDIDATE_SQL};"))?;
         // Stable sequence independent of message timestamp, deletion, VACUUM and rowid reuse.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS drive_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_type TEXT, thread_id TEXT, dedup_key TEXT);
 CREATE INDEX IF NOT EXISTS idx_drive_changes_key ON drive_changes(thread_type,thread_id,dedup_key);
@@ -4061,7 +4076,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let now = auth::now();
         let conn = self.conn.lock().unwrap();
         let outer_sql = format!(
-            "SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts),SUM(CASE WHEN {HIDDEN_CANDIDATE_SQL} THEN 1 ELSE 0 END) \
+            "SELECT thread_type,thread_id,COUNT(*),MIN(ts),MAX(ts) \
              FROM messages \
              WHERE thread_id NOT IN ('','0') \
                AND NOT (thread_type='group' AND thread_id IN (SELECT thread_id FROM left_groups)) \
@@ -4069,17 +4084,22 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
              ORDER BY MAX(ts) DESC \
              LIMIT 1000"
         );
+        // Số tin có thể bị ẩn của từng hội thoại: đếm riêng qua idx_messages_hidden_cand thay vì
+        // dò chữ trong mọi tin ở truy vấn trên.
+        let hidden: HashMap<(String, String), i64> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT thread_type,thread_id,COUNT(*) FROM messages WHERE {HIDDEN_CANDIDATE_SQL} GROUP BY thread_type,thread_id"
+            ))?;
+            stmt.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, i64>(2)?)))?
+                .collect::<Result<HashMap<_, _>, _>>()?
+        };
         let outer_rows: Vec<(String, String, u64, f64, f64, i64)> = {
             let mut stmt = conn.prepare(&outer_sql)?;
             stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, f64>(3)?,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
+                let kind = row.get::<_, String>(0)?;
+                let thread = row.get::<_, String>(1)?;
+                let candidates = hidden.get(&(kind.clone(), thread.clone())).copied().unwrap_or(0);
+                Ok((kind, thread, row.get::<_, u64>(2)?, row.get::<_, f64>(3)?, row.get::<_, f64>(4)?, candidates))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
@@ -4359,14 +4379,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let conn = self.conn.lock().unwrap();
         let sql = format!(
             "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {HIDDEN_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
-             FROM messages m
-             LEFT JOIN reads r
-               ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
-             WHERE m.thread_id NOT IN ('', '0')
-               AND NOT (m.thread_type = 'group' AND m.thread_id IN (SELECT thread_id FROM left_groups))
-               AND m.ts > COALESCE(r.ts, 0)
-               AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
-                    OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
+             {UNREAD_FROM_SQL}
              GROUP BY m.thread_type, m.thread_id
              ORDER BY MAX(m.ts) DESC
              LIMIT 500"
@@ -4411,14 +4424,7 @@ INSERT OR IGNORE INTO drive_identities SELECT thread_type,thread_id,dedup_key,ms
         let conn = self.conn.lock().unwrap();
         let sql = format!(
             "SELECT m.thread_type, m.thread_id, COUNT(*), SUM(CASE WHEN {HIDDEN_CANDIDATE_M_SQL} THEN 1 ELSE 0 END)
-             FROM messages m
-             LEFT JOIN reads r
-               ON r.thread_type = m.thread_type AND r.thread_id = m.thread_id
-             WHERE m.thread_id NOT IN ('', '0')
-               AND NOT (m.thread_type = 'group' AND m.thread_id IN (SELECT thread_id FROM left_groups))
-               AND m.ts > COALESCE(r.ts, 0)
-               AND ((m.thread_type = 'group' AND m.sender_id NOT IN (?1, 'me', ''))
-                    OR (m.thread_type = 'user' AND m.sender_id = m.thread_id))
+             {UNREAD_FROM_SQL}
              GROUP BY m.thread_type, m.thread_id"
         );
         let rows: Vec<(String, String, u64, i64)> = {
@@ -11086,14 +11092,29 @@ impl Store {
             .collect();
         args.push(rusqlite::types::Value::Text(id.to_owned()));
         let id_idx = args.len();
-        let sql = format!(
-            "SELECT thread_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({}) AND (msg_id=?{id_idx} OR global_msg_id=?{id_idx} OR CAST(json_extract(raw_json,'$.id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?{id_idx}) ORDER BY ts DESC, rowid DESC LIMIT 1",
-            placeholders.join(",")
+        let threads_in = placeholders.join(",");
+        // Tìm theo cột msg_id/global_msg_id trước, ÉP dùng index một phần idx_messages_thread_msgid/gmsgid
+        // (không ép thì SQLite chọn idx_messages_thread_ts vì ORDER BY ⇒ vẫn quét cả hội thoại; đo 48 ảnh:
+        // 1,2 s → 0,005 s). Chỉ khi không thấy mới dò
+        // json_extract trên mọi tin của hội thoại: dò ngay từ đầu tốn ~120 ms mỗi ảnh ở nhóm
+        // 20 nghìn tin, lại giữ khoá kho ⇒ lưới 48 ảnh phải xếp hàng nhiều giây.
+        let by_column = format!(
+            "SELECT thread_id, raw_json, ts, rowid FROM messages INDEXED BY idx_messages_thread_msgid WHERE thread_type=?1 AND thread_id IN ({threads_in}) AND msg_id<>'' AND msg_id=?{id_idx} \
+             UNION ALL SELECT thread_id, raw_json, ts, rowid FROM messages INDEXED BY idx_messages_thread_gmsgid WHERE thread_type=?1 AND thread_id IN ({threads_in}) AND global_msg_id<>'' AND global_msg_id=?{id_idx} \
+             ORDER BY 3 DESC, 4 DESC LIMIT 1"
+        );
+        let by_json = format!(
+            "SELECT thread_id, raw_json FROM messages WHERE thread_type=?1 AND thread_id IN ({threads_in}) AND (msg_id=?{id_idx} OR global_msg_id=?{id_idx} OR CAST(json_extract(raw_json,'$.id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.client_id') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.msgId') AS TEXT)=?{id_idx} OR CAST(json_extract(raw_json,'$.raw.cliMsgId') AS TEXT)=?{id_idx}) ORDER BY ts DESC, rowid DESC LIMIT 1"
         );
         let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String)> = conn
-            .query_row(&sql, rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+        let mut row: Option<(String, String)> = conn
+            .query_row(&by_column, rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        if row.is_none() {
+            row = conn
+                .query_row(&by_json, rusqlite::params_from_iter(args.iter()), |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+        }
         row.map(|(tid, raw)| {
             serde_json::from_str::<Value>(&raw)
                 .map(|val| (tid, val))

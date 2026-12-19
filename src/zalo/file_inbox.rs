@@ -17,6 +17,56 @@ const SMALL_BODY: u64 = 8 * 1024 * 1024;
 const HARD_CACHE_CAP: u64 = 16 * 1024 * 1024 * 1024;
 /// Tệp `probe-*` (nén tạm để ffprobe) chỉ hợp lệ trong thời gian ngắn; sót lại (tiến trình chết giữa chừng) quá hạn này thì dọn.
 const PROBE_STALE: Duration = Duration::from_secs(600);
+const THUMB_CONCURRENCY: usize = 4;
+const THUMB_HASH_CACHE_CAP: usize = 2048;
+
+mod thumb_hash {
+    use std::{fmt::Write as _, io::{self, Read}};
+    use sha2::{Digest, Sha256};
+
+    fn hex_prefix16(digest: &[u8]) -> String {
+        let mut out = String::with_capacity(32);
+        for b in digest.iter().take(16) {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    pub(super) fn bytes_prefix16(data: &[u8]) -> String {
+        let digest = Sha256::digest(data);
+        hex_prefix16(digest.as_slice())
+    }
+
+    pub(super) fn file_prefix16(file: &mut std::fs::File) -> io::Result<String> {
+        crate::fd_path::rewind(file)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        let max = super::MAX_BYTES as u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max {
+                return Err(io::Error::other("tep qua lon"));
+            }
+            hasher.update(&buf[..n]);
+        }
+        crate::fd_path::rewind(file)?;
+        let digest = hasher.finalize();
+        Ok(hex_prefix16(digest.as_slice()))
+    }
+}
+
+pub(crate) fn sha256_bytes_prefix16(data: &[u8]) -> String {
+    thumb_hash::bytes_prefix16(data)
+}
+
+pub(crate) fn thumb_file_name(orig_key: &str, content_hash: &str) -> String {
+    format!("{orig_key}.thumb-{content_hash}.jpg")
+}
 
 #[derive(Clone)]
 pub(crate) struct Attachment {
@@ -101,6 +151,10 @@ pub(crate) struct FileInbox {
     slots: Semaphore,
     big: Semaphore,
     valid: Arc<std::sync::atomic::AtomicBool>,
+    thumb_slots: Semaphore,
+    thumb_inflight: std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
+    thumb_hashes: std::sync::Mutex<std::collections::HashMap<String, (u64, u64, i64, i64, String)>>,
+    thumb_gen_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FileInbox {
@@ -114,7 +168,11 @@ impl FileInbox {
                 .unwrap_or_else(|_| HeaderValue::from_static(super::qr_login::WEB_USER_AGENT)),
         );
         Self { dir: dir.into(), drive_uid:uid.into(), namespace: format!("m7-downloads-{}", crate::auth::digest(uid)),
-            endpoints, headers, slots: Semaphore::new(2), big: Semaphore::new(1), valid }
+            endpoints, headers, slots: Semaphore::new(2), big: Semaphore::new(1), valid,
+            thumb_slots: Semaphore::new(THUMB_CONCURRENCY),
+            thumb_inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            thumb_hashes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            thumb_gen_calls: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     pub(crate) async fn fetch(&self, url: &str, range: Option<HeaderValue>, timeout: Duration) -> Result<Fetched, Error> {
@@ -333,14 +391,165 @@ impl FileInbox {
         let _=crate::drive_backup::hydrate(&self.dir,&self.drive_uid,&keys).await;
     }
 
-    pub(crate) fn open_local(&self, file: &Attachment) -> io::Result<(File, u64)> {
+    pub(crate) fn open_local_with_key(&self, file: &Attachment) -> io::Result<(File, u64, String)> {
         let dir = self.directory(false)?;
-        let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
-        let opened = dir.open_file(&file.key()).or_else(|_| dir.open_file(&key_no_url))
-            .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))?;
+        let key = file.key();
+        let (opened, matched_key) = match dir.open_file(&key) {
+            Ok(opened) => (opened, key),
+            Err(_) => {
+                let key_no_url = crate::auth::digest(&json!([file.kind, file.thread, file.id, ""]).to_string());
+                let opened = dir.open_file(&key_no_url)
+                    .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "khong tim thay tep cuc bo"))?;
+                (opened, key_no_url)
+            }
+        };
+        let len = opened.metadata()?.len();
+        if len > MAX_BYTES as u64 { return Err(io::Error::other("tep qua lon")); }
+        Ok((opened, len, matched_key))
+    }
+
+    pub(crate) fn open_local(&self, file: &Attachment) -> io::Result<(File, u64)> {
+        self.open_local_with_key(file).map(|(opened, len, _)| (opened, len))
+    }
+
+    /// Băm 16 byte đầu SHA-256 (hex thường, 32 ký tự), có cache theo `(ino, len, mtime, mtime_nsec)`.
+    /// Khi cache miss, tệp có thể bị tua về offset 0.
+    pub(crate) fn content_hash_for_file(&self, key: &str, file: &mut File) -> io::Result<String> {
+        let meta = file.metadata()?;
+        let stamp = (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+        {
+            let cache = self.thumb_hashes.lock().unwrap();
+            if let Some((ino, len, mtime, mtime_nsec, hash)) = cache.get(key)
+                && (*ino, *len, *mtime, *mtime_nsec) == stamp
+            {
+                return Ok(hash.clone());
+            }
+        }
+        let hash = thumb_hash::file_prefix16(file)?;
+        {
+            let mut cache = self.thumb_hashes.lock().unwrap();
+            if cache.len() >= THUMB_HASH_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(key.to_owned(), (stamp.0, stamp.1, stamp.2, stamp.3, hash.clone()));
+        }
+        Ok(hash)
+    }
+
+    pub(crate) fn open_cached_thumb(&self, thumb_name: &str) -> io::Result<(File, u64)> {
+        let dir = self.directory(false)?;
+        let opened = dir.open_file(thumb_name)?;
         let len = opened.metadata()?.len();
         if len > MAX_BYTES as u64 { return Err(io::Error::other("tep qua lon")); }
         Ok((opened, len))
+    }
+
+    pub(crate) async fn ensure_image_thumb(
+        self: &Arc<Self>,
+        orig_key: &str,
+        content_hash: &str,
+        orig_file: File,
+    ) -> Option<(File, u64)> {
+        let thumb_name = thumb_file_name(orig_key, content_hash);
+
+        let inbox = self.clone();
+        let name = thumb_name.clone();
+        if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || inbox.open_cached_thumb(&name)).await {
+            return Some(found);
+        }
+
+        enum Role {
+            Follower(tokio::sync::watch::Receiver<Option<bool>>),
+            Leader(tokio::sync::watch::Sender<Option<bool>>),
+        }
+
+        let role = {
+            let mut inflight = self.thumb_inflight.lock().unwrap();
+            if let Some(rx) = inflight.get(&thumb_name) {
+                Role::Follower(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None::<bool>);
+                inflight.insert(thumb_name.clone(), rx);
+                Role::Leader(tx)
+            }
+        };
+
+        match role {
+            Role::Follower(mut rx) => {
+                let ok = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| *v).unwrap_or(false);
+                if !ok {
+                    return None;
+                }
+                let inbox = self.clone();
+                let name = thumb_name;
+                tokio::task::spawn_blocking(move || inbox.open_cached_thumb(&name)).await.ok()?.ok()
+            }
+            Role::Leader(tx) => {
+                struct InflightGuard<'a> {
+                    inbox: &'a FileInbox,
+                    key: String,
+                    tx: Option<tokio::sync::watch::Sender<Option<bool>>>,
+                    ok: bool,
+                }
+                impl Drop for InflightGuard<'_> {
+                    fn drop(&mut self) {
+                        {
+                            let mut inflight = self.inbox.thumb_inflight.lock().unwrap();
+                            inflight.remove(&self.key);
+                        }
+                        if let Some(tx) = self.tx.take() {
+                            let _ = tx.send(Some(self.ok));
+                        }
+                    }
+                }
+
+                let mut guard = InflightGuard {
+                    inbox: self,
+                    key: thumb_name.clone(),
+                    tx: Some(tx),
+                    ok: false,
+                };
+
+                let inbox = self.clone();
+                let name = thumb_name.clone();
+                if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || inbox.open_cached_thumb(&name)).await {
+                    guard.ok = true;
+                    return Some(found);
+                }
+
+                let _permit = self.thumb_slots.acquire().await.ok()?;
+
+                let inbox = self.clone();
+                let name = thumb_name.clone();
+                if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || inbox.open_cached_thumb(&name)).await {
+                    guard.ok = true;
+                    return Some(found);
+                }
+
+                self.thumb_gen_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let thumb_bytes = super::file_probe::make_image_thumb(orig_file).await?;
+
+                let inbox = self.clone();
+                let name = thumb_name;
+                let saved = tokio::task::spawn_blocking(move || {
+                    let dir = inbox.directory(true).ok()?;
+                    dir.write(&name, &thumb_bytes).ok()?;
+                    let opened = dir.open_file(&name).ok()?;
+                    let len = opened.metadata().ok()?.len();
+                    Some((opened, len))
+                })
+                .await
+                .ok()??;
+
+                guard.ok = true;
+                Some(saved)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thumb_gen_calls(&self) -> usize {
+        self.thumb_gen_calls.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn probe_file(&self, data: &[u8]) -> io::Result<File> {
@@ -458,6 +667,17 @@ pub(crate) fn remove_cached_keys_in_dir(dir: &Path, uid: &str, keys: &[String], 
         if apply {
             let _ = remove_cache_entry(&cache_dir, &format!("{key}.ready"), true);
             let _ = remove_cache_entry(&cache_dir, &format!("{key}.error"), true);
+        }
+    }
+    if apply {
+        for entry in fs::read_dir(&cache_dir.descriptor).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some((orig_key, rest)) = name.split_once(".thumb-")
+                && seen.contains(orig_key)
+                && rest.ends_with(".jpg")
+            {
+                let _ = remove_cache_entry(&cache_dir, &name, true);
+            }
         }
     }
     (files_deleted, freed_bytes)
@@ -941,5 +1161,98 @@ mod tests {
         assert!(dir_own.descriptor.join(format!("{keep_key}.ready")).exists());
         assert!(dir_other.descriptor.join(&save_key).exists());
         assert!(dir_other.descriptor.join(&att_key).exists());
+    }
+
+    #[test]
+    fn thumb_file_name_contains_key_hash_and_remove_cached_keys_cleans_thumbs() {
+        let root = Fixture::new();
+        let inbox = inbox_with(&root);
+        let dir = inbox.directory(true).unwrap();
+        let key = "a1b2c3d4e5f6";
+        let other = "f6e5d4c3b2a1";
+        let hash = sha256_bytes_prefix16(b"image-bytes");
+        assert_eq!(hash.len(), 32);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let thumb = thumb_file_name(key, &hash);
+        let other_thumb = thumb_file_name(other, &hash);
+        assert_eq!(thumb, format!("{key}.thumb-{hash}.jpg"));
+        assert!(!thumb.bytes().all(|b| b.is_ascii_hexdigit()), "thumb name must not be all hex");
+
+        dir.write(key, b"orig-image").unwrap();
+        dir.write(&thumb, b"thumb-image").unwrap();
+        dir.write(&other_thumb, b"other-thumb-image").unwrap();
+
+        assert_eq!(
+            remove_cached_keys_in_dir(&root.0, "fake-own", &[key.to_owned()], true),
+            (1, 10)
+        );
+        assert!(!dir.descriptor.join(key).exists());
+        assert!(!dir.descriptor.join(&thumb).exists());
+        assert!(dir.descriptor.join(&other_thumb).exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_image_thumb_single_flight_generates_once_for_eight_concurrent_callers() {
+        let output = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=960x1280",
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "ffmpeg fixture failed");
+        let root = Fixture::new();
+        let inbox = Arc::new(inbox_with(&root));
+        let orig_path = root.0.join("orig-single-flight.jpg");
+        fs::write(&orig_path, &output.stdout).unwrap();
+        let orig_key = "a1b2c3d4e5f6";
+        let content_hash = sha256_bytes_prefix16(&output.stdout);
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let inbox = inbox.clone();
+            let orig_path = orig_path.clone();
+            let content_hash = content_hash.clone();
+            set.spawn(async move {
+                let file = File::open(&orig_path).unwrap();
+                let (mut thumb_file, len) = inbox
+                    .ensure_image_thumb(orig_key, &content_hash, file)
+                    .await
+                    .expect("ensure_image_thumb should return Some");
+                let mut bytes = Vec::with_capacity(len as usize);
+                thumb_file.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes.len() as u64, len);
+                bytes
+            });
+        }
+
+        let mut results: Vec<Vec<u8>> = Vec::with_capacity(8);
+        while let Some(res) = set.join_next().await {
+            results.push(res.unwrap());
+        }
+        assert_eq!(results.len(), 8);
+        let first = &results[0];
+        assert!(first.starts_with(b"\xff\xd8\xff"));
+        for bytes in &results[1..] {
+            assert_eq!(bytes, first);
+        }
+        assert_eq!(inbox.thumb_gen_calls(), 1);
     }
 }

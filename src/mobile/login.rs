@@ -3892,6 +3892,17 @@ fn localized_auth_error(code: Option<i32>, raw_message: Option<&str>) -> Option<
     })
 }
 
+/// Danh sách tên miền gốc hợp lệ cho URL QR đăng nhập (`/qr/l?tk=...`).
+pub const QR_LOGIN_URL_HOSTS: &[&str] = &["zaloapp.com", "zalo.me"];
+
+/// Kết quả phân tích chuỗi đầu vào QR đăng nhập PC/Web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedQrLogin {
+    ZToken(String),
+    UrlToken { url: String, tk: String },
+    DirectToken(String),
+}
+
 /// Kiểm tra định dạng chuỗi QR đăng nhập PC/Web theo mẫu `^Z\d+@[...]+$`.
 pub fn is_valid_qr_login_ztoken(raw: &str) -> bool {
     let Some(rest) = raw.strip_prefix('Z') else {
@@ -3919,28 +3930,56 @@ pub fn is_valid_qr_token(raw: &str) -> bool {
         && raw.bytes().all(|b| matches!(b, b'!'..=b'~'))
 }
 
-/// Giải mã chuỗi QR đăng nhập PC/Web bằng phiên điện thoại.
-pub fn decode_pcweb_qr(raw_qr: &str) -> Result<DecodedQrLogin, QrLoginError> {
-    if raw_qr.is_empty() {
-        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+/// Phân tích URL QR đăng nhập dạng `http(s)://<host>/qr/l?tk=<mã>` và trả về `tk` nếu hợp lệ.
+pub fn parse_qr_login_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > QR_LOGIN_MAX_LEN || raw.chars().any(char::is_whitespace) {
+        return None;
     }
-    if raw_qr.len() > QR_LOGIN_MAX_LEN {
-        return Err(QrLoginError::InvalidArgument("qr_qua_dai"));
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
     }
-    if raw_qr.trim().is_empty() {
-        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+    let authority_end = rest.find(|c| matches!(c, '/' | '?' | '#')).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('\\')
+    {
+        return None;
     }
-    if !is_valid_qr_login_ztoken(raw_qr) {
-        return Err(QrLoginError::InvalidArgument("qr_khong_dung_dinh_dang"));
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
     }
-    Err(QrLoginError::Unsupported("chua_ho_tro_giai_ma_qr_dang_nhap"))
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    if !QR_LOGIN_URL_HOSTS
+        .iter()
+        .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+    {
+        return None;
+    }
+    if !matches!(url.path(), "/qr/l" | "/qr/l/") {
+        return None;
+    }
+    let tk = url
+        .query_pairs()
+        .find(|(k, _)| k == "tk")
+        .map(|(_, v)| v.into_owned())?;
+    if !is_valid_qr_token(&tk) {
+        return None;
+    }
+    Some(tk)
 }
 
-/// Xác nhận hoặc từ chối yêu cầu đăng nhập PC/Web bằng `qr_token` trên phiên điện thoại.
-pub fn confirm_pcweb_qr(
-    raw_token: &str,
-    _dong_y: bool,
-) -> Result<QrLoginConfirmResult, QrLoginError> {
+fn validate_qr_token_arg(raw_token: &str) -> Result<(), QrLoginError> {
     if raw_token.is_empty() {
         return Err(QrLoginError::InvalidArgument("qr_token_khong_duoc_rong"));
     }
@@ -3953,6 +3992,83 @@ pub fn confirm_pcweb_qr(
     if !is_valid_qr_token(raw_token) {
         return Err(QrLoginError::InvalidArgument("qr_token_khong_hop_le"));
     }
+    Ok(())
+}
+
+/// Phân tích chuỗi QR đăng nhập PC/Web (dạng `Z<số>@<mã>` hoặc URL `/qr/l?tk=<mã>`).
+pub fn parse_pcweb_qr(raw_qr: &str) -> Result<ParsedQrLogin, QrLoginError> {
+    if raw_qr.is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+    }
+    if raw_qr.len() > QR_LOGIN_MAX_LEN {
+        return Err(QrLoginError::InvalidArgument("qr_qua_dai"));
+    }
+    if raw_qr.trim().is_empty() {
+        return Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong"));
+    }
+    if is_valid_qr_login_ztoken(raw_qr) {
+        return Ok(ParsedQrLogin::ZToken(raw_qr.to_owned()));
+    }
+    if let Some(tk) = parse_qr_login_url(raw_qr) {
+        return Ok(ParsedQrLogin::UrlToken {
+            url: raw_qr.to_owned(),
+            tk,
+        });
+    }
+    Err(QrLoginError::InvalidArgument("qr_khong_dung_dinh_dang"))
+}
+
+/// Phân tích đầu vào giải mã QR đăng nhập PC/Web từ `qr` và/hoặc `tk`.
+pub fn parse_pcweb_qr_input(
+    raw_qr: Option<&str>,
+    raw_tk: Option<&str>,
+) -> Result<ParsedQrLogin, QrLoginError> {
+    match (raw_qr, raw_tk) {
+        (Some(qr), None) => parse_pcweb_qr(qr),
+        (None, Some(tk)) => {
+            validate_qr_token_arg(tk)?;
+            Ok(ParsedQrLogin::DirectToken(tk.to_owned()))
+        }
+        (Some(qr), Some(tk)) => {
+            let parsed = parse_pcweb_qr(qr)?;
+            validate_qr_token_arg(tk)?;
+            match parsed {
+                ParsedQrLogin::UrlToken { url, tk: url_tk } if url_tk == tk => {
+                    Ok(ParsedQrLogin::UrlToken { url, tk: url_tk })
+                }
+                _ => Err(QrLoginError::InvalidArgument("qr_token_khong_hop_le")),
+            }
+        }
+        (None, None) => Err(QrLoginError::InvalidArgument("qr_khong_duoc_rong")),
+    }
+}
+
+/// Giải mã đầu vào QR đăng nhập PC/Web (`qr` và/hoặc `tk`) bằng phiên điện thoại.
+pub fn decode_pcweb_qr_input(
+    raw_qr: Option<&str>,
+    raw_tk: Option<&str>,
+) -> Result<DecodedQrLogin, QrLoginError> {
+    match parse_pcweb_qr_input(raw_qr, raw_tk)? {
+        ParsedQrLogin::ZToken(_) => {
+            Err(QrLoginError::Unsupported("chua_ho_tro_giai_ma_qr_dang_nhap"))
+        }
+        ParsedQrLogin::UrlToken { .. } | ParsedQrLogin::DirectToken(_) => Err(
+            QrLoginError::Unsupported("chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap"),
+        ),
+    }
+}
+
+/// Giải mã chuỗi QR đăng nhập PC/Web bằng phiên điện thoại.
+pub fn decode_pcweb_qr(raw_qr: &str) -> Result<DecodedQrLogin, QrLoginError> {
+    decode_pcweb_qr_input(Some(raw_qr), None)
+}
+
+/// Xác nhận hoặc từ chối yêu cầu đăng nhập PC/Web bằng `qr_token` trên phiên điện thoại.
+pub fn confirm_pcweb_qr(
+    raw_token: &str,
+    _dong_y: bool,
+) -> Result<QrLoginConfirmResult, QrLoginError> {
+    validate_qr_token_arg(raw_token)?;
     Err(QrLoginError::Unsupported("chua_ho_tro_xac_nhan_qr_dang_nhap"))
 }
 

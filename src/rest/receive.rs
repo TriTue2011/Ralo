@@ -950,6 +950,38 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
             }
         }
     }
+    // 19/12 chủ máy (ảnh «Lỗi nhóm»): chế độ điện thoại hiện «Nhóm (chưa có tên)» và «Người lạ» dấu «?» — hội thoại
+    // mã PC cũ (22–28/11) không ghép được sang mã điện thoại. Theo luật «chế độ ĐT chỉ dùng mã điện thoại»: mã PC
+    // CHƯA ghép mà đã im hơn 7 ngày thì không liệt kê (tin vẫn nằm nguyên trong kho, ghép được là hiện lại).
+    if is_mobile {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        rows.retain(|row| {
+            let tid = row["thread_id"].as_str().unwrap_or("");
+            if !is_pc_id(tid) {
+                return true;
+            }
+            let kind = if row["thread_type"].as_str() == Some("group") { IdKind::Group } else { IdKind::User };
+            let mapped = id_map_opt.as_ref().is_some_and(|m| m.to_mobile(kind, tid).is_some());
+            let last = row["last_ts"].as_f64().unwrap_or(0.0);
+            let last = if last > 1e11 { last / 1000.0 } else { last };
+            // chỉ ẩn khi CŨNG không có tên thật (đang mang tên giữ chỗ) — liên hệ cũ có tên vẫn giữ
+            let name = row["name"].as_str().unwrap_or("");
+            let placeholder = !crate::zalo::contacts::is_valid_display_name(name, tid)
+                || [
+                    crate::zalo::contacts::PLACEHOLDER_GROUP,
+                    crate::zalo::contacts::PLACEHOLDER_STRANGER,
+                    crate::zalo::contacts::PLACEHOLDER_OA,
+                    crate::zalo::contacts::PLACEHOLDER_USER,
+                    crate::zalo::contacts::UNNAMED_GROUP_NAME,
+                ]
+                .contains(&name);
+            mapped || !placeholder || now - last < 7.0 * 86400.0
+        });
+        unmapped_pc_group_tids.retain(|t| rows.iter().any(|r| r["thread_id"].as_str() == Some(t.as_str())));
+    }
     if is_mobile {
         let sender_lookup_tids = unmapped_pc_group_tids;
         let sender_map: HashMap<String, Vec<String>> = if !sender_lookup_tids.is_empty() {
