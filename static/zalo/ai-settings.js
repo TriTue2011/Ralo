@@ -843,7 +843,8 @@
       const isHa = isHaSource(def) || isHaSource(src);
       const sameUrl = baseUrl === (src.base_url || "");
       const sameModel = isHa ? (agentId === (src.agent_id || src.model || "")) : (model === (src.model || ""));
-      if (isSourceConfigured(src, addonSupervisor) && sameUrl && !apiKey) {
+      const sameTokens = !(ctrl && ctrl.tokensInput) || (Number(ctrl.tokensInput.value) || 0) === (Number(src.max_tokens) || 0);
+      if (isSourceConfigured(src, addonSupervisor) && sameUrl && !apiKey && sameTokens) {
         if (sameModel) return { source_id: id };
         if (!isHa) {
           return model ? { source_id: id, model } : { source_id: id };
@@ -859,6 +860,7 @@
         payload.agent_id = agentId;
       } else {
         payload.model = model;
+        if (ctrl && ctrl.tokensInput) payload.max_tokens = Math.min(4096, Math.max(0, Math.round(Number(ctrl.tokensInput.value) || 0)));
       }
       if (apiKey) payload.api_key = apiKey;
       return payload;
@@ -1003,12 +1005,23 @@
         lastTestErrorById[targetId] = true;
         updateRowStatusDot(targetId);
         const errBits = [];
+        // Câu dễ hiểu cho hai lỗi hay gặp; vẫn giữ mã lỗi để tra cứu.
+        const giaiThich = { chua_chon_model: "Chọn một model chat trong danh sách rồi thử lại",
+          phan_hoi_rong: "Model trả về không có chữ — có thể không phải model chat",
+          phan_hoi_bi_cat: "Câu trả lời bị cắt vì hết giới hạn token — để trống «Giới hạn token» (không giới hạn) hoặc tăng lên rồi Lưu" };
+        if (res.error_code && giaiThich[res.error_code]) errBits.push(giaiThich[res.error_code]);
         if (res.step) errBits.push("Bước: " + res.step);
         if (res.error_code) errBits.push("Mã lỗi: " + res.error_code);
         else if (res.error) errBits.push(String(res.error));
         if (res.http_status) errBits.push("HTTP " + res.http_status);
         if (res.latency_ms != null) errBits.push(res.latency_ms + " ms");
         const detail = errBits.join(" · ");
+        if (Array.isArray(res.models) && res.models.length) {
+          loadedModelsById[targetId] = res.models;
+          if (targetCtrl && targetCtrl.modelSelect) {
+            populateModelSelect(targetCtrl.modelSelect, res.models, targetCtrl.modelInput ? targetCtrl.modelInput.value.trim() : "");
+          }
+        }
         if (isLatestTop) renderResultInto(testResultEl, "ai-test-result", "notice bad", "Kiểm tra thất bại", detail);
         if (extraResultEl && isLatestCard) renderResultInto(extraResultEl, "ai-test-result ai-src-test-result", "notice bad", "Kiểm tra thất bại", detail);
       }
@@ -1232,6 +1245,14 @@
           h("label", { for: "ai-src-model-" + src.id }, "Model mặc định"),
           h("div", { class: "field-row ai-model-row" }, modelSelect, loadModelsBtn),
           modelIn));
+        // Như «Maximum tokens» của LLM trên HA: người dùng tự đặt. Model suy nghĩ dài (VAI-1.3…) cần 2000+.
+        const tokIn = h("input", { id: "ai-src-tokens-" + src.id, type: "number", min: "0", max: "4096", step: "1",
+          value: src.max_tokens ? String(src.max_tokens) : "", placeholder: "Không giới hạn", inputmode: "numeric" });
+        ctrl.tokensInput = tokIn;
+        detailKids.push(h("div", { class: "field ai-tokens-field" },
+          h("label", { for: "ai-src-tokens-" + src.id }, "Giới hạn token (tuỳ chọn)"),
+          tokIn,
+          h("p", { class: "inote" }, "Để trống = không giới hạn, model tự quyết như LLM trên HA. Câu bị cắt vì giới hạn sẽ báo lỗi, không gửi.")));
       }
 
       const cardTestResultEl = h("div", { class: "ai-test-result ai-src-test-result", hidden: true });
@@ -1276,6 +1297,7 @@
           }
           body.base_url = urlVal;
           body.model = modelIn ? modelIn.value.trim() : "";
+          if (ctrl.tokensInput) body.max_tokens = Math.min(4096, Math.max(0, Math.round(Number(ctrl.tokensInput.value) || 0)));
           const keyVal = keyField && keyField.input ? keyField.input.value.trim() : "";
           if (keyVal) body.api_key = keyVal;
         }

@@ -9,15 +9,18 @@ part = '#[derive(Debug, Clone, Default)]\n' + part
 info = s[s.index('pub struct TypofeedInfo {'):s.index('\n#[derive', s.index('pub struct TypofeedInfo {'))]
 const = (root / 'src/mobile/constants.rs').read_text()
 constants = '\n'.join(re.findall(r'(?:pub )?const (?:CLIENT_TYPE_IOS|CLIENT_VERSION_IOS)[^\n]*', const))
-constants += '\n' + '\n'.join(re.findall(r'(?:pub )?const (?:MAX_POST_UTF8_BYTES|PHOTO_POST_TRACKING_SOURCE|PHOTO_POST_TRACKING_PARAMS)[^\n]*', s))
+constants += '\n' + '\n'.join(re.findall(r'(?:pub )?const (?:MAX_POST_UTF8_BYTES|MAX_PRIVACY_IDS|PHOTO_POST_TRACKING_SOURCE|PHOTO_POST_TRACKING_PARAMS)[^\n]*', s))
 tests = []
 for name in ['vector_5_create_text_post_1233_4_exact_hex', 'vector_6_create_photo_post_1796_1_exact_hex', 'text_extras_wire_layout_and_typo', 'photo_extras_wire_layout_and_reject_invalid_options', 'typofeed_id_without_info_uses_sentinels']:
     start = s.index('    fn ' + name)
     end = s.index('\n    #[test]', start)
     tests.append('#[test]\n' + s[start:end])
 stubs = '''#[derive(Debug)] pub enum MobileError { InvalidArgument(String) }
-#[derive(Debug, Clone, Copy)] pub enum PostPrivacy { Friends = 0, OnlyMe = 1 }
-impl PostPrivacy { fn as_i16(self) -> i16 { self as i16 } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum PostPrivacy { Friends = 0, OnlyMe = 1, Some = 2, Except = 3 }
+impl PostPrivacy {
+    fn as_i16(self) -> i16 { self as i16 }
+    fn requires_list(self) -> bool { matches!(self, Self::Some | Self::Except) }
+}
 fn hex_lower(b: &[u8]) -> String { b.iter().map(|v| format!("{v:02x}")).collect() }
 '''
 with tempfile.TemporaryDirectory(prefix='.timeline-bytes-', dir=root) as temp:

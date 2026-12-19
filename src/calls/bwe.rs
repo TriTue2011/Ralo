@@ -12,6 +12,14 @@ const RTT_OVERUSE_MS: f64 = 300.0;
 const MAX_SENT_HISTORY: usize = 1024;
 const SENT_HISTORY_MAX_AGE: Duration = Duration::from_secs(10);
 const NTP_UNIX_EPOCH_OFFSET_SECS: u64 = 2_208_988_800;
+const TWCC_LOSS_WINDOW: Duration = Duration::from_secs(1);
+const TWCC_LOSS_MIN_PACKETS: usize = 20;
+const TWCC_LOSS_MAX_ENTRIES: usize = 512;
+const TWCC_REORDER_GRACE_MIN_MS: f64 = 80.0;
+const TWCC_REORDER_GRACE_MAX_MS: f64 = 250.0;
+const TWCC_RR_FRESH_WINDOW: Duration = Duration::from_secs(3);
+const TWCC_RR_CLEAN_MAX_LOSS: f64 = 0.02;
+const TWCC_RR_CONTRADICTION_CEIL: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TwccPacketReport {
@@ -296,6 +304,14 @@ impl SentPacketHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TwccSeqOutcome {
+    seq: u16,
+    reported_at: Instant,
+    received: bool,
+    in_flight_until: Option<Instant>,
+}
+
 /// Google Congestion Control (GCC) style AIMD bandwidth estimator with video suspend hysteresis.
 #[derive(Debug, Clone)]
 pub struct GccEstimator {
@@ -316,6 +332,9 @@ pub struct GccEstimator {
     video_suspended: bool,
     has_feedback: bool,
     last_drop_reason: Option<&'static str>,
+    twcc_window: VecDeque<TwccSeqOutcome>,
+    last_rr_at: Option<Instant>,
+    last_rr_loss: f64,
 }
 
 impl Default for GccEstimator {
@@ -338,6 +357,9 @@ impl Default for GccEstimator {
             video_suspended: false,
             has_feedback: false,
             last_drop_reason: None,
+            twcc_window: VecDeque::new(),
+            last_rr_at: None,
+            last_rr_loss: 0.0,
         }
     }
 }
@@ -351,9 +373,78 @@ impl GccEstimator {
         if fb.reports.is_empty() {
             return;
         }
-        let total = fb.reports.len();
-        let lost = fb.reports.iter().filter(|r| !r.received).count();
-        let loss_ratio = lost as f64 / total as f64;
+        while let Some(front) = self.twcc_window.front() {
+            if now.saturating_duration_since(front.reported_at) > TWCC_LOSS_WINDOW
+                || self.twcc_window.len() >= TWCC_LOSS_MAX_ENTRIES
+            {
+                self.twcc_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        let reorder_grace = Duration::from_millis(self.rtt_ms.map_or(
+            TWCC_REORDER_GRACE_MIN_MS,
+            |rtt| (rtt * 0.5).clamp(TWCC_REORDER_GRACE_MIN_MS, TWCC_REORDER_GRACE_MAX_MS),
+        ) as u64);
+
+        for rep in &fb.reports {
+            if let Some(existing) = self.twcc_window.iter_mut().rev().find(|e| e.seq == rep.seq) {
+                if rep.received {
+                    existing.received = true;
+                    existing.in_flight_until = None;
+                    existing.reported_at = now;
+                }
+            } else {
+                if self.twcc_window.len() >= TWCC_LOSS_MAX_ENTRIES {
+                    self.twcc_window.pop_front();
+                }
+                let in_flight_until = if !rep.received {
+                    history.lookup(rep.seq).and_then(|sent| {
+                        if now.saturating_duration_since(sent.sent_at) < reorder_grace {
+                            Some(sent.sent_at + reorder_grace)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                self.twcc_window.push_back(TwccSeqOutcome {
+                    seq: rep.seq,
+                    reported_at: now,
+                    received: rep.received,
+                    in_flight_until,
+                });
+            }
+        }
+
+        let mut settled_total = 0usize;
+        let mut settled_lost = 0usize;
+        for entry in &self.twcc_window {
+            if entry.received {
+                settled_total += 1usize;
+            } else if entry.in_flight_until.is_none_or(|until| now >= until) {
+                settled_total += 1usize;
+                settled_lost += 1usize;
+            }
+        }
+
+        let loss_ratio = if settled_lost == 0usize {
+            0.0
+        } else if settled_total < TWCC_LOSS_MIN_PACKETS {
+            0.05
+        } else {
+            let raw_loss = settled_lost as f64 / settled_total as f64;
+            let rr_fresh_clean = self
+                .last_rr_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= TWCC_RR_FRESH_WINDOW)
+                && self.last_rr_loss < TWCC_RR_CLEAN_MAX_LOSS;
+            if rr_fresh_clean && raw_loss <= TWCC_RR_CONTRADICTION_CEIL {
+                raw_loss.min(0.08)
+            } else {
+                raw_loss
+            }
+        };
 
         let mut prev: Option<(Instant, i64)> = None;
         for rep in &fb.reports {
@@ -368,7 +459,11 @@ impl GccEstimator {
                         continue;
                     }
                     let d_recv_us = recv_us - prev_recv_us;
-                    let delta_ms = ((d_recv_us - d_send_us) as f64 / 1000.0).clamp(-200.0, 200.0);
+                    if d_send_us < 0 || d_send_us > 500_000 || d_recv_us < 0 {
+                        prev = Some((sent.sent_at, recv_us));
+                        continue;
+                    }
+                    let delta_ms = ((d_recv_us - d_send_us) as f64 / 1000.0).clamp(-100.0, 100.0);
                     self.trend_ms = self.trend_ms * 0.85 + delta_ms * 0.15;
                 }
                 prev = Some((sent.sent_at, recv_us));
@@ -391,6 +486,8 @@ impl GccEstimator {
             });
         }
         let loss_ratio = f64::from(rr.fraction_lost) / 256.0;
+        self.last_rr_at = Some(now);
+        self.last_rr_loss = loss_ratio;
         let rtt_overuse = self.is_rtt_high();
         self.apply_signal(loss_ratio, rtt_overuse, "bwe_rtt", now);
     }
@@ -1085,5 +1182,256 @@ mod tests {
             t0 + Duration::from_millis(1500),
         );
         assert!(gcc.estimate_kbps() > after_rr2);
+    }
+
+    #[test]
+    fn gcc_twcc_small_feedbacks_and_nack_reordering_with_rr_zero_do_not_drop() {
+        let mut gcc = GccEstimator::new();
+        let mut history = SentPacketHistory::new();
+        let t0 = Instant::now();
+        let mut next_seq = 1u16;
+        let mut delayed_pkt: Option<(u16, Instant)> = None;
+
+        for step in 0u64..1200u64 {
+            let fb_base = t0 + Duration::from_millis(step * 50u64);
+            let now = fb_base + Duration::from_millis(45u64);
+            if step % 20u64 == 0u64 {
+                gcc.on_rr(
+                    &RrFeedback {
+                        fraction_lost: 0,
+                        cum_lost: 0,
+                        jitter: 500,
+                        lsr: 0,
+                        dlsr: 0,
+                        rtt_ms: Some(50),
+                    },
+                    now,
+                );
+            }
+
+            let count = if step % 10u64 == 5u64 {
+                6u16
+            } else {
+                7u16 + (step % 2u64) as u16
+            };
+            let mut reports = Vec::with_capacity(usize::from(count) + 1usize);
+            if let Some((dseq, dsent)) = delayed_pkt.take() {
+                let recv_us = dsent.saturating_duration_since(t0).as_micros() as i64 + 25_000i64;
+                reports.push(TwccPacketReport {
+                    seq: dseq,
+                    received: true,
+                    arrival_us: Some(recv_us),
+                });
+            }
+
+            for j in 0u16..count {
+                let seq = next_seq;
+                next_seq = next_seq.wrapping_add(1u16);
+                let sent_at = fb_base + Duration::from_millis(u64::from(j) * 6u64);
+                history.record(seq, sent_at, 1200, true);
+
+                let perm_loss = j == 0u16 && step % 10u64 == 5u64;
+                let reordered = j == count - 1u16 && step % 4u64 == 2u64 && delayed_pkt.is_none();
+                if perm_loss {
+                    reports.push(TwccPacketReport {
+                        seq,
+                        received: false,
+                        arrival_us: None,
+                    });
+                } else if reordered {
+                    delayed_pkt = Some((seq, sent_at));
+                    reports.push(TwccPacketReport {
+                        seq,
+                        received: false,
+                        arrival_us: None,
+                    });
+                } else {
+                    let recv_us =
+                        sent_at.saturating_duration_since(t0).as_micros() as i64 + 25_000i64;
+                    reports.push(TwccPacketReport {
+                        seq,
+                        received: true,
+                        arrival_us: Some(recv_us),
+                    });
+                }
+            }
+
+            let fb = TwccFeedback {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_seq: reports[0].seq,
+                fb_pkt_count: step as u8,
+                reference_time_us: 0,
+                reports,
+            };
+            gcc.on_twcc(&fb, &history, now);
+        }
+
+        assert!(gcc.estimate_kbps() >= DEFAULT_INITIAL_BWE_KBPS);
+        assert_eq!(gcc.last_drop_reason(), None);
+        assert!(!gcc.is_video_suspended());
+    }
+
+    #[test]
+    fn gcc_twcc_inflight_packets_recovered_within_reorder_grace_are_not_lost() {
+        let mut gcc = GccEstimator::new();
+        let mut history = SentPacketHistory::new();
+        let t0 = Instant::now();
+
+        // Establish 20 settled received packets so TWCC_LOSS_MIN_PACKETS is satisfied.
+        let mut base_reports = Vec::with_capacity(20usize);
+        for i in 0u16..20u16 {
+            let seq = 1u16 + i;
+            let sent_at = t0 + Duration::from_millis(u64::from(i) * 5u64);
+            history.record(seq, sent_at, 1200, true);
+            base_reports.push(TwccPacketReport {
+                seq,
+                received: true,
+                arrival_us: Some(i64::from(i) * 5_000i64),
+            });
+        }
+        gcc.on_twcc(
+            &TwccFeedback {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_seq: 1,
+                fb_pkt_count: 0,
+                reference_time_us: 0,
+                reports: base_reports,
+            },
+            &history,
+            t0 + Duration::from_millis(100u64),
+        );
+
+        // 4 newly sent packets (5..20ms old at t1 < 80ms reorder grace) reported missing in TWCC #1.
+        let t1 = t0 + Duration::from_millis(120u64);
+        let mut missing_reports = Vec::with_capacity(4usize);
+        for k in 0u16..4u16 {
+            let seq = 21u16 + k;
+            let sent_at = t0 + Duration::from_millis(100u64 + u64::from(k) * 5u64);
+            history.record(seq, sent_at, 1200, true);
+            missing_reports.push(TwccPacketReport {
+                seq,
+                received: false,
+                arrival_us: None,
+            });
+        }
+        gcc.on_twcc(
+            &TwccFeedback {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_seq: 21,
+                fb_pkt_count: 1,
+                reference_time_us: 0,
+                reports: missing_reports,
+            },
+            &history,
+            t1,
+        );
+        assert!(gcc.estimate_kbps() >= DEFAULT_INITIAL_BWE_KBPS);
+        assert_eq!(gcc.last_drop_reason(), None);
+
+        // All 4 packets arrive in TWCC #2 (40ms later, still within the 80ms reorder grace).
+        let t2 = t1 + Duration::from_millis(40u64);
+        let recovered_reports: Vec<TwccPacketReport> = (0u16..4u16)
+            .map(|k| TwccPacketReport {
+                seq: 21u16 + k,
+                received: true,
+                arrival_us: Some(100_000i64 + i64::from(k) * 5_000i64),
+            })
+            .collect();
+        gcc.on_twcc(
+            &TwccFeedback {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_seq: 21,
+                fb_pkt_count: 2,
+                reference_time_us: 0,
+                reports: recovered_reports,
+            },
+            &history,
+            t2,
+        );
+
+        // Advance past reorder grace (t0 + 250ms) to confirm recovered packets never settle as lost.
+        let t3 = t0 + Duration::from_millis(250u64);
+        history.record(25u16, t0 + Duration::from_millis(240u64), 1200, true);
+        gcc.on_twcc(
+            &TwccFeedback {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_seq: 25,
+                fb_pkt_count: 3,
+                reference_time_us: 0,
+                reports: vec![TwccPacketReport {
+                    seq: 25,
+                    received: true,
+                    arrival_us: Some(240_000i64),
+                }],
+            },
+            &history,
+            t3,
+        );
+        assert!(gcc.estimate_kbps() >= DEFAULT_INITIAL_BWE_KBPS);
+        assert_eq!(gcc.last_drop_reason(), None);
+    }
+
+    #[test]
+    fn gcc_twcc_severe_sustained_loss_still_cuts_bwe_even_after_clean_rr() {
+        let mut gcc = GccEstimator::new();
+        let history = SentPacketHistory::new();
+        let t0 = Instant::now();
+        let mut next_seq = 1u16;
+
+        for step in 0u64..25u64 {
+            let now = t0 + Duration::from_millis(step * 300u64);
+            if step % 4u64 == 0u64 {
+                gcc.on_rr(
+                    &RrFeedback {
+                        fraction_lost: 0,
+                        cum_lost: 0,
+                        jitter: 20,
+                        lsr: 0,
+                        dlsr: 0,
+                        rtt_ms: Some(50),
+                    },
+                    now,
+                );
+            }
+            let base_seq = next_seq;
+            let reports: Vec<TwccPacketReport> = (0u16..10u16)
+                .map(|j| {
+                    let seq = next_seq;
+                    next_seq = next_seq.wrapping_add(1u16);
+                    let received = j == 0u16 || j == 9u16;
+                    TwccPacketReport {
+                        seq,
+                        received,
+                        arrival_us: if received {
+                            Some(i64::from(j) * 5_000i64)
+                        } else {
+                            None
+                        },
+                    }
+                })
+                .collect();
+            gcc.on_twcc(
+                &TwccFeedback {
+                    sender_ssrc: 1,
+                    media_ssrc: 2,
+                    base_seq,
+                    fb_pkt_count: step as u8,
+                    reference_time_us: 0,
+                    reports,
+                },
+                &history,
+                now,
+            );
+        }
+
+        assert_eq!(gcc.last_drop_reason(), Some("bwe_loss"));
+        assert!(gcc.estimate_kbps() < 80u32);
+        assert!(gcc.is_video_suspended());
+        assert_eq!(gcc.video_target_kbps(), 0u32);
     }
 }

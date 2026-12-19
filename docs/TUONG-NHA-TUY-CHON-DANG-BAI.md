@@ -115,3 +115,45 @@ Giữ `privacy_default_is_only_me`, hai vector hex ZolaKit; thêm test layout ta
 - POST chữ nhận `typo_preset` tra trong catalog của chính tài khoản; ID không có trả 400, không nhận cùng typofeed raw. Typofeed raw vẫn tương thích. Ảnh vẫn từ chối kiểu nền/check-in theo giới hạn gói hiện có.
 - UI tải catalog sau feed, ẩn ô chọn nếu rỗng, xem trước màu chữ/nền và gửi ID. Chọn ảnh sẽ xóa preset đang chọn. Bản vá HA và ví dụ nằm trong `ha-patch/README.md`.
 - Fixture Rust bổ sung multipart >64 KiB, preset ổn định, khử trùng, riêng tư/cách ly tài khoản và lỗi video+ảnh. **Chưa biên dịch/chạy fixture Rust vì yêu cầu không cargo**. Node/pytest/py_compile xem kết quả thực trong KET-QUA.md.
+
+## Bổ sung APK 26.11.02 — Quyền xem, địa điểm gần đây và đính kèm nhạc (ưu tiên các mục cũ tương ứng)
+
+Phạm vi: đối chiếu tĩnh thêm nguồn APK 26.11.02 (`tham-khao/apk-26-11-02/...`, chỉ tra cứu, không sửa) và cập nhật hợp đồng Ralo tương ứng. Không quan sát mạng, không gửi bài thật.
+
+### 1. Quyền xem (`privacy` / `privacy_ids`)
+
+Căn cứ `tham-khao/apk-26-11-02/java-dex4/sources/com/zing/zalo/social/data/common/base/PrivacyInfo.java:4-12, 33, 90-108, 145-160, 369-375, 404-406, 464-469, 524-530`:
+
+| Mã | Tên Ralo | Ý nghĩa | Danh sách `privacy_ids` |
+|---|---|---|---|
+| `0` | `friends` | Tất cả bạn bè | Rỗng |
+| `1` | `only_me` | Chỉ mình tôi | Rỗng |
+| `2` | `some` | Một số bạn bè (include list) | `1..=100` UID bạn bè dương `i32 LE` |
+| `3` | `except` | Bạn bè ngoại trừ (exclude list) | `1..=100` UID bạn bè dương `i32 LE` |
+
+- Không có loại `4`, `5`, `6`. `public` và `custom` vẫn bị từ chối.
+- **«Bạn bè từ danh bạ»** (menu ID `70`; `MenuListPopupView.java:53,230`, `gi1.java:234-247`, `UpdateStatusView.java:983-992, 1376-1391`): chỉ là UI chọn người từ danh bạ → gửi `privacy = 2` + `privacy_ids`.
+- **«Bạn bè trong nhóm»** (menu ID `80`; `MenuListPopupView.java:55,233`, `gi1.java:256-272`, `qxi.java:196-226`, `PrivacyShareListView.java:83-91`, `PrivacyPickGroupView.java:162-173`, `UpdateStatusView.java:5673-5679`): chọn nhóm → lọc thành viên là bạn bè khác bản thân (tối đa `100`) → gửi `privacy = 2` + UID thành viên (**không** gửi group id).
+- **Giới hạn 100 UID**: `UpdateStatusView.java:961,986`, `qxi.java:215-218`, `ke0.java:144-164`, `g1v.java:3338`.
+- **Layout byte** (`j620.java:195-255`, `ggj.java:7-216`, `p620.java:318-328`):
+  - `1233/4` (chữ/typo/sticker/link, `j620.r`): `type: i16 LE`, `count: i16 LE`, `uids: [i32 LE; count]`.
+  - `1796/1` (ảnh đơn), `1245/11` (nhiều ảnh/album), `1606/3` (video) (`j620.q`): `type: i32 LE`, `count: i32 LE`, `uids: [i32 LE; count]`.
+- **Kiểm tra ở Ralo**: đổi UID PC→mobile qua `id_map`; chặn tự chọn bản thân, danh sách rỗng hoặc vượt quá `100` UID.
+
+### 2. Vị trí / Địa điểm gần đây (`GET /api/timeline/places`)
+
+- **Lệnh socket**: `cmd = 813, subCmd = 0` (`kmb.java:53-91`, `LocationPickerView.java:368-406`, `p620.java:10-13,318-320`), payload 25 byte LE `[lon: f64, lat: f64, page: i32, limit: i32, srcType: u8]` (kinh độ trước, vĩ độ sau).
+- **Response** (`k8b.java:668-715`, `rse.java:5-38`, `wpy.java:258-288`, `jte.java:5-22`): `data.srcType`, `data.current_location`, `data.entries[]` (`title`, `address` đã bỏ ký tự PUA `[\uE000-\uF8FF]`, `location.lat`/`lon`, `placeId`, `srcId`, `distance`).
+- **Không có tìm kiếm địa điểm theo từ khoá không kèm toạ độ** trong APK 26.11.02 (không có thanh tìm kiếm ở `PickLocationBottomSheet`/`LocationPickerView`, không gọi Google/Goong/Foursquare/Nominatim). Ralo chỉ lấy toạ độ từ thiết bị (`navigator.geolocation`), **không** dùng vị trí máy chủ; nếu từ chối quyền vị trí ⇒ báo `"Cho phép truy cập vị trí để hiện địa điểm gần đây"`.
+- **Khi đăng bài** (`j620.k:140-158`, `j620.j:120-138`): chỉ gửi `(lon, lat, name)` — **không** gửi `placeId`/`srcId`.
+- **Android APK**: bổ sung quyền `ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`, bật `setGeolocationEnabled(true)` và xử lý `onGeolocationPermissionsShowPrompt` (chỉ cấp cho cùng origin máy chủ).
+
+### 3. Đính kèm nhạc (`song`)
+
+- **Kết luận**: **ĐÚNG** là nhạc chỉ đính kèm được với **Ảnh đơn** (`ftype=2`, cmd `1796/1` hoặc `1246`) và **Nhiều ảnh / Album bài đăng** (`ftype=3`, cmd `1245/11`). Căn cứ: `UpdateStatusView.java:995-1005, 1341-1345, 1872-1877, 4888-4889, 5042-5054, 7102-7108`, `ggj.java:7-114`, `j620.java:272-284`.
+- Chữ thường, chữ có nền (`s4 == 1`), video (`1606/3`), link (`ftype=7/24`), sticker (`ftype=6`) và Profile Album (`ftype=23`) đều **không** hỗ trợ gắn nhạc trên UI/wire.
+- **Sửa lỗi UI cũ**: `timeline.js` chỉ gửi `{id, enable_lyric}` khớp `PostSong` (`#[serde(deny_unknown_fields)]`).
+
+### Kiểm chứng bổ sung
+
+- Lần cập nhật tài liệu này chỉ đối chiếu thông tin tĩnh; **`rustc`/`cargo` chưa được chạy trong sandbox**, chưa biên dịch hoặc chạy test Rust, và chưa gửi bài thật.

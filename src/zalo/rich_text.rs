@@ -459,19 +459,29 @@ fn parse_tag(chars: &[char], i: usize) -> Option<(bool, String, usize)> {
     if i >= chars.len() || chars[i] != '{' {
         return None;
     }
+    // Mô hình hay viết thẻ có khoảng trắng («{ cam }», «{/ cam }»): bỏ dấu cách/tab ở hai đầu tên thẻ (19/12 — thẻ
+    // mở có cách bị bỏ sót nên «{ cam }…{/cam}» lọt nguyên văn ra Zalo). Không nhận xuống dòng; tên vẫn không có cách giữa.
+    let is_pad = |c: char| c == ' ' || c == '\t';
     let mut pos = i + 1;
+    while pos < chars.len() && is_pad(chars[pos]) { pos += 1; }
     let closing = if pos < chars.len() && chars[pos] == '/' {
         pos += 1;
         true
     } else {
         false
     };
+    while pos < chars.len() && is_pad(chars[pos]) { pos += 1; }
     let mut name = String::new();
     let mut count = 0usize;
     while pos < chars.len() {
         let ch = chars[pos];
         if ch == '}' {
             return Some((closing, name, pos + 1));
+        }
+        if is_pad(ch) && !name.is_empty() {
+            let mut end = pos;
+            while end < chars.len() && is_pad(chars[end]) { end += 1; }
+            return (end < chars.len() && chars[end] == '}').then(|| (closing, name, end + 1));
         }
         if ch == '{' || ch.is_whitespace() || count >= 8 {
             return None;
@@ -521,7 +531,9 @@ fn parse_ai_fake_tag(chars: &[char], i: usize) -> Option<usize> {
                     return None;
                 }
             }
-            if has_letter && !is_known_tag(&name) {
+            // «{ cam }» là thẻ thật có khoảng trắng (parse_tag cũng bỏ cách hai đầu) — không được coi là thẻ giả rồi xoá,
+            // kẻo thẻ mở biến mất còn «{/cam}» lọt nguyên văn ra Zalo (19/12).
+            if has_letter && !is_known_tag(name.trim()) {
                 return Some(pos + 1);
             }
             return None;

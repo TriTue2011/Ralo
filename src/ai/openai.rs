@@ -187,6 +187,8 @@ fn extract_chat_text(parsed: &Value) -> Option<String> {
     None
 }
 
+/// Mô hình dừng vì hết `max_tokens` (finish_reason=length) ⇒ lỗi `phan_hoi_bi_cat`, không bao giờ gửi câu cụt
+/// (19/12 thật: tự trả lời dừng giữa chữ «**Thi»). Người dùng tăng «Giới hạn token» của nguồn AI, như LLM trên HA.
 pub async fn chat(
     base_url: &str,
     api_key: Option<&str>,
@@ -203,16 +205,18 @@ pub async fn chat(
     let client = net_guard::build_ai_client(&url, ralo_port, timeout_s)
         .map_err(AiCallError::connect)?;
     let endpoint = format!("{base_trimmed}/chat/completions");
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
         ],
         "temperature": 0.2,
-        "max_tokens": max_tokens.clamp(1, MAX_TOKENS_CAP),
         "stream": false
     });
+    if max_tokens > 0 {
+        payload["max_tokens"] = json!(max_tokens.min(MAX_TOKENS_CAP));
+    }
     let raw = serde_json::to_vec(&payload).unwrap();
     let started = Instant::now();
     let mut req = client
@@ -275,6 +279,16 @@ pub async fn chat(
             Some(latency_ms),
         )
     })?;
+    if parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        == Some("length")
+    {
+        return Err(AiCallError::at("chat", "phan_hoi_bi_cat", true, Some(code), Some(latency_ms)));
+    }
     let text = extract_chat_text(&parsed).ok_or_else(|| {
         AiCallError::at("chat", "phan_hoi_rong", true, Some(code), Some(latency_ms))
     })?;

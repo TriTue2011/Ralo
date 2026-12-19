@@ -257,6 +257,7 @@ struct ProbeTarget {
     model: String,
     agent_id: String,
     timeout_s: u64,
+    max_tokens: u32,
 }
 
 fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), Response> {
@@ -297,6 +298,11 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             .and_then(Value::as_u64)
             .unwrap_or(src.timeout_s)
             .clamp(1, crate::ai::MAX_TIMEOUT_S);
+        let max_tokens = body
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u64::from(crate::ai::MAX_TOKENS_CAP)) as u32)
+            .unwrap_or(src.max_tokens);
         return Ok((
             ProbeTarget {
                 saved_source_id: Some(src.id),
@@ -307,6 +313,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
                 model,
                 agent_id: src.agent_id,
                 timeout_s,
+                max_tokens,
             },
             false,
         ));
@@ -460,6 +467,11 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
                 .unwrap_or(crate::ai::DEFAULT_TIMEOUT_S)
         })
         .clamp(1, crate::ai::MAX_TIMEOUT_S);
+    let max_tokens = body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u64::from(crate::ai::MAX_TOKENS_CAP)) as u32)
+        .unwrap_or_else(|| saved.as_ref().map(|(s, _, _)| s.max_tokens).unwrap_or(crate::ai::DEFAULT_MAX_TOKENS));
 
     Ok((
         ProbeTarget {
@@ -471,6 +483,7 @@ fn resolve_probe_target(app: &App, body: &Value) -> Result<(ProbeTarget, bool), 
             model,
             agent_id,
             timeout_s,
+            max_tokens,
         },
         true,
     ))
@@ -640,10 +653,14 @@ pub(super) async fn test_source(
                 Ok(r) => r,
                 Err(err) => return test_error_response(&err, Vec::new()),
             };
+            // Chưa chọn model: chỉ tự dùng khi nguồn có ĐÚNG MỘT model. Nhiều model (vd Viettel: OCR, embedding, TTS… lẫn
+            // chat) mà lấy model đầu danh sách thì có thể thử nhầm model không phải chat ⇒ «phản hồi rỗng» khó hiểu (19/12).
             let model_to_test = if !target.model.is_empty() {
                 target.model.clone()
+            } else if models_res.models.len() == 1 {
+                models_res.models[0].clone()
             } else {
-                models_res.models.first().cloned().unwrap_or_default()
+                String::new()
             };
             if model_to_test.is_empty() {
                 let err = AiCallError::at(
@@ -661,7 +678,7 @@ pub(super) async fn test_source(
                 &model_to_test,
                 "Reply OK.",
                 "ping",
-                1,
+                target.max_tokens,
                 ralo_port,
                 target.timeout_s,
             )
