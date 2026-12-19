@@ -25,27 +25,29 @@ use crate::mobile::{
     session::MobileSession,
     timeline::{
         CMD_FEED_COMMENT, CMD_FEED_COMMENT_LIST, CMD_FEED_DELETE, CMD_FEED_DETAIL,
-        CMD_FEED_POST_ALBUM, CMD_FEED_POST_PHOTO, CMD_FEED_POST_TEXT, CMD_FEED_POST_VIDEO,
-        CMD_FEED_REACTION, CMD_FEED_REACTIONS_LIST, CMD_FEED_UNREACT, CMD_LINK_PREVIEW,
-        CMD_MUSIC_CATALOG, CMD_MUSIC_INFO, CMD_MUSIC_SEARCH, CMD_STICKER_CATES,
+        CMD_FEED_NEARBY_PLACES, CMD_FEED_POST_ALBUM, CMD_FEED_POST_PHOTO, CMD_FEED_POST_TEXT,
+        CMD_FEED_POST_VIDEO, CMD_FEED_REACTION, CMD_FEED_REACTIONS_LIST, CMD_FEED_UNREACT,
+        CMD_LINK_PREVIEW, CMD_MUSIC_CATALOG, CMD_MUSIC_INFO, CMD_MUSIC_SEARCH, CMD_STICKER_CATES,
         CMD_STICKER_ITEMS, CMD_TIMELINE_FEED, CMD_TYPO_CATALOG, DEFAULT_TIMELINE_RECORD,
-        FEED_SOURCE_TIMELINE, FeedReactionsConfig, PostExtras, PostPrivacy, PostSong,
-        SUBCMD_FEED_COMMENT, SUBCMD_FEED_COMMENT_LIST, SUBCMD_FEED_DELETE, SUBCMD_FEED_DETAIL,
-        SUBCMD_FEED_POST_ALBUM, SUBCMD_FEED_POST_PHOTO, SUBCMD_FEED_POST_TEXT,
-        SUBCMD_FEED_POST_VIDEO, SUBCMD_FEED_REACTION, SUBCMD_FEED_REACTIONS_LIST,
-        SUBCMD_FEED_UNREACT, SUBCMD_LINK_PREVIEW, SUBCMD_MUSIC_CATALOG, SUBCMD_MUSIC_INFO,
-        SUBCMD_MUSIC_SEARCH, SUBCMD_STICKER_CATES, SUBCMD_STICKER_ITEMS, SUBCMD_TIMELINE_FEED,
-        SUBCMD_TYPO_CATALOG, TYPO_CATALOG_GROUP_FEED, TimelineCursor, TypofeedInfo,
+        FEED_SOURCE_TIMELINE, FeedReactionsConfig, MAX_PRIVACY_IDS, PostExtras, PostPrivacy,
+        PostSong, SUBCMD_FEED_COMMENT, SUBCMD_FEED_COMMENT_LIST, SUBCMD_FEED_DELETE,
+        SUBCMD_FEED_DETAIL, SUBCMD_FEED_NEARBY_PLACES, SUBCMD_FEED_POST_ALBUM,
+        SUBCMD_FEED_POST_PHOTO, SUBCMD_FEED_POST_TEXT, SUBCMD_FEED_POST_VIDEO,
+        SUBCMD_FEED_REACTION, SUBCMD_FEED_REACTIONS_LIST, SUBCMD_FEED_UNREACT,
+        SUBCMD_LINK_PREVIEW, SUBCMD_MUSIC_CATALOG, SUBCMD_MUSIC_INFO, SUBCMD_MUSIC_SEARCH,
+        SUBCMD_STICKER_CATES, SUBCMD_STICKER_ITEMS, SUBCMD_TIMELINE_FEED, SUBCMD_TYPO_CATALOG,
+        TYPO_CATALOG_GROUP_FEED, TimelineCursor, TimelinePlace, TypofeedInfo,
         build_comments_list_params, build_create_album_post_params,
         build_create_photo_post_with_extras, build_create_text_post_with_extras,
         build_create_video_post_params, build_delete_post_params, build_feed_detail_params,
         build_link_preview_params, build_music_catalog_params, build_music_info_params,
-        build_music_search_params, build_post_comment_params, build_react_params_with_context,
-        build_reactions_list_params, build_sticker_cates_params, build_sticker_items_params,
-        build_timeline_feed_params, build_unreact_params, default_android_feed_reactions,
-        parse_comment, parse_comments_list, parse_feed_detail, parse_feed_reactions_config,
-        parse_link_preview, parse_music_songs, parse_posted_feed_id, parse_reactions_list,
-        parse_sticker_cates, parse_sticker_items, parse_timeline_feed,
+        build_music_search_params, build_nearby_places_params, build_post_comment_params,
+        build_react_params_with_context, build_reactions_list_params, build_sticker_cates_params,
+        build_sticker_items_params, build_timeline_feed_params, build_unreact_params,
+        default_android_feed_reactions, parse_comment, parse_comments_list, parse_feed_detail,
+        parse_feed_reactions_config, parse_link_preview, parse_music_songs,
+        parse_nearby_places_response, parse_posted_feed_id, parse_reactions_list,
+        parse_sticker_cates, parse_sticker_items, parse_timeline_feed, validate_privacy,
     },
     upload::{
         MAX_TIMELINE_PHOTO_BYTES, MAX_TIMELINE_VIDEO_BYTES, upload_timeline_photo,
@@ -796,6 +798,7 @@ fn multipart_post(mut att: super::attachment::Attachment) -> Result<(Value, Mult
         let value = if matches!(
             key.as_str(),
             "tags"
+                | "privacy_ids"
                 | "location"
                 | "checkin"
                 | "typofeed"
@@ -937,6 +940,27 @@ fn multipart_post(mut att: super::attachment::Attachment) -> Result<(Value, Mult
     Ok((body, MultipartPayload::Album(parts)))
 }
 
+fn parse_privacy_kind(body: &Value) -> Result<PostPrivacy, String> {
+    match body.get("privacy") {
+        None | Some(Value::Null) => Ok(PostPrivacy::OnlyMe),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "only_me" | "1" => Ok(PostPrivacy::OnlyMe),
+            "friends" | "0" => Ok(PostPrivacy::Friends),
+            "some" | "2" => Ok(PostPrivacy::Some),
+            "except" | "3" => Ok(PostPrivacy::Except),
+            _ => Err("chua_ho_tro:privacy".into()),
+        },
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(1) => Ok(PostPrivacy::OnlyMe),
+            Some(0) => Ok(PostPrivacy::Friends),
+            Some(2) => Ok(PostPrivacy::Some),
+            Some(3) => Ok(PostPrivacy::Except),
+            _ => Err("chua_ho_tro:privacy".into()),
+        },
+        _ => Err("chua_ho_tro:privacy".into()),
+    }
+}
+
 /// Reject unknown settings before any upload/write: silently dropping one can change the audience.
 fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<TypofeedInfo>, PostExtras), String> {
     let fields = body.as_object().ok_or("json_phai_la_object")?;
@@ -956,6 +980,7 @@ fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<Typo
                 | "text"
                 | "caption"
                 | "privacy"
+                | "privacy_ids"
                 | "typofeed_id"
                 | "typofeed"
                 | "tags"
@@ -981,13 +1006,34 @@ fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<Typo
     if !matches!(kind, "text" | "photo" | "album" | "video" | "sticker" | "link") {
         return Err(format!("chua_ho_tro:{kind}"));
     }
-    let privacy = match body.get("privacy") {
-        None | Some(Value::Null) => PostPrivacy::OnlyMe,
-        Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("only_me") || s.trim() == "1" => PostPrivacy::OnlyMe,
-        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("friends") || s.trim() == "0" => PostPrivacy::Friends,
-        Some(Value::Number(n)) if n.as_i64() == Some(1) => PostPrivacy::OnlyMe,
-        Some(Value::Number(n)) if n.as_i64() == Some(0) => PostPrivacy::Friends,
-        _ => return Err("chua_ho_tro:privacy".into()),
+    let privacy = parse_privacy_kind(body)?;
+    let privacy_ids: Vec<i32> = match body.get("privacy_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > 500 {
+                return Err("privacy_ids_qua_100".into());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(arr.len());
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let parsed = match item {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                }
+                .filter(|&v| v > 0 && v <= i32::MAX as i64)
+                .ok_or("privacy_ids_khong_hop_le")?;
+                let id = parsed as i32;
+                if seen.insert(id) {
+                    out.push(id);
+                }
+            }
+            if out.len() > MAX_PRIVACY_IDS {
+                return Err("privacy_ids_qua_100".into());
+            }
+            out
+        }
+        _ => return Err("privacy_ids_khong_hop_le".into()),
     };
     for key in ["text", "caption"] {
         if body.get(key).is_some_and(|v| !v.is_string()) { return Err(format!("{key}_khong_hop_le")); }
@@ -1044,12 +1090,14 @@ fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<Typo
     let extras: PostExtras = serde_json::from_value(json!({
         "typofeed_id": typofeed_id,
         "tags": body.get("tags").cloned().unwrap_or(json!([])),
+        "privacy_ids": privacy_ids,
         "location": body.get("location").cloned().unwrap_or(Value::Null),
         "checkin": body.get("checkin").cloned().unwrap_or(json!(false)),
         "sticker_id": sticker_id,
         "song": song,
     })).map_err(|_| "tags_location_checkin_khong_hop_le")?;
     extras.validate().map_err(|e| e.to_string())?;
+    validate_privacy(privacy, &extras.privacy_ids).map_err(|e| e.to_string())?;
 
     match kind {
         "text" => {
@@ -1164,10 +1212,11 @@ fn validate_post_request(body: &Value) -> Result<(&str, PostPrivacy, Option<Typo
 fn options_catalog() -> Value {
     json!({
         "version": 1, "default_privacy": "only_me",
-        "types": ["text", "photo", "album", "video", "sticker", "link"], "privacy": ["only_me", "friends"],
+        "types": ["text", "photo", "album", "video", "sticker", "link"], "privacy": ["only_me", "friends", "some", "except"],
         "limits": {
             "text_utf8_bytes": 10000,
             "tags": 255,
+            "privacy_ids_max": MAX_PRIVACY_IDS,
             "json_bytes": super::MAX_JSON,
             "album_min_photos": 2,
             "album_max_photos": 20,
@@ -1181,14 +1230,14 @@ fn options_catalog() -> Value {
             "catalog_status": "observed", "templates": [], "source": "account_feed", "preview_images_available": false, "catalog_endpoint": null,
             "reason": "Chỉ các mã đã gặp trong feed tài khoản; nguồn di động không cung cấp catalog/phông/ảnh nền."},
         "supported_settings": {
-            "text": ["privacy", "typofeed_id", "typofeed", "tags", "location", "checkin"],
-            "photo": ["privacy", "typofeed_id", "typofeed", "tags", "location", "song"],
-            "album": ["privacy", "typofeed_id", "tags", "location", "song"],
-            "video": ["privacy", "typofeed_id", "tags", "location", "width", "height"],
-            "sticker": ["privacy", "sticker_id", "tags", "location"],
-            "link": ["privacy", "link_url", "tags", "location"]
+            "text": ["privacy", "privacy_ids", "typofeed_id", "typofeed", "tags", "location", "checkin"],
+            "photo": ["privacy", "privacy_ids", "typofeed_id", "typofeed", "tags", "location", "song"],
+            "album": ["privacy", "privacy_ids", "typofeed_id", "tags", "location", "song"],
+            "video": ["privacy", "privacy_ids", "typofeed_id", "tags", "location", "width", "height"],
+            "sticker": ["privacy", "privacy_ids", "sticker_id", "tags", "location"],
+            "link": ["privacy", "privacy_ids", "link_url", "tags", "location"]
         },
-        "unsupported": ["story", "public", "custom", "exclude", "privacy_ids", "schedule_at", "expires_in", "comments_enabled",
+        "unsupported": ["story", "public", "custom", "schedule_at", "expires_in", "comments_enabled",
             "font", "font_size", "gradient", "background_url", "add_mutual_timeline"],
         "unsupported_error_prefix": "chua_ho_tro:",
         "photo_input": ["photo_id+width+height", "data_base64 (within JSON limit)", "multipart /api/timeline/post", "multipart /api/timeline/post_photo"]
@@ -1246,6 +1295,46 @@ pub(super) async fn create_post(State(app): State<Arc<App>>, request: Request) -
                     None => return super::error(StatusCode::BAD_REQUEST, "tags_khong_hop_le"),
                 };
                 *tag = json!(uid_i32);
+            }
+        }
+    }
+    let should_resolve_privacy_ids = match body.get("privacy_ids") {
+        Some(Value::Array(ids)) => match parse_privacy_kind(&body) {
+            Ok(p) if !p.requires_list() && !ids.is_empty() => false,
+            Ok(_) if ids.len() > 500 => {
+                return error(StatusCode::BAD_REQUEST, "privacy_ids_qua_100");
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    if should_resolve_privacy_ids {
+        if let Some(ids) = body.get_mut("privacy_ids").and_then(Value::as_array_mut) {
+            for item in ids.iter_mut() {
+                let Some(raw) = extract_id_text(item) else {
+                    continue;
+                };
+                if crate::mobile::id_map::is_pc_id(&raw) {
+                    let wire = match resolve_user_pc_id(&app, &raw) {
+                        Ok(c) => c,
+                        Err(resp) => return resp,
+                    };
+                    let uid_i32 = match wire
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0 && v <= i32::MAX as u32)
+                    {
+                        Some(id) => id as i32,
+                        None => return super::error(StatusCode::BAD_REQUEST, "privacy_ids_khong_hop_le"),
+                    };
+                    if uid_i32 as i64 == session.uid {
+                        return super::error(StatusCode::BAD_REQUEST, "privacy_ids_khong_hop_le");
+                    }
+                    *item = json!(uid_i32);
+                } else if raw.parse::<i64>().ok().filter(|&v| v > 0) == Some(session.uid) {
+                    return super::error(StatusCode::BAD_REQUEST, "privacy_ids_khong_hop_le");
+                }
             }
         }
     }
@@ -1808,6 +1897,123 @@ pub(super) async fn friends(State(app): State<Arc<App>>, headers: HeaderMap) -> 
             }
         }
     }
+}
+
+fn fold_vi_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        if matches!(ch, '\u{0300}'..='\u{036F}') {
+            continue;
+        }
+        let mapped = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
+            | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+pub(super) async fn places(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(resp) = require_mobile(&app, &headers) {
+        return resp;
+    }
+    let raw_lat = query_value(&uri, "lat")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let raw_lng = query_value(&uri, "lng")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query_value(&uri, "lon")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+
+    let (lat_s, lng_s) = match (raw_lat, raw_lng) {
+        (Some(_), None) | (None, Some(_)) => {
+            return error(StatusCode::BAD_REQUEST, "toa_do_khong_hop_le");
+        }
+        (None, None) => {
+            return Json(json!({
+                "ok": true,
+                "places": [],
+                "src_type": 0,
+                "has_more": false,
+                "needs_location": true,
+                "keyword_search_supported": false,
+                "message": "Cho phép truy cập vị trí để hiện địa điểm gần đây",
+            }))
+            .into_response();
+        }
+        (Some(lat_s), Some(lng_s)) => (lat_s, lng_s),
+    };
+
+    let (Ok(lat), Ok(lng)) = (lat_s.parse::<f64>(), lng_s.parse::<f64>()) else {
+        return error(StatusCode::BAD_REQUEST, "toa_do_khong_hop_le");
+    };
+    let page = {
+        let p = query_i32(&uri, "page");
+        if p > 0 { p } else { 1_i32 }
+    };
+    let limit = {
+        let l = query_i32(&uri, "limit");
+        if l > 0 { l.clamp(1, 50) } else { 30_i32 }
+    };
+    let src_type = query_i32(&uri, "src_type").clamp(0, 255) as u8;
+
+    let params = match build_nearby_places_params(lng, lat, page, limit, src_type) {
+        Ok(p) => p,
+        Err(err) => return mobile_error_response(err),
+    };
+    let data = match socket_json(
+        &app,
+        CMD_FEED_NEARBY_PLACES,
+        SUBCMD_FEED_NEARBY_PLACES,
+        params,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let result = parse_nearby_places_response(&data, limit);
+    let q = query_value(&uri, "q").unwrap_or_default();
+    let needle = fold_vi_ascii(q.trim());
+    let places: Vec<TimelinePlace> = if needle.is_empty() {
+        result.places
+    } else {
+        result
+            .places
+            .into_iter()
+            .filter(|p| {
+                fold_vi_ascii(&p.name).contains(&needle)
+                    || fold_vi_ascii(&p.address).contains(&needle)
+            })
+            .collect()
+    };
+
+    Json(json!({
+        "ok": true,
+        "places": places,
+        "src_type": result.src_type,
+        "has_more": result.has_more,
+        "needs_location": false,
+        "keyword_search_supported": false,
+    }))
+    .into_response()
 }
 
 fn validate_zalo_media_url(raw: &str, allowed_suffixes: &[&str]) -> Result<reqwest::Url, ()> {
@@ -2945,6 +3151,75 @@ mod tests {
         assert_eq!(options["typofeed"]["catalog_status"], "observed");
         assert_eq!(options["typofeed"]["fonts"], json!([]));
         assert_eq!(options["types"], json!(["text", "photo", "album", "video", "sticker", "link"]));
+        assert_eq!(options["privacy"], json!(["only_me", "friends", "some", "except"]));
+        assert_eq!(options["limits"]["privacy_ids_max"], MAX_PRIVACY_IDS);
+        let unsupported = options["unsupported"].as_array().unwrap();
+        assert!(!unsupported.iter().any(|v| v == "exclude" || v == "privacy_ids"));
+    }
+
+    #[test]
+    fn privacy_some_except_validation_multipart_and_fold_vi_ascii() {
+        // Valid some / except with deduplication and string IDs
+        let (_, p_some, _, ex_some) =
+            validate_post_request(&json!({"text":"hi","privacy":"some","privacy_ids":[2001, "2002", 2001]})).unwrap();
+        assert_eq!(p_some, PostPrivacy::Some);
+        assert_eq!(ex_some.privacy_ids, vec![2001, 2002]);
+
+        let (_, p_exc, _, ex_exc) =
+            validate_post_request(&json!({"text":"hi","privacy":3,"privacy_ids":["3001"]})).unwrap();
+        assert_eq!(p_exc, PostPrivacy::Except);
+        assert_eq!(ex_exc.privacy_ids, vec![3001]);
+
+        let (_, p_some_num, _, ex_some_num) =
+            validate_post_request(&json!({"text":"hi","privacy":"2","privacy_ids":[2001]})).unwrap();
+        assert_eq!(p_some_num, PostPrivacy::Some);
+        assert_eq!(ex_some_num.privacy_ids, vec![2001]);
+
+        let (_, p_exc_str, _, ex_exc_str) =
+            validate_post_request(&json!({"text":"hi","privacy":" EXCEPT ","privacy_ids":[2002]})).unwrap();
+        assert_eq!(p_exc_str, PostPrivacy::Except);
+        assert_eq!(ex_exc_str.privacy_ids, vec![2002]);
+
+        // Reject unsupported privacy values and invalid privacy_ids combinations
+        let over_100: Vec<i32> = (1_i32..=101_i32).collect();
+        let over_500: Vec<i32> = (1_i32..=501_i32).collect();
+        for (body, expected) in [
+            (json!({"text":"hi","privacy":4,"privacy_ids":[2001]}), "chua_ho_tro:privacy"),
+            (json!({"text":"hi","privacy":"some"}), "privacy_ids_trong"),
+            (json!({"text":"hi","privacy":"except","privacy_ids":[]}), "privacy_ids_trong"),
+            (json!({"text":"hi","privacy":"only_me","privacy_ids":[2001]}), "privacy_ids_khong_ap_dung"),
+            (json!({"text":"hi","privacy":"friends","privacy_ids":[2001]}), "privacy_ids_khong_ap_dung"),
+            (json!({"text":"hi","privacy":"some","privacy_ids":[0]}), "privacy_ids_khong_hop_le"),
+            (json!({"text":"hi","privacy":"some","privacy_ids":["abc"]}), "privacy_ids_khong_hop_le"),
+            (json!({"text":"hi","privacy":"some","privacy_ids":2001}), "privacy_ids_khong_hop_le"),
+            (json!({"text":"hi","privacy":"some","privacy_ids":over_100}), "privacy_ids_qua_100"),
+            (json!({"text":"hi","privacy":"some","privacy_ids":over_500}), "privacy_ids_qua_100"),
+        ] {
+            assert_eq!(validate_post_request(&body).unwrap_err(), expected);
+        }
+
+        // Multipart parses privacy_ids JSON field
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(320_u32.to_be_bytes());
+        png.extend(240_u32.to_be_bytes());
+        let mut raw = b"--pfix\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n".to_vec();
+        raw.extend(&png);
+        raw.extend(b"\r\n--pfix\r\nContent-Disposition: form-data; name=\"privacy\"\r\n\r\nexcept\r\n--pfix\r\nContent-Disposition: form-data; name=\"privacy_ids\"\r\n\r\n[2001,2002]\r\n--pfix--\r\n");
+        let att = super::super::attachment::parse(&raw, "multipart/form-data; boundary=pfix").unwrap();
+        let (mbody, _) = multipart_post(att).unwrap();
+        assert_eq!(mbody["privacy_ids"], json!([2001, 2002]));
+        let (_, mp, _, mex) = validate_post_request(&mbody).unwrap();
+        assert_eq!(mp, PostPrivacy::Except);
+        assert_eq!(mex.privacy_ids, vec![2001, 2002]);
+
+        // Vietnamese ASCII folding (including NFD-decomposed combining marks)
+        assert_eq!(fold_vi_ascii("Đường Nguyễn Huệ, TP. Hồ Chí Minh"), "duong nguyen hue, tp. ho chi minh");
+        assert_eq!(fold_vi_ascii("Quán Cà Phê Ăn Sáng"), "quan ca phe an sang");
+        assert_eq!(fold_vi_ascii("ỲÝỶỸỴ ƯỪỨỬỮỰ ƠỜỚỞỠỢ"), "yyyyy uuuuuu oooooo");
+        assert_eq!(
+            fold_vi_ascii("Đu\u{031B}o\u{031B}\u{0300}ng Nguye\u{0302}\u{0303}n Hue\u{0323}\u{0302}"),
+            "duong nguyen hue"
+        );
     }
 
     #[test]

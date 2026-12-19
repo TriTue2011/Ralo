@@ -308,6 +308,8 @@ fn extract_message_text(content: &Value) -> Option<String> {
     None
 }
 
+/// Mô hình dừng vì hết `max_tokens` (finish_reason=length) ⇒ lỗi `phan_hoi_bi_cat`, không bao giờ gửi câu cụt
+/// (19/12 thật: tự trả lời dừng giữa chữ «**Thi»). Người dùng tăng «Giới hạn token» của nguồn AI, như LLM trên HA.
 pub async fn chat_with_tools(
     base_url: &str,
     api_key: Option<&str>,
@@ -328,9 +330,11 @@ pub async fn chat_with_tools(
         "model": model,
         "messages": messages,
         "temperature": 0.2_f64,
-        "max_tokens": max_tokens.clamp(1_u32, MAX_TOKENS_CAP),
         "stream": false
     });
+    if max_tokens > 0 {
+        payload["max_tokens"] = json!(max_tokens.min(MAX_TOKENS_CAP));
+    }
     if !tools.is_empty()
         && let Some(obj) = payload.as_object_mut()
     {
@@ -419,6 +423,16 @@ pub async fn chat_with_tools(
         ));
     };
 
+    if parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        == Some("length")
+    {
+        return Err(AiCallError::at("chat", "phan_hoi_bi_cat", true, Some(code), Some(latency_ms)));
+    }
     let raw_assistant_content = msg.get("content").cloned().unwrap_or(Value::Null);
     let text = extract_message_text(&raw_assistant_content);
 

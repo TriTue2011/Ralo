@@ -4677,6 +4677,14 @@ mod assistant_tool_calls_message_tests {
     use super::*;
 
     #[test]
+    fn the_mau_co_khoang_trang_khong_lot_ra_zalo() {
+        // 19/12 thật: «{ cam }**Kinh Bắc Smarthome…**{/cam}» lọt nguyên văn «{/cam}» ra tin Zalo.
+        let (msg, styles) = render_reply_for_send("{ cam }**Kinh Bắc Smarthome**{/cam} và {cam }20°C{/ cam}").unwrap();
+        assert!(!msg.contains('{') && !msg.contains('}'), "còn thẻ thô: {msg}");
+        assert!(styles.unwrap().to_string().contains("c_f27806"));
+    }
+
+    #[test]
     fn reply_markup_becomes_zalo_styles() {
         let (msg, styles) = render_reply_for_send("**Hà Nội:** {cam}20°C{/cam}, *se lạnh*, __mang áo__").unwrap();
         assert_eq!(msg, "Hà Nội: 20°C, se lạnh, mang áo");

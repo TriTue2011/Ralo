@@ -67,6 +67,12 @@
     chua_ho_tro_giai_ma_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ giải mã QR đăng nhập máy tính.",
     chua_ho_tro_xac_nhan_qr_dang_nhap: "Máy chủ hiện chưa hỗ trợ xác nhận QR đăng nhập máy tính.",
     chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap: "Đã nhận mã QR đăng nhập (/qr/l?tk=), nhưng máy chủ chưa có lệnh tra cứu thông tin thiết bị đăng nhập.",
+    privacy_ids_trong: "Vui lòng chọn ít nhất 1 bạn bè cho quyền xem này.",
+    privacy_ids_qua_100: "Chỉ được chọn tối đa 100 bạn bè.",
+    privacy_ids_khong_hop_le: "Danh sách bạn bè quyền xem không hợp lệ.",
+    privacy_ids_khong_ap_dung: "Quyền xem này không dùng danh sách bạn bè riêng.",
+    toa_do_khong_hop_le: "Toạ độ vị trí không hợp lệ.",
+    tham_so_dia_diem_khong_hop_le: "Tham số tìm địa điểm không hợp lệ.",
   });
   const BARE_CODE_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
   const HAS_VI_ACCENT_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/;

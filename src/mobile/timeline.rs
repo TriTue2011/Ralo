@@ -60,6 +60,11 @@ pub const SUBCMD_MUSIC_SEARCH: i8 = 0;
 // tham-khao/apk-26-11-02/java-dex/sources/defpackage/g1v.java:8022-8056
 pub const CMD_MUSIC_INFO: i16 = 1876;
 pub const SUBCMD_MUSIC_INFO: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/kmb.java:68-83, LocationPickerView.java:381-399
+pub const CMD_FEED_NEARBY_PLACES: i16 = 813;
+pub const SUBCMD_FEED_NEARBY_PLACES: i8 = 0;
+// tham-khao/apk-26-11-02/java-dex4/sources/com/zing/zalo/social/features/update_feed/post_feed/presentation/fpf/UpdateStatusView.java:961,986
+pub const MAX_PRIVACY_IDS: usize = 100;
 
 pub const DEFAULT_TIMELINE_RECORD: i32 = 20;
 pub const FEED_SOURCE_TIMELINE: i16 = 101;
@@ -76,6 +81,8 @@ pub enum PostPrivacy {
     Friends = 0,
     #[default]
     OnlyMe = 1,
+    Some = 2,
+    Except = 3,
 }
 
 impl PostPrivacy {
@@ -83,9 +90,15 @@ impl PostPrivacy {
         self as i16
     }
 
+    pub fn requires_list(self) -> bool {
+        matches!(self, Self::Some | Self::Except)
+    }
+
     pub fn from_str_or_default(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("friends" | "0" | "public") => Self::Friends,
+            Some("some" | "2") => Self::Some,
+            Some("except" | "3") => Self::Except,
             _ => Self::OnlyMe,
         }
     }
@@ -93,13 +106,12 @@ impl PostPrivacy {
     pub fn from_json_or_default(val: Option<&Value>) -> Self {
         match val {
             Some(Value::String(s)) => Self::from_str_or_default(Some(s)),
-            Some(Value::Number(n)) => {
-                if n.as_i64() == Some(0) {
-                    Self::Friends
-                } else {
-                    Self::OnlyMe
-                }
-            }
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(0) => Self::Friends,
+                Some(2) => Self::Some,
+                Some(3) => Self::Except,
+                _ => Self::OnlyMe,
+            },
             _ => Self::OnlyMe,
         }
     }
@@ -456,6 +468,8 @@ pub struct PostExtras {
     pub typofeed_id: i32,
     #[serde(default)]
     pub tags: Vec<i32>,
+    #[serde(default)]
+    pub privacy_ids: Vec<i32>,
     pub location: Option<PostLocation>,
     #[serde(default)]
     pub checkin: bool,
@@ -481,6 +495,23 @@ pub struct PostLocation {
     pub name: String,
 }
 
+pub fn validate_privacy(privacy: PostPrivacy, privacy_ids: &[i32]) -> Result<(), MobileError> {
+    if privacy.requires_list() {
+        if privacy_ids.is_empty() {
+            return Err(MobileError::InvalidArgument("privacy_ids_trong".into()));
+        }
+        if privacy_ids.len() > MAX_PRIVACY_IDS {
+            return Err(MobileError::InvalidArgument("privacy_ids_qua_100".into()));
+        }
+        if privacy_ids.iter().any(|id| *id <= 0) {
+            return Err(MobileError::InvalidArgument("privacy_ids_khong_hop_le".into()));
+        }
+    } else if !privacy_ids.is_empty() {
+        return Err(MobileError::InvalidArgument("privacy_ids_khong_ap_dung".into()));
+    }
+    Ok(())
+}
+
 impl PostExtras {
     pub fn validate(&self) -> Result<(), MobileError> {
         if self.typofeed_id < 0 {
@@ -496,6 +527,12 @@ impl PostExtras {
         }
         if self.tags.len() > 255 || self.tags.iter().any(|id| *id <= 0) {
             return Err(MobileError::InvalidArgument("tags_khong_hop_le".into()));
+        }
+        if self.privacy_ids.len() > MAX_PRIVACY_IDS {
+            return Err(MobileError::InvalidArgument("privacy_ids_qua_100".into()));
+        }
+        if self.privacy_ids.iter().any(|id| *id <= 0) {
+            return Err(MobileError::InvalidArgument("privacy_ids_khong_hop_le".into()));
         }
         if let Some(l) = &self.location {
             if !l.longitude.is_finite() || !l.latitude.is_finite()
@@ -517,6 +554,22 @@ impl PostExtras {
         if wide { out.extend_from_slice(&(name.len() as i32).to_le_bytes()); }
         else { out.extend_from_slice(&(name.len() as i16).to_le_bytes()); }
         out.extend_from_slice(name.as_bytes());
+    }
+
+    /// Wire layout (APK 26.11.02 j620.java:216-255):
+    /// - wide=false (1233/4 text/sticker/link, j620.r): privacy i16 LE, count i16 LE, uids i32 LE[]
+    /// - wide=true  (1796/1, 1245/11, 1606/3, j620.q): privacy i32 LE, count i32 LE, uids i32 LE[]
+    fn append_privacy(&self, out: &mut Vec<u8>, privacy: PostPrivacy, wide: bool) {
+        if wide {
+            out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
+            out.extend_from_slice(&(self.privacy_ids.len() as i32).to_le_bytes());
+        } else {
+            out.extend_from_slice(&privacy.as_i16().to_le_bytes());
+            out.extend_from_slice(&(self.privacy_ids.len() as i16).to_le_bytes());
+        }
+        for id in &self.privacy_ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
     }
 }
 
@@ -557,6 +610,7 @@ pub fn build_create_text_post_with_extras(
     timestamp_ms: i64, device_type: i32, extras: &PostExtras,
 ) -> Result<Vec<u8>, MobileError> {
     extras.validate()?;
+    validate_privacy(privacy, &extras.privacy_ids)?;
     if extras.sticker_id > 0 && (typofeed.is_some() || extras.typofeed_id > 0) {
         return Err(MobileError::InvalidArgument("chua_ho_tro:sticker.typofeed".into()));
     }
@@ -594,8 +648,7 @@ pub fn build_create_text_post_with_extras(
     out.push(extras.tags.len() as u8);
     for id in &extras.tags { out.extend_from_slice(&id.to_le_bytes()); }
     extras.append_location(&mut out, false);
-    out.extend_from_slice(&privacy.as_i16().to_le_bytes());
-    out.extend_from_slice(&0_i16.to_le_bytes()); // no custom friend list
+    extras.append_privacy(&mut out, privacy, false);
     out.push(0_u8); // addMutualTimeline
 
     out.extend_from_slice(&extras.typofeed_id.to_le_bytes());
@@ -637,6 +690,7 @@ pub fn build_create_photo_post_with_extras(
     timestamp_ms: i64, device_type: i32, extras: &PostExtras,
 ) -> Result<Vec<u8>, MobileError> {
     extras.validate()?;
+    validate_privacy(privacy, &extras.privacy_ids)?;
     if extras.checkin {
         return Err(MobileError::InvalidArgument("chua_ho_tro:photo.checkin".into()));
     }
@@ -674,8 +728,7 @@ pub fn build_create_photo_post_with_extras(
     for id in &extras.tags { out.extend_from_slice(&id.to_le_bytes()); }
     out.extend_from_slice(&device_type.to_le_bytes());
     extras.append_location(&mut out, true);
-    out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes()); // no custom friend list
+    extras.append_privacy(&mut out, privacy, true);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
     out.push(0_u8);
@@ -700,6 +753,7 @@ pub fn build_create_album_post_params(
     extras: &PostExtras,
 ) -> Result<Vec<u8>, MobileError> {
     extras.validate()?;
+    validate_privacy(privacy, &extras.privacy_ids)?;
     if extras.checkin {
         return Err(MobileError::InvalidArgument("chua_ho_tro:album.checkin".into()));
     }
@@ -743,8 +797,7 @@ pub fn build_create_album_post_params(
     }
     out.extend_from_slice(&timestamp_ms.to_le_bytes());
     extras.append_location(&mut out, true);
-    out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes());
+    extras.append_privacy(&mut out, privacy, true);
     for &(_, w, h) in photos {
         out.extend_from_slice(&w.to_le_bytes());
         out.extend_from_slice(&h.to_le_bytes());
@@ -867,6 +920,7 @@ pub fn build_create_video_post_params(
     extras: &PostExtras,
 ) -> Result<Vec<u8>, MobileError> {
     extras.validate()?;
+    validate_privacy(privacy, &extras.privacy_ids)?;
     if extras.checkin {
         return Err(MobileError::InvalidArgument("chua_ho_tro:video.checkin".into()));
     }
@@ -926,8 +980,7 @@ pub fn build_create_video_post_params(
     }
     out.extend_from_slice(&timestamp_ms.to_le_bytes());
     extras.append_location(&mut out, true);
-    out.extend_from_slice(&(privacy.as_i16() as i32).to_le_bytes());
-    out.extend_from_slice(&0_i32.to_le_bytes());
+    extras.append_privacy(&mut out, privacy, true);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
     out.push(0_u8); // addMutualTimeline
@@ -951,6 +1004,36 @@ pub fn build_notification_ack_params(ids: &[i64]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Wire layout (APK 26.11.02 kmb.java:68-83, LocationPickerView.java:381-399):
+/// 25 bytes LE: lon f64, lat f64, page i32 (1-indexed), limit i32 (1..=50), src_type u8.
+pub fn build_nearby_places_params(
+    longitude: f64,
+    latitude: f64,
+    page: i32,
+    limit: i32,
+    src_type: u8,
+) -> Result<Vec<u8>, MobileError> {
+    if !longitude.is_finite()
+        || !latitude.is_finite()
+        || !(-180.0..=180.0).contains(&longitude)
+        || !(-90.0..=90.0).contains(&latitude)
+    {
+        return Err(MobileError::InvalidArgument("toa_do_khong_hop_le".into()));
+    }
+    if page < 1 || !(1..=50).contains(&limit) {
+        return Err(MobileError::InvalidArgument(
+            "tham_so_dia_diem_khong_hop_le".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(25);
+    out.extend_from_slice(&longitude.to_le_bytes());
+    out.extend_from_slice(&latitude.to_le_bytes());
+    out.extend_from_slice(&page.to_le_bytes());
+    out.extend_from_slice(&limit.to_le_bytes());
+    out.push(src_type);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,6 +2218,137 @@ pub fn parse_feed_reactions_config(raw: &Value) -> Option<FeedReactionsConfig> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelinePlace {
+    pub name: String,
+    pub address: String,
+    pub lat: f64,
+    pub lng: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<i32>,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearbyPlacesResult {
+    pub places: Vec<TimelinePlace>,
+    pub src_type: u8,
+    pub has_more: bool,
+}
+
+fn clean_place_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !('\u{E000}'..='\u{F8FF}').contains(c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn parse_place_item(raw: &Value, is_current: bool) -> Option<TimelinePlace> {
+    let obj = raw.as_object()?;
+    let loc = obj.get("location").and_then(Value::as_object);
+    let lng = val_f64(loc.and_then(|l| l.get("lon")))
+        .or_else(|| val_f64(loc.and_then(|l| l.get("lng"))))?;
+    let lat = val_f64(loc.and_then(|l| l.get("lat")))?;
+    if !lng.is_finite()
+        || !lat.is_finite()
+        || !(-180.0..=180.0).contains(&lng)
+        || !(-90.0..=90.0).contains(&lat)
+    {
+        return None;
+    }
+    let title = clean_place_text(&val_str(obj.get("title")));
+    let address = clean_place_text(&val_str(obj.get("address")));
+    let name = if !title.is_empty() {
+        title
+    } else {
+        address.clone()
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let place_id = Some(val_str(obj.get("placeId")))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let src_id = Some(val_str(obj.get("srcId")))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let distance = obj.get("distance").and_then(|v| match v {
+        Value::Number(_) => {
+            let n = val_i64(Some(v));
+            (n >= 0 && n <= i32::MAX as i64).then_some(n as i32)
+        }
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n >= 0 && n <= i32::MAX as i64)
+            .map(|n| n as i32),
+        _ => None,
+    });
+    Some(TimelinePlace {
+        name,
+        address,
+        lat,
+        lng,
+        place_id,
+        src_id,
+        distance,
+        is_current,
+    })
+}
+
+/// tham-khao/apk-26-11-02/java-dex4/sources/defpackage/k8b.java:668-715, rse.java:5-38, wpy.java:258-288
+pub fn parse_nearby_places_response(data: &Value, limit: i32) -> NearbyPlacesResult {
+    let d = data.get("data").filter(|v| v.is_object()).unwrap_or(data);
+    let src_type = val_i64(d.get("srcType")).clamp(0, 255) as u8;
+    let mut places = Vec::new();
+    let mut seen_src_ids: HashSet<String> = HashSet::new();
+    let mut seen_fallback: HashSet<(String, u64, u64)> = HashSet::new();
+
+    let mut push_unique = |place: TimelinePlace| {
+        if let Some(ref sid) = place.src_id {
+            if !seen_src_ids.insert(sid.clone()) {
+                return;
+            }
+        } else {
+            let key = (
+                place.name.to_lowercase(),
+                (place.lat * 100_000.0).round() as i64 as u64,
+                (place.lng * 100_000.0).round() as i64 as u64,
+            );
+            if !seen_fallback.insert(key) {
+                return;
+            }
+        }
+        places.push(place);
+    };
+
+    if let Some(current) = d.get("current_location").and_then(|v| parse_place_item(v, true)) {
+        push_unique(current);
+    }
+
+    let entries = d.get("entries").and_then(Value::as_array);
+    let entries_len = entries.map_or(0, Vec::len);
+    if let Some(arr) = entries {
+        for item in arr {
+            if let Some(place) = parse_place_item(item, false) {
+                push_unique(place);
+            }
+        }
+    }
+
+    NearbyPlacesResult {
+        places,
+        src_type,
+        has_more: entries_len >= limit.max(1) as usize,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2874,5 +3088,218 @@ mod tests {
         assert_eq!(cfg_at.items.len(), 2);
         assert_eq!(cfg_at.items[0].id, 1);
         assert_eq!(cfg_at.items[1].id, 2);
+    }
+
+    #[test]
+    fn privacy_some_and_except_wire_bytes_all_four_builders() {
+        for (privacy, code) in [(PostPrivacy::Some, 2_i16), (PostPrivacy::Except, 3_i16)] {
+            let extras = PostExtras {
+                privacy_ids: vec![2001, 2002],
+                ..Default::default()
+            };
+
+            // 1233/4 text: header(9) + sticker(4) + dev(4) + ts(8) + text_len(4) + "x"(1) + tags_cnt(1) + lon(8) + lat(8) + loc_len(2) = 49
+            let text_bytes =
+                build_create_text_post_with_extras("x", privacy, None, 1_i64, 4_i32, &extras)
+                    .unwrap();
+            assert_eq!(&text_bytes[49..51], &code.to_le_bytes());
+            assert_eq!(&text_bytes[51..53], &2_i16.to_le_bytes());
+            assert_eq!(&text_bytes[53..57], &2001_i32.to_le_bytes());
+            assert_eq!(&text_bytes[57..61], &2002_i32.to_le_bytes());
+
+            // 1796/1 photo: header(9) + photo_id(8) + ts(8) + cap_len(4) + ""(0) + tags_cnt(4) + dev(4) + lon(8) + lat(8) + loc_len(4) = 57
+            let photo_bytes = build_create_photo_post_with_extras(
+                9_i64, "", privacy, 10_i32, 20_i32, 1_i64, 4_i32, &extras,
+            )
+            .unwrap();
+            assert_eq!(&photo_bytes[57..61], &(code as i32).to_le_bytes());
+            assert_eq!(&photo_bytes[61..65], &2_i32.to_le_bytes());
+            assert_eq!(&photo_bytes[65..69], &2001_i32.to_le_bytes());
+            assert_eq!(&photo_bytes[69..73], &2002_i32.to_le_bytes());
+
+            // 1245/11 album: count(4) + 2*pid(16) + dev(4) + cap_len(4) + ""(0) + tags_cnt(4) + ts(8) + lon(8) + lat(8) + loc_len(4) = 60
+            let album_bytes = build_create_album_post_params(
+                &[(101_i64, 800_i32, 600_i32), (102_i64, 800_i32, 600_i32)],
+                "",
+                privacy,
+                1_i64,
+                4_i32,
+                &extras,
+            )
+            .unwrap();
+            assert_eq!(&album_bytes[60..64], &(code as i32).to_le_bytes());
+            assert_eq!(&album_bytes[64..68], &2_i32.to_le_bytes());
+            assert_eq!(&album_bytes[68..72], &2001_i32.to_le_bytes());
+            assert_eq!(&album_bytes[72..76], &2002_i32.to_le_bytes());
+
+            // 1606/3 video: type(1) + ver(4) + const1(4) + vid_len(4) + "v1"(2) + cap_len(4) + ""(0) + tags_cnt(4) + ts(8) + lon(8) + lat(8) + loc_len(4) = 51
+            let video_bytes = build_create_video_post_params(
+                "v1", "", privacy, 720_i32, 1280_i32, 1_i64, &extras,
+            )
+            .unwrap();
+            assert_eq!(&video_bytes[51..55], &(code as i32).to_le_bytes());
+            assert_eq!(&video_bytes[55..59], &2_i32.to_le_bytes());
+            assert_eq!(&video_bytes[59..63], &2001_i32.to_le_bytes());
+            assert_eq!(&video_bytes[63..67], &2002_i32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn privacy_validation_rejects_invalid_lists() {
+        assert!(validate_privacy(PostPrivacy::Friends, &[]).is_ok());
+        assert!(validate_privacy(PostPrivacy::OnlyMe, &[]).is_ok());
+        assert!(validate_privacy(PostPrivacy::Some, &[2001]).is_ok());
+        assert!(validate_privacy(PostPrivacy::Except, &[2001, 2002]).is_ok());
+
+        for p in [PostPrivacy::Some, PostPrivacy::Except] {
+            assert!(validate_privacy(p, &[]).is_err());
+            let too_many: Vec<i32> = (1_i32..=101_i32).collect();
+            assert!(validate_privacy(p, &too_many).is_err());
+            assert!(validate_privacy(p, &[2001, 0]).is_err());
+            assert!(validate_privacy(p, &[-1]).is_err());
+        }
+
+        for p in [PostPrivacy::OnlyMe, PostPrivacy::Friends] {
+            assert!(validate_privacy(p, &[2001]).is_err());
+        }
+
+        let too_many_extras = PostExtras {
+            privacy_ids: (1_i32..=101_i32).collect(),
+            ..Default::default()
+        };
+        assert!(too_many_extras.validate().is_err());
+        let bad_id_extras = PostExtras {
+            privacy_ids: vec![2001, -3],
+            ..Default::default()
+        };
+        assert!(bad_id_extras.validate().is_err());
+    }
+
+    #[test]
+    fn nearby_places_813_exact_25_bytes_and_validation() {
+        let bytes = build_nearby_places_params(106.7009_f64, 10.7769_f64, 2_i32, 30_i32, 1_u8)
+            .unwrap();
+        assert_eq!(bytes.len(), 25);
+        assert_eq!(&bytes[0..8], &106.7009_f64.to_le_bytes());
+        assert_eq!(&bytes[8..16], &10.7769_f64.to_le_bytes());
+        assert_eq!(&bytes[16..20], &2_i32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &30_i32.to_le_bytes());
+        assert_eq!(bytes[24], 1_u8);
+
+        assert!(build_nearby_places_params(f64::NAN, 10.0, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(106.0, f64::INFINITY, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(180.1, 10.0, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(-180.1, 10.0, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(106.0, 90.1, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(106.0, -90.1, 1, 20, 0).is_err());
+        assert!(build_nearby_places_params(106.0, 10.0, 0, 20, 0).is_err());
+        assert!(build_nearby_places_params(106.0, 10.0, 1, 0, 0).is_err());
+        assert!(build_nearby_places_params(106.0, 10.0, 1, 51, 0).is_err());
+    }
+
+    #[test]
+    fn parse_nearby_places_handles_current_dedup_pua_and_has_more() {
+        let mut entries = vec![
+            // Duplicate of current_location by srcId (must be skipped)
+            json!({
+                "title": "Quán Cà Phê Hiện Tại",
+                "address": "1 Đường A",
+                "placeId": "pl_1",
+                "srcId": "src_cur",
+                "distance": 10,
+                "location": {"lat": 10.7769, "lon": 106.7009}
+            }),
+            // Uses lng fallback + PUA glyph + empty title falls back to address
+            json!({
+                "title": "\u{E001}   \u{F8FF}",
+                "address": "  \u{E002}2 Đường B  ",
+                "placeId": " ",
+                "srcId": "",
+                "distance": "120",
+                "location": {"lat": 10.777, "lng": 106.701}
+            }),
+            // Duplicate fallback entry by normalized name + coords
+            json!({
+                "title": "2 Đường B",
+                "address": "2 Đường B",
+                "distance": -5,
+                "location": {"lat": 10.777001, "lon": 106.701001}
+            }),
+            // Invalid coordinates (skipped)
+            json!({
+                "title": "Bad",
+                "address": "Bad",
+                "location": {"lat": 95.0, "lon": 106.7}
+            }),
+        ];
+        while entries.len() < 20 {
+            let idx = entries.len();
+            entries.push(json!({
+                "title": format!("Địa điểm {idx}"),
+                "address": format!("Địa chỉ {idx}"),
+                "srcId": format!("src_{idx}"),
+                "distance": idx as i32 * 10,
+                "location": {"lat": 10.77 + (idx as f64) * 0.001, "lon": 106.70}
+            }));
+        }
+        let parsed = parse_nearby_places_response(
+            &json!({
+                "data": {
+                    "srcType": 3,
+                    "current_location": {
+                        "title": "\u{E100}Quán Cà Phê Hiện Tại\u{E101}",
+                        "address": " 1 Đường A ",
+                        "placeId": "pl_1",
+                        "srcId": "src_cur",
+                        "distance": null,
+                        "location": {"lat": 10.7769, "lon": 106.7009}
+                    },
+                    "entries": entries
+                }
+            }),
+            20_i32,
+        );
+        assert_eq!(parsed.src_type, 3_u8);
+        assert!(parsed.has_more);
+        assert!(parsed.places[0].is_current);
+        assert_eq!(parsed.places[0].name, "Quán Cà Phê Hiện Tại");
+        assert_eq!(parsed.places[0].address, "1 Đường A");
+        assert_eq!(parsed.places[0].place_id.as_deref(), Some("pl_1"));
+        assert_eq!(parsed.places[0].src_id.as_deref(), Some("src_cur"));
+        assert_eq!(parsed.places[0].distance, None);
+        assert!(!parsed.places[1].is_current);
+        assert_eq!(parsed.places[1].name, "2 Đường B");
+        assert_eq!(parsed.places[1].place_id, None);
+        assert_eq!(parsed.places[1].src_id, None);
+        assert_eq!(parsed.places[1].distance, Some(120_i32));
+        // 1 current + (20 - 3 skipped/dup) = 18 unique places
+        assert_eq!(parsed.places.len(), 18);
+
+        while entries.len() < 25 {
+            let idx = entries.len();
+            entries.push(json!({
+                "title": format!("Địa điểm {idx}"),
+                "address": format!("Địa chỉ {idx}"),
+                "srcId": format!("src_{idx}"),
+                "distance": idx as i32 * 10,
+                "location": {"lat": 10.77 + (idx as f64) * 0.001, "lon": 106.70}
+            }));
+        }
+        let under_limit = parse_nearby_places_response(
+            &json!({
+                "data": {
+                    "srcType": 3,
+                    "entries": entries
+                }
+            }),
+            30_i32,
+        );
+        assert!(!under_limit.has_more);
+        assert_eq!(under_limit.places.len(), 23);
+
+        let small = parse_nearby_places_response(&json!({"entries": [], "srcType": 999}), 20_i32);
+        assert_eq!(small.src_type, 255_u8);
+        assert!(!small.has_more);
+        assert!(small.places.is_empty());
     }
 }

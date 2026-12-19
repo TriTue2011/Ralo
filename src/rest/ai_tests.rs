@@ -3231,3 +3231,54 @@ async fn multiple_ollama_ha_sources_provider_normalization_draft_probe_and_legac
     assert_eq!(b_clear_gem["base_url"], DEFAULT_GEMINI_BASE_URL);
     assert_eq!(b_clear_gem["has_key"], false);
 }
+
+/// 19/12 thật: (1) Viettel trả nhiều model (OCR, embedding…), ô model trống ⇒ trước đây thử model đầu danh sách
+/// (PaddleOCR) ⇒ «phan_hoi_rong» khó hiểu; nay báo chua_chon_model kèm danh sách. (2) Câu trả lời cụt vì hết
+/// max_tokens (finish_reason=length) ⇒ báo lỗi phan_hoi_bi_cat, không bao giờ trả câu cụt.
+#[tokio::test]
+async fn nhieu_model_phai_chon_va_cau_cut_bao_loi_khong_gui() {
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cap = captured.clone();
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .route("/models", get(|| async { Json(json!({"data": [{"id": "ocr-1"}, {"id": "chat-1"}]})) }))
+            .route(
+                "/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        let mt = body.get("max_tokens").and_then(Value::as_u64);
+                        cap.lock().unwrap().push(body);
+                        if mt.is_some_and(|m| m < 4096) {
+                            Json(json!({"choices": [{"message": {"content": "- **Thi"}, "finish_reason": "length"}]}))
+                        } else {
+                            Json(json!({"choices": [{"message": {"content": "Đủ cả danh sách"}, "finish_reason": "stop"}]}))
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let root = Fixture::new();
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (_, _, r) = send(&app, "POST", "/api/ai/test", &cookie,
+        json!({"type": "openai", "base_url": format!("http://{}", fake.addr), "confirm": "mat-khau-gia-de-thu"}).to_string()).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error_code"], "chua_chon_model", "{r}");
+    assert_eq!(r["models"], json!(["ocr-1", "chat-1"]));
+    assert!(captured.lock().unwrap().is_empty(), "không được tự thử model đầu danh sách");
+
+    let (_, _, r) = send(&app, "POST", "/api/ai/test", &cookie,
+        json!({"type": "openai", "base_url": format!("http://{}", fake.addr), "model": "chat-1", "max_tokens": 512,
+               "confirm": "mat-khau-gia-de-thu"}).to_string()).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error_code"], "phan_hoi_bi_cat", "câu cụt phải báo lỗi, không coi là thành công: {r}");
+    assert_eq!(captured.lock().unwrap().len(), 1, "không tự gọi thêm bước");
+    let (_, _, r) = send(&app, "POST", "/api/ai/test", &cookie,
+        json!({"type": "openai", "base_url": format!("http://{}", fake.addr), "model": "chat-1", "max_tokens": 0,
+               "confirm": "mat-khau-gia-de-thu"}).to_string()).await;
+    assert_eq!(r["ok"], true, "không giới hạn (như LLM trên HA) thì trả lời đủ: {r}");
+    assert!(captured.lock().unwrap()[1].get("max_tokens").is_none(), "0 = không gửi max_tokens");
+}

@@ -5121,8 +5121,8 @@ html .tn-toolbar.tl-compose-bar { flex-direction: row; flex-wrap: nowrap; align-
 /* Đầu màn đăng bài như app: ← | «🔒 Mình tôi ▾ / Chỉ mình bạn được xem» | Aa | Đăng. */
 .tn-priv-btn { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; border: 0; background: transparent; color: var(--tn-text); font: inherit; text-align: left; padding: 4px 6px; border-radius: 8px; cursor: pointer; }
 .tn-priv-btn:hover { background: var(--tn-btn2); }
-.tn-priv-title { display: inline-flex; align-items: center; gap: 6px; font-size: 17px; }
-.tn-priv-title strong { font-weight: 500; }
+.tn-priv-title { display: inline-flex; align-items: center; gap: 6px; font-size: 17px; max-width: 100%; }
+.tn-priv-title strong { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tn-priv-title .tn-ic { width: 18px; height: 18px; stroke-width: 2; }
 .tn-priv-title .tn-caret { width: 16px; height: 16px; }
 .tn-priv-sub { font-size: 13px; color: var(--tn-sub); }
@@ -5149,6 +5149,40 @@ html .tn-toolbar.tl-compose-bar { flex-direction: row; flex-wrap: nowrap; align-
 .tn-priv-txt strong { font-size: 16px; font-weight: 400; }
 .tn-priv-txt small { font-size: 14px; color: var(--tn-sub); }
 .tn-priv-go { font-size: 24px; color: var(--tn-sub); }
+.tn-priv-picker { display: flex; flex-direction: column; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-priv-picker-head { display: flex; align-items: center; gap: 4px; padding: 0 8px; box-sizing: border-box; }
+.tn-priv-picker-head .tn-back { flex: 0 0 44px; }
+.tn-priv-picker-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
+.tn-priv-picker-head .tn-priv-done { position: static; flex: 0 0 auto; }
+.tn-priv-picker-body { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-priv-search { width: 100%; min-width: 0; max-width: 100%; height: 38px; padding: 0 12px; border: 1px solid var(--tn-line); border-radius: 8px; background: var(--tn-gap); color: var(--tn-text); font: inherit; font-size: 14px; box-sizing: border-box; }
+.tn-priv-count { margin: 0; font-size: 13px; color: var(--tn-sub); }
+.tn-priv-err { margin: 0; font-size: 13px; color: var(--danger, #c62828); overflow-wrap: anywhere; }
+.tn-priv-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; min-width: 0; min-height: 0; flex: 0 1 auto; max-width: 100%; box-sizing: border-box; }
+.tn-priv-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; background: var(--tn-gap); color: var(--tn-text); font-size: 14px; cursor: pointer; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-priv-item:hover { background: var(--tn-btn2); }
+.tn-priv-item input[type="checkbox"] { flex: 0 0 auto; margin: 0; }
+.tn-priv-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tn-priv-group-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; border: 1px solid var(--tn-line); border-radius: 8px; background: var(--tn-card); color: var(--tn-text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-priv-group-item:hover { background: var(--tn-btn2); }
+.tn-priv-group-meta { flex: 0 0 auto; font-size: 12px; color: var(--tn-sub); white-space: nowrap; }
+.tn-priv-manual-row { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-priv-manual-row input { flex: 1; min-width: 0; max-width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--tn-line); border-radius: 8px; background: var(--tn-card); color: var(--tn-text); font: inherit; font-size: 14px; box-sizing: border-box; }
+.tn-loc-panel { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-loc-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; min-width: 0; min-height: 0; flex: 0 1 auto; max-width: 100%; box-sizing: border-box; }
+.tn-loc-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; background: var(--tn-card); color: var(--tn-text); font: inherit; text-align: left; cursor: pointer; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tn-loc-item:hover { background: var(--tn-btn2); }
+.tn-loc-item-name { width: 100%; min-width: 0; font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tn-loc-item-addr { width: 100%; min-width: 0; font-size: 12px; color: var(--tn-sub); overflow-wrap: anywhere; }
+.tn-loc-item-dist { color: var(--tn-sub); white-space: nowrap; }
+.tn-loc-status, .tn-loc-err { margin: 0; padding: 2px 0; font-size: 13px; background: transparent; border: 0; color: var(--tn-sub); user-select: none; -webkit-user-select: none; overflow-wrap: anywhere; }
+.tn-loc-err { color: var(--danger, #c62828); }
+.tn-loc-retry { display: inline-flex; align-items: center; margin-left: 6px; padding: 2px 8px; border: 1px solid var(--tn-line); border-radius: 999px; background: var(--tn-card); color: var(--tn-text); font: inherit; font-size: 12px; cursor: pointer; }
+@media (max-width: 400px) {
+  .tn-priv-sub-row { padding-left: 44px; }
+  .tn-priv-row { padding: 8px 12px; gap: 10px; }
+  .tn-loc-item { padding: 8px; }
+}
 
 /* Màn xem ảnh như app: nền đen, ảnh giữa, dải ảnh vuốt theo ngón tay, chấm vị trí, chú thích + Thích/bình luận. */
 html .tn-media-viewer { position: fixed; inset: 0; z-index: 150; display: flex; flex-direction: column; padding: 0; background: #000; color: #fff; }

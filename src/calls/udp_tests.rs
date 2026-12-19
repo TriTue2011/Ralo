@@ -2837,6 +2837,92 @@ fn twcc_feedback_drives_bwe_and_suspends_video_on_severe_loss() {
     media.stop(call_id).unwrap();
 }
 
+#[test]
+fn twcc_transient_loss_with_rr_zero_and_nack_does_not_oscillate_bwe() {
+    let relay = fake();
+    let info = info(&relay, None);
+    let mut cfg = config();
+    cfg.dead_media = Duration::from_secs(30);
+    let media = UdpMedia::new(cfg);
+    let (tx, _events) = mpsc::unbounded_channel();
+    let call_id = 4150u32;
+    media.start(call_id, &info, CallRole::Caller, options(false, false), tx).unwrap();
+    media.send_init(call_id).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [7; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    let mut crypto = Srtp::new(info.srtp_key.as_ref().unwrap()).unwrap();
+    let (audio_pkt, _) = next(&relay, |p| p[0] == 3);
+    let audio_rtp = crypto.unprotect(&audio_pkt[5..]).unwrap();
+    let tw_seq = twcc::sequence(&audio_rtp).expect("audio RTP must carry TWCC seq");
+
+    let push_rr = |pkt: &mut Vec<u8>| {
+        let lsr = bwe::current_ntp_mid().wrapping_sub(3277u32);
+        pkt.extend([0x81u8, 201u8, 0u8, 7u8]);
+        pkt.extend(0x22222222u32.to_be_bytes());
+        pkt.extend(0x11111111u32.to_be_bytes());
+        pkt.push(0u8);
+        pkt.extend([0u8, 0u8, 0u8]);
+        pkt.extend(10u32.to_be_bytes());
+        pkt.extend(500u32.to_be_bytes());
+        pkt.extend(lsr.to_be_bytes());
+        pkt.extend(0u32.to_be_bytes());
+    };
+    let push_nack = |pkt: &mut Vec<u8>, pid: u16| {
+        pkt.extend([0x81u8, 205u8, 0u8, 3u8]);
+        pkt.extend(0x22222222u32.to_be_bytes());
+        pkt.extend(0x11111111u32.to_be_bytes());
+        pkt.extend(pid.to_be_bytes());
+        pkt.extend(0u16.to_be_bytes());
+    };
+
+    let mut next_seq = tw_seq.wrapping_add(1000u16);
+    let mut quarter_ms = 4000i64;
+    for step in 0u64..20u64 {
+        let include_loss = step % 5u64 == 2u64;
+        let missing_seq = next_seq.wrapping_add(3u16);
+        let mut rec = twcc::Recorder::default();
+        for j in 0u16..7u16 {
+            let seq = next_seq.wrapping_add(j);
+            quarter_ms += 28i64;
+            if include_loss && j == 3u16 {
+                continue;
+            }
+            rec.add(seq, quarter_ms);
+        }
+        next_seq = next_seq.wrapping_add(7u16);
+
+        let fbs = rec.build(0x22222222u32, 0x11111111u32);
+        assert_eq!(fbs.len(), 1usize);
+        let mut pkt = vec![15u8];
+        pkt.extend([7u8; 4]);
+        if step == 0u64 || include_loss {
+            push_rr(&mut pkt);
+        }
+        if include_loss {
+            push_nack(&mut pkt, missing_seq);
+        }
+        pkt.extend(&fbs[0]);
+        relay.send_to(&pkt, client).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    wait_until(|| {
+        let c = media.snapshot(call_id).unwrap().counters;
+        c["twcc_rx_fb"].as_u64().unwrap_or(0) >= 10
+            && c["video_rtcp_nack"].as_u64().unwrap_or(0) >= 3
+    });
+    let c = media.snapshot(call_id).unwrap().counters;
+    assert!(c["twcc_rx_fb"].as_u64().unwrap_or(0) >= 10);
+    assert_eq!(c["video_rtcp_loss"], 0);
+    assert!(c["video_rtcp_nack"].as_u64().unwrap_or(0) >= 3);
+    assert!(c["bwe_kbps"].as_u64().unwrap_or(0) >= 1200);
+    assert_eq!(c["video_suspended"], false);
+
+    media.stop(call_id).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_video_raw_receives_annexb_frames_without_waking_mjpeg_decoder() {
     let relay = fake();

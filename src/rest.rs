@@ -333,6 +333,7 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
         .route("/api/timeline/music/search", get(timeline_api::music_search))
         .route("/api/timeline/music/{song_id}", get(timeline_api::music_info))
         .route("/api/timeline/friends", get(timeline_api::friends))
+        .route("/api/timeline/places", get(timeline_api::places))
         .route("/api/group/{id}/polls", get(group_polls::polls))
         .route("/api/group/{id}/poll_non_voters",
             get(group_polls::non_voters).post(group_polls::non_voters))

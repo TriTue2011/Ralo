@@ -122,11 +122,32 @@ function makeInitialState() {
     composeExpanded: false,
     composePreview: "",
     composePrivacy: "only_me",
+    composePrivacyIds: [],
+    composePrivSource: "",
     composePrivOpen: false,
+    composePrivPickerOpen: false,
+    composePrivMode: "",
+    composePrivDraft: [],
+    composePrivQuery: "",
+    composePrivManualUid: "",
+    composePrivErr: "",
+    contactsFriends: [],
+    contactsGroups: [],
+    contactsLoaded: false,
+    contactsLoading: false,
+    contactsErr: "",
+    selectedPrivGroup: null,
+    privGroupMembers: [],
+    privGroupLoading: false,
+    privGroupErr: "",
     composeLocation: null,
     composeLocOpen: false,
-    composeLocDraft: {},
+    composeLocQuery: "",
+    composeLocPlaces: [],
+    composeLocLoading: false,
     composeLocErr: "",
+    composeLocCoords: null,
+    composeLocDenied: false,
     typoPresets: [],
     composePreset: "",
     composeBgOpen: false,
@@ -186,6 +207,8 @@ var state = makeInitialState();
 var stateGen = 0;
 var feedSeq = 0;
 var modalGen = 0;
+var privGroupSeq = 0;
+var locReqSeq = 0;
 var qrPollTimer = null;
 var qrCountdownTimer = null;
 var qrPollInFlight = false;
@@ -664,6 +687,8 @@ function postPrivacyLabel(post) {
   var p = post.privacy;
   if (p === "only_me" || p === 1 || p === "1") return "Chỉ mình tôi";
   if (p === "friends" || p === 0 || p === "0") return "Bạn bè";
+  if (p === "some" || p === 2 || p === "2") return "Một số bạn bè";
+  if (p === "except" || p === 3 || p === "3") return "Bạn bè ngoại trừ";
   return "";
 }
 
@@ -1426,7 +1451,389 @@ function clearMediaConflicts(keep) {
   }
 }
 
+function songPayload(song) {
+  return song && song.id ? { id: String(song.id), enable_lyric: Boolean(song.enable_lyric) } : null;
+}
+
+function foldViText(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .toLowerCase();
+}
+
+function stripMemVersion(raw) {
+  var s = raw != null ? String(raw).trim() : "";
+  if (!s) return "";
+  return s.replace(/_[0-9]+$/, "");
+}
+
+function normalizePrivacyIds(rawList) {
+  var seen = {};
+  var out = [];
+  var arr = Array.isArray(rawList) ? rawList : [];
+  for (var i = 0; i < arr.length; i++) {
+    var item = arr[i];
+    var s = (item && typeof item === "object") ? item.uid : item;
+    s = s != null ? String(s).trim() : "";
+    if (!s || seen[s]) continue;
+    seen[s] = true;
+    if (/^[1-9][0-9]*$/.test(s)) {
+      var n = Number(s);
+      if (Number.isSafeInteger(n) && n > 0 && n <= 2147483647) out.push(n);
+      else out.push(s);
+    } else {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function availableTagFriends() {
+  var selfUid = String((state.status && state.status.uid != null ? state.status.uid : "") || currentUid() || "");
+  var byUid = {};
+  var out = [];
+  function pushPerson(uidVal, nameVal, avtVal) {
+    var u = uidVal != null ? String(uidVal).trim() : "";
+    if (!u || u === selfUid || u === "100617995" || byUid[u]) return;
+    byUid[u] = true;
+    out.push({
+      uid: u,
+      name: String(nameVal || ("UID " + u)),
+      avt: String(avtVal || ""),
+    });
+  }
+  (Array.isArray(state.friendsList) ? state.friendsList : []).forEach(function (f) {
+    if (!f) return;
+    pushPerson(f.uid != null ? f.uid : f.id, f.display_name || f.dpn || f.name, f.avatar_url || f.avt || f.avatar);
+  });
+  (Array.isArray(state.posts) ? state.posts : []).forEach(function (p) {
+    if (!p) return;
+    pushPerson(postAuthorUid(p), postAuthorName(p), postAuthorAvatar(p));
+    if (Array.isArray(p.tags)) {
+      p.tags.forEach(function (t) {
+        if (!t) return;
+        pushPerson(t.uid != null ? t.uid : t.id, t.name || t.dpn || t.display_name, t.avt || t.avatar_url || t.avatar);
+      });
+    }
+  });
+  return out;
+}
+
+function availablePrivacyFriends(mode) {
+  var selfUid = String((state.status && state.status.uid != null ? state.status.uid : "") || currentUid() || "");
+  var byUid = {};
+  var out = [];
+  function pushPerson(uidVal, nameVal, avtVal) {
+    var u = uidVal != null ? String(uidVal).trim() : "";
+    if (!u || u === selfUid || u === "100617995" || byUid[u]) return;
+    byUid[u] = true;
+    out.push({
+      uid: u,
+      name: String(nameVal || ("UID " + u)),
+      avt: String(avtVal || ""),
+    });
+  }
+  function pushList(list) {
+    (Array.isArray(list) ? list : []).forEach(function (f) {
+      if (!f) return;
+      pushPerson(
+        f.uid != null ? f.uid : (f.id != null ? f.id : f.userId),
+        f.display_name || f.dpn || f.name || f.zaloName,
+        f.avatar_url || f.avt || f.avatar
+      );
+    });
+  }
+  var ctxFriends = (ctx.S && Array.isArray(ctx.S.friends)) ? ctx.S.friends : [];
+  if (mode === "some_contacts") {
+    pushList(state.contactsFriends);
+    pushList(ctxFriends);
+    pushList(availableTagFriends());
+  } else {
+    pushList(availableTagFriends());
+    pushList(state.contactsFriends);
+    pushList(ctxFriends);
+  }
+  return out;
+}
+
+function availablePrivacyGroups() {
+  var byId = {};
+  var out = [];
+  function pushList(list) {
+    (Array.isArray(list) ? list : []).forEach(function (g) {
+      if (!g) return;
+      var gid = g.id != null ? g.id : (g.group_id != null ? g.group_id : g.groupId);
+      var gidStr = gid != null ? String(gid).trim() : "";
+      if (!gidStr || byId[gidStr]) return;
+      byId[gidStr] = true;
+      var mc = g.member_count != null ? g.member_count
+        : (g.totalMember != null ? g.totalMember : (g.memberCount != null ? g.memberCount : null));
+      out.push({
+        id: gidStr,
+        name: String(g.name || g.title || ("Nhóm " + gidStr)),
+        member_count: mc != null && Number.isFinite(Number(mc)) ? Number(mc) : null,
+      });
+    });
+  }
+  pushList(state.contactsGroups);
+  pushList(ctx.S && ctx.S.groups);
+  return out;
+}
+
+function resetContactsCache() {
+  state.contactsFriends = [];
+  state.contactsGroups = [];
+  state.contactsLoaded = false;
+  state.contactsLoading = false;
+  state.contactsErr = "";
+  state.selectedPrivGroup = null;
+  state.privGroupMembers = [];
+  state.privGroupLoading = false;
+  state.privGroupErr = "";
+}
+
+async function loadContactsForPrivacy() {
+  if (state.contactsLoading || typeof ctx.api !== "function") return;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  state.contactsLoading = true;
+  state.contactsErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/contacts");
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.contactsLoading = false;
+    if (!res || res.error) {
+      state.contactsErr = (res && res.error) ? String(res.error) : "Không tải được danh bạ.";
+      draw();
+      return;
+    }
+    var rawFriends = (res.friends && Array.isArray(res.friends.rows)) ? res.friends.rows
+      : (Array.isArray(res.friends) ? res.friends : []);
+    var rawGroups = (res.groups && Array.isArray(res.groups.rows)) ? res.groups.rows
+      : (Array.isArray(res.groups) ? res.groups : []);
+    state.contactsFriends = rawFriends.map(function (f) {
+      if (!f) return null;
+      var uid = f.uid != null ? f.uid : (f.id != null ? f.id : f.userId);
+      var uidStr = uid != null ? String(uid).trim() : "";
+      if (!uidStr) return null;
+      return {
+        uid: uidStr,
+        name: String(f.display_name || f.dpn || f.name || f.zaloName || ("UID " + uidStr)),
+        avt: String(f.avatar_url || f.avt || f.avatar || ""),
+      };
+    }).filter(Boolean);
+    state.contactsGroups = rawGroups.map(function (g) {
+      if (!g) return null;
+      var gid = g.id != null ? g.id : (g.group_id != null ? g.group_id : g.groupId);
+      var gidStr = gid != null ? String(gid).trim() : "";
+      if (!gidStr) return null;
+      var mc = g.member_count != null ? g.member_count
+        : (g.totalMember != null ? g.totalMember : (g.memberCount != null ? g.memberCount : null));
+      return {
+        id: gidStr,
+        name: String(g.name || g.title || ("Nhóm " + gidStr)),
+        member_count: mc != null && Number.isFinite(Number(mc)) ? Number(mc) : null,
+      };
+    }).filter(Boolean);
+    state.contactsLoaded = true;
+    state.contactsErr = "";
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid) return;
+    state.contactsLoading = false;
+    state.contactsErr = (e && e.message) ? String(e.message) : "Lỗi tải danh bạ.";
+  }
+  draw();
+}
+
+async function loadGroupMembersForPrivacy(group) {
+  if (!group || !group.id || typeof ctx.api !== "function") return;
+  var reqUid = currentUid();
+  var gen = stateGen;
+  var seq = ++privGroupSeq;
+  var gid = String(group.id);
+  state.selectedPrivGroup = group;
+  state.privGroupMembers = [];
+  state.privGroupLoading = true;
+  state.privGroupErr = "";
+  state.composePrivDraft = [];
+  state.composePrivErr = "";
+  draw();
+  try {
+    var res = await ctx.api("/api/svc/get_group_info", "POST", { group_id: gid });
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== privGroupSeq || !state.selectedPrivGroup || String(state.selectedPrivGroup.id) !== gid) return;
+    state.privGroupLoading = false;
+    if (!res || res.error) {
+      state.privGroupErr = (res && res.error) ? String(res.error) : "Không tải được thành viên nhóm.";
+      draw();
+      return;
+    }
+    var gMap = (res.data && res.data.gridInfoMap) || res.gridInfoMap || null;
+    var gInfo = (gMap && gMap[gid]) || null;
+    var rawIds = [];
+    if (gInfo && Array.isArray(gInfo.memVerList)) rawIds = gInfo.memVerList;
+    else if (gInfo && Array.isArray(gInfo.memberIds)) rawIds = gInfo.memberIds;
+    else if (res.data && Array.isArray(res.data.members)) rawIds = res.data.members;
+    else if (Array.isArray(res.members)) rawIds = res.members;
+    else if (Array.isArray(res.memberIds)) rawIds = res.memberIds;
+    else if (Array.isArray(res.memVerList)) rawIds = res.memVerList;
+
+    var memInfoRaw = (res.data && res.data.memInfo) || res.memInfo || {};
+    var memInfoMap = {};
+    if (Array.isArray(memInfoRaw)) {
+      memInfoRaw.forEach(function (mi) {
+        if (!mi) return;
+        var mid = stripMemVersion(mi.uid != null ? mi.uid : mi.id);
+        if (mid) memInfoMap[mid] = mi.display_name || mi.dpn || mi.name || mi.zaloName || "";
+      });
+    } else if (memInfoRaw && typeof memInfoRaw === "object") {
+      Object.keys(memInfoRaw).forEach(function (k) {
+        var mi = memInfoRaw[k];
+        var mid = stripMemVersion(k);
+        if (!mid) return;
+        if (mi && typeof mi === "object") {
+          memInfoMap[mid] = mi.display_name || mi.dpn || mi.name || mi.zaloName || "";
+        } else if (typeof mi === "string") {
+          memInfoMap[mid] = mi;
+        }
+      });
+    }
+
+    var selfUid = String((state.status && state.status.uid != null ? state.status.uid : "") || currentUid() || "");
+    var friendMap = {};
+    function addVerifiedFriend(f) {
+      if (!f) return;
+      var fuidRaw = f.uid != null ? f.uid : (f.id != null ? f.id : f.userId);
+      var fuid = fuidRaw != null ? String(fuidRaw).trim() : "";
+      if (!fuid || fuid === selfUid || fuid === "100617995" || friendMap[fuid]) return;
+      friendMap[fuid] = {
+        uid: fuid,
+        name: String(f.display_name || f.dpn || f.name || f.zaloName || ("UID " + fuid)),
+        avt: String(f.avatar_url || f.avt || f.avatar || ""),
+      };
+    }
+    (Array.isArray(state.friendsList) ? state.friendsList : []).forEach(addVerifiedFriend);
+    (Array.isArray(state.contactsFriends) ? state.contactsFriends : []).forEach(addVerifiedFriend);
+    ((ctx.S && Array.isArray(ctx.S.friends)) ? ctx.S.friends : []).forEach(addVerifiedFriend);
+
+    var seen = {};
+    var members = [];
+    for (var i = 0; i < rawIds.length; i++) {
+      var item = rawIds[i];
+      var uidRaw = (item && typeof item === "object")
+        ? (item.uid != null ? item.uid : (item.id != null ? item.id : item.memberId))
+        : item;
+      var uid = stripMemVersion(uidRaw);
+      if (!uid || !/^[1-9][0-9]*$/.test(uid) || uid === selfUid || uid === "100617995" || seen[uid]) continue;
+      seen[uid] = true;
+      var fMatch = friendMap[uid];
+      var itemName = (item && typeof item === "object") ? (item.display_name || item.dpn || item.name || item.zaloName || "") : "";
+      var infoName = memInfoMap[uid] || "";
+      var name = (fMatch && fMatch.name) || itemName || infoName || ("UID " + uid);
+      var avt = (fMatch && fMatch.avt) || ((item && typeof item === "object") ? String(item.avatar_url || item.avt || item.avatar || "") : "");
+      members.push({
+        uid: uid,
+        name: String(name),
+        avt: String(avt),
+        isFriend: Boolean(fMatch),
+      });
+    }
+    state.privGroupMembers = members;
+    var matchingFriends = members.filter(function (m) { return m.isFriend; });
+    state.composePrivDraft = matchingFriends.slice(0, 100).map(function (m) {
+      return { uid: m.uid, name: m.name };
+    });
+    if (matchingFriends.length > 100) {
+      state.composePrivErr = "Nhóm có hơn 100 bạn bè, đã chọn 100 người đầu tiên.";
+    }
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== privGroupSeq || !state.selectedPrivGroup || String(state.selectedPrivGroup.id) !== gid) return;
+    state.privGroupLoading = false;
+    state.privGroupErr = (e && e.message) ? String(e.message) : "Lỗi tải thành viên nhóm.";
+  }
+  draw();
+}
+
+async function fetchNearbyPlaces(opts) {
+  if (typeof ctx.api !== "function") return;
+  var o = opts || {};
+  var reqUid = currentUid();
+  var gen = stateGen;
+  var seq = ++locReqSeq;
+  state.composeLocLoading = true;
+  state.composeLocErr = "";
+  draw();
+  try {
+    var params = [];
+    if (o.lat != null && Number.isFinite(Number(o.lat))) params.push("lat=" + encodeURIComponent(String(o.lat)));
+    if (o.lng != null && Number.isFinite(Number(o.lng))) params.push("lng=" + encodeURIComponent(String(o.lng)));
+    var q = String(o.q || "").trim();
+    if (q) params.push("q=" + encodeURIComponent(q));
+    var url = "/api/timeline/places" + (params.length ? "?" + params.join("&") : "");
+    var res = await ctx.api(url);
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== locReqSeq) return;
+    state.composeLocLoading = false;
+    if (!res || res.error) {
+      state.composeLocErr = (res && res.error) ? String(res.error) : "Không tải được danh sách địa điểm.";
+      draw();
+      return;
+    }
+    if (Array.isArray(res.places)) {
+      state.composeLocPlaces = res.places;
+    }
+    if (res.needs_location && res.message && !state.composeLocCoords) {
+      state.composeLocErr = String(res.message);
+    }
+  } catch (e) {
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== locReqSeq) return;
+    state.composeLocLoading = false;
+    state.composeLocErr = "Không tải được danh sách địa điểm.";
+  }
+  draw();
+}
+
+function requestDevicePlaces() {
+  if (typeof navigator === "undefined" || !navigator.geolocation || typeof navigator.geolocation.getCurrentPosition !== "function") {
+    state.composeLocDenied = true;
+    state.composeLocErr = "Cho phép truy cập vị trí để hiện địa điểm gần đây";
+    state.composeLocLoading = false;
+    draw();
+    return;
+  }
+  var reqUid = currentUid();
+  var gen = stateGen;
+  var seq = ++locReqSeq;
+  state.composeLocLoading = true;
+  state.composeLocErr = "";
+  draw();
+  navigator.geolocation.getCurrentPosition(function (pos) {
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== locReqSeq || !state.composeLocOpen) return;
+    var lat = pos && pos.coords ? pos.coords.latitude : null;
+    var lng = pos && pos.coords ? pos.coords.longitude : null;
+    if (lat == null || lng == null || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+      state.composeLocDenied = true;
+      state.composeLocLoading = false;
+      state.composeLocErr = "Cho phép truy cập vị trí để hiện địa điểm gần đây";
+      draw();
+      return;
+    }
+    state.composeLocCoords = { latitude: Number(lat), longitude: Number(lng) };
+    state.composeLocDenied = false;
+    fetchNearbyPlaces({ lat: Number(lat), lng: Number(lng), q: state.composeLocQuery });
+  }, function () {
+    if (gen !== stateGen || currentUid() !== reqUid || seq !== locReqSeq || !state.composeLocOpen) return;
+    state.composeLocDenied = true;
+    state.composeLocLoading = false;
+    state.composeLocErr = "Cho phép truy cập vị trí để hiện địa điểm gần đây";
+    draw();
+  }, { timeout: 15000 });
+}
+
 function clearMusicConflicts() {
+  state.composePreset = "";
+  state.composeBgOpen = false;
   if (state.selectedVideo || state.composeSticker || state.composeLinkPreview || state.composeLinkUrl) {
     revokeVideoPreviewUrl(state.selectedVideo);
     state.selectedVideo = null;
@@ -1466,9 +1873,27 @@ function resetComposeState() {
   state.musicErr = "";
   state.musicManualId = "";
   state.composePrivacy = "only_me";
+  state.composePrivacyIds = [];
+  state.composePrivSource = "";
+  state.composePrivOpen = false;
+  state.composePrivPickerOpen = false;
+  state.composePrivMode = "";
+  state.composePrivDraft = [];
+  state.composePrivQuery = "";
+  state.composePrivManualUid = "";
+  state.composePrivErr = "";
+  state.selectedPrivGroup = null;
+  state.privGroupMembers = [];
+  state.privGroupLoading = false;
+  state.privGroupErr = "";
   state.composeLocation = null;
   state.composeLocOpen = false;
-  state.composeLocDraft = {};
+  state.composeLocQuery = "";
+  state.composeLocPlaces = [];
+  state.composeLocLoading = false;
+  state.composeLocErr = "";
+  state.composeLocCoords = null;
+  state.composeLocDenied = false;
   state.composeErr = "";
 }
 
@@ -1493,7 +1918,20 @@ function canSubmitPost() {
 async function submitPost() {
   if (state.composeBusy) return;
   var text = String(state.composeText || "");
-  var privacy = state.composePrivacy === "friends" ? "friends" : "only_me";
+  var privacy = (state.composePrivacy === "friends" || state.composePrivacy === "some" || state.composePrivacy === "except" || state.composePrivacy === "only_me")
+    ? state.composePrivacy
+    : "only_me";
+  var privIds = (privacy === "some" || privacy === "except") ? normalizePrivacyIds(state.composePrivacyIds) : [];
+  if ((privacy === "some" || privacy === "except") && !privIds.length) {
+    state.composeErr = "Vui lòng chọn ít nhất 1 bạn bè cho quyền xem này.";
+    draw();
+    return;
+  }
+  if ((privacy === "some" || privacy === "except") && privIds.length > 100) {
+    state.composeErr = "Chỉ được chọn tối đa 100 bạn bè.";
+    draw();
+    return;
+  }
   var albumFiles = Array.isArray(state.selectedAlbumFiles) ? state.selectedAlbumFiles : [];
   var file = state.selectedFile;
   var video = state.selectedVideo;
@@ -1521,6 +1959,7 @@ async function submitPost() {
     }
   }
   var tagUids = tagUidArray();
+  var songObj = songPayload(state.composeSong);
   var reqUid = currentUid();
   var gen = stateGen;
   state.composeBusy = true;
@@ -1536,6 +1975,7 @@ async function submitPost() {
       vForm.append("height", String(video.height || 1280));
       vForm.append("caption", text);
       vForm.append("privacy", privacy);
+      if (privIds.length) vForm.append("privacy_ids", JSON.stringify(privIds));
       if (tagUids.length) vForm.append("tags", JSON.stringify(tagUids));
       if (state.composeLocation) vForm.append("location", JSON.stringify(state.composeLocation));
       res = await ctx.apiForm("/api/timeline/post", vForm);
@@ -1548,9 +1988,10 @@ async function submitPost() {
       }
       aForm.append("caption", text);
       aForm.append("privacy", privacy);
+      if (privIds.length) aForm.append("privacy_ids", JSON.stringify(privIds));
       if (tagUids.length) aForm.append("tags", JSON.stringify(tagUids));
       if (state.composeLocation) aForm.append("location", JSON.stringify(state.composeLocation));
-      if (state.composeSong) aForm.append("song", JSON.stringify(state.composeSong));
+      if (songObj) aForm.append("song", JSON.stringify(songObj));
       res = await ctx.apiForm("/api/timeline/post", aForm);
     } else if (albumFiles.length === 1 || file) {
       var pFile = albumFiles.length === 1 ? albumFiles[0].file : file;
@@ -1558,17 +1999,20 @@ async function submitPost() {
       form.append("file", pFile, (pFile && pFile.name) || "photo.jpg");
       form.append("caption", text);
       form.append("privacy", privacy);
+      if (privIds.length) form.append("privacy_ids", JSON.stringify(privIds));
       if (tagUids.length) form.append("tags", JSON.stringify(tagUids));
       if (state.composeLocation) form.append("location", JSON.stringify(state.composeLocation));
-      if (state.composeSong) form.append("song", JSON.stringify(state.composeSong));
+      if (songObj) form.append("song", JSON.stringify(songObj));
       res = await ctx.apiForm("/api/timeline/post", form);
     } else if (sticker) {
       var sPayload = { type: "sticker", sticker_id: Number(sticker.id), text: text, privacy: privacy };
+      if (privIds.length) sPayload.privacy_ids = privIds;
       if (tagUids.length) sPayload.tags = tagUids;
       if (state.composeLocation) sPayload.location = state.composeLocation;
       res = await ctx.api("/api/timeline/post", "POST", sPayload);
     } else if (linkUrl) {
       var lPayload = { type: "link", link_url: linkUrl, text: text, privacy: privacy };
+      if (privIds.length) lPayload.privacy_ids = privIds;
       if (tagUids.length) lPayload.tags = tagUids;
       if (state.composeLocation) lPayload.location = state.composeLocation;
       res = await ctx.api("/api/timeline/post", "POST", lPayload);
@@ -1577,6 +2021,7 @@ async function submitPost() {
       var catSel = catalogItem(catalogIdOf(state.composePreset));
       if (catSel) payload.typofeed_id = Number(catSel.id);
       else if (state.composePreset) payload.typo_preset = state.composePreset;
+      if (privIds.length) payload.privacy_ids = privIds;
       if (tagUids.length) payload.tags = tagUids;
       if (state.composeLocation) payload.location = state.composeLocation;
       res = await ctx.api("/api/timeline/post", "POST", payload);
@@ -3508,44 +3953,353 @@ function renderLoggedInView() {
     id: "tl-compose-privacy",
     class: "tn-privacy-chip",
     "aria-label": "Ai được xem bài viết",
-    onchange: function (e) { state.composePrivacy = e.target.value; draw(); },
+    onchange: function (e) {
+      var val = e.target.value;
+      if (val === "friends" || val === "only_me") {
+        state.composePrivacy = val;
+        state.composePrivacyIds = [];
+        state.composePrivSource = "";
+        state.composePrivPickerOpen = false;
+      } else if (val === "some" || val === "except") {
+        state.composePrivacy = val;
+      }
+      draw();
+    },
   },
     h("option", { value: "only_me", selected: state.composePrivacy === "only_me" }, "Chỉ mình tôi"),
-    h("option", { value: "friends", selected: state.composePrivacy === "friends" }, "Tất cả bạn bè"));
+    h("option", { value: "friends", selected: state.composePrivacy === "friends" }, "Tất cả bạn bè"),
+    h("option", { value: "some", selected: state.composePrivacy === "some" }, "Một số bạn bè"),
+    h("option", { value: "except", selected: state.composePrivacy === "except" }, "Bạn bè ngoại trừ"));
   privacySel.value = state.composePrivacy;
 
   // Ai được xem (như bảng «Ai được xem bài đăng này?» của app). Mã quyền theo APK PrivacyInfo:
-  // 0 bạn bè, 1 chỉ mình tôi, 2 một số bạn bè, 3 bạn bè ngoại trừ. 2/3 chưa có giao diện
-  // chọn danh sách bạn bè/nhóm trong trình soạn bài ⇒ hiện đúng chỗ, bấm báo chưa hỗ trợ.
+  // 0 bạn bè, 1 chỉ mình tôi, 2 một số bạn bè, 3 bạn bè ngoại trừ.
+  var privIdCount = Array.isArray(state.composePrivacyIds) ? state.composePrivacyIds.length : 0;
   var PRIV = {
     friends: { title: "Bạn bè", sub: "Trừ bạn bè đã bị chặn xem", icon: "friends" },
     only_me: { title: "Mình tôi", sub: "Chỉ mình bạn được xem", icon: "lock" },
+    some: {
+      title: privIdCount > 0 ? ("Một số bạn bè (" + privIdCount + ")") : "Một số bạn bè",
+      sub: "Chỉ " + privIdCount + " bạn bè được xem",
+      icon: "tag",
+    },
+    except: {
+      title: "Bạn bè ngoại trừ (" + privIdCount + ")",
+      sub: "Trừ " + privIdCount + " bạn bè đã chọn",
+      icon: "friends",
+    },
   };
   var privCur = PRIV[state.composePrivacy] || PRIV.only_me;
+
+  function openPrivacyPicker(mode) {
+    state.composePrivPickerOpen = true;
+    state.composePrivMode = mode;
+    state.composePrivQuery = "";
+    state.composePrivManualUid = "";
+    state.composePrivErr = "";
+    if (mode === "some_groups") {
+      state.selectedPrivGroup = null;
+      state.privGroupMembers = [];
+      state.privGroupErr = "";
+      state.composePrivDraft = [];
+      if (!state.contactsLoaded && !state.contactsLoading) loadContactsForPrivacy();
+      if (!state.friendsList.length && !state.friendsLoading) loadFriends();
+    } else if (mode === "some" || mode === "some_contacts") {
+      var listSome = availablePrivacyFriends(mode);
+      var nameMapSome = {};
+      listSome.forEach(function (f) { nameMapSome[String(f.uid)] = f.name; });
+      if (state.composePrivacy === "some" && Array.isArray(state.composePrivacyIds) && state.composePrivacyIds.length) {
+        state.composePrivDraft = state.composePrivacyIds.slice(0, 100).map(function (u) {
+          var su = String(u);
+          return { uid: su, name: nameMapSome[su] || ("UID " + su) };
+        });
+      } else {
+        state.composePrivDraft = [];
+      }
+      if (!state.friendsList.length && !state.friendsLoading) loadFriends();
+      if (!state.contactsLoaded && !state.contactsLoading) loadContactsForPrivacy();
+    } else if (mode === "except") {
+      var listEx = availablePrivacyFriends("except");
+      var nameMapEx = {};
+      listEx.forEach(function (f) { nameMapEx[String(f.uid)] = f.name; });
+      if (state.composePrivacy === "except" && Array.isArray(state.composePrivacyIds) && state.composePrivacyIds.length) {
+        state.composePrivDraft = state.composePrivacyIds.slice(0, 100).map(function (u) {
+          var su = String(u);
+          return { uid: su, name: nameMapEx[su] || ("UID " + su) };
+        });
+      } else {
+        state.composePrivDraft = [];
+      }
+      if (!state.friendsList.length && !state.friendsLoading) loadFriends();
+    }
+    draw();
+  }
+
   function privRow(key, title, sub, icon, sublevel) {
-    var ok = Boolean(PRIV[key]);
-    var on = ok && state.composePrivacy === key;
-    return h("button", { type: "button", class: "tn-priv-row" + (sublevel ? " tn-priv-sub-row" : "") + (ok ? "" : " tn-off"), role: "radio", "aria-checked": String(on),
+    var on = false;
+    if (key === "friends") on = state.composePrivacy === "friends";
+    else if (key === "only_me") on = state.composePrivacy === "only_me";
+    else if (key === "some") on = state.composePrivacy === "some" && (!state.composePrivSource || state.composePrivSource === "some");
+    else if (key === "some_contacts") on = state.composePrivacy === "some" && state.composePrivSource === "some_contacts";
+    else if (key === "some_groups") on = state.composePrivacy === "some" && state.composePrivSource === "some_groups";
+    else if (key === "except") on = state.composePrivacy === "except";
+    var opensPicker = (key === "some" || key === "some_contacts" || key === "some_groups" || key === "except");
+    return h("button", {
+      type: "button",
+      class: "tn-priv-row" + (sublevel ? " tn-priv-sub-row" : ""),
+      role: "radio",
+      "aria-checked": String(on),
+      "data-priv-key": key,
       onclick: function () {
-        if (!ok) { tnNotYet(title + " (chọn danh sách người xem cụ thể chưa hỗ trợ trong trình soạn bài)"); return; }
-        state.composePrivacy = key; privacySel.value = key; draw();
-      } },
-      sublevel ? null : h("span", { class: "tn-radio" + (on ? " on" : ""), style: key === "some" ? "visibility:hidden" : null }),
+        if (!opensPicker) {
+          state.composePrivacy = key;
+          state.composePrivacyIds = [];
+          state.composePrivSource = "";
+          state.composePrivPickerOpen = false;
+          state.composePrivErr = "";
+          privacySel.value = key;
+          draw();
+          return;
+        }
+        openPrivacyPicker(key);
+      },
+    },
+      sublevel ? null : h("span", { class: "tn-radio" + (on ? " on" : "") }),
       icon ? tnIcon(icon, "tn-priv-ic") : (sublevel ? h("span", { class: "tn-radio" + (on ? " on" : "") }) : null),
       h("span", { class: "tn-priv-txt" }, h("strong", {}, title), h("small", {}, sub)),
-      ok || !sublevel ? null : h("span", { class: "tn-priv-go" }, "›"));
+      opensPicker ? h("span", { class: "tn-priv-go" }, "›") : null);
   }
+
+  function renderPrivPickerPanel() {
+    var mode = state.composePrivMode || "some";
+    var isGroupMode = mode === "some_groups";
+    var isGroupStep1 = isGroupMode && !state.selectedPrivGroup;
+    var isGroupStep2 = isGroupMode && Boolean(state.selectedPrivGroup);
+    var pickerTitle = mode === "some_contacts" ? "Bạn bè từ danh bạ"
+      : (isGroupStep1 ? "Chọn nhóm"
+      : (isGroupStep2 ? ("Thành viên: " + state.selectedPrivGroup.name)
+      : (mode === "except" ? "Bạn bè ngoại trừ…" : "Chọn bạn bè được xem")));
+
+    var headDone = isGroupStep1 ? null : h("button", {
+      id: "tl-priv-picker-done",
+      type: "button",
+      class: "tn-priv-done",
+      onclick: function () {
+        if (!state.composePrivDraft.length) {
+          state.composePrivErr = "Vui lòng chọn ít nhất 1 bạn bè.";
+          draw();
+          return;
+        }
+        state.composePrivacy = (state.composePrivMode === "except") ? "except" : "some";
+        state.composePrivacyIds = state.composePrivDraft.map(function (x) { return String(x.uid); });
+        state.composePrivSource = state.composePrivMode;
+        state.composePrivPickerOpen = false;
+        state.composePrivOpen = false;
+        state.composePrivErr = "";
+        privacySel.value = state.composePrivacy;
+        draw();
+      },
+    }, "XONG");
+
+    var head = h("div", { class: "tn-priv-head tn-priv-picker-head" },
+      h("button", {
+        id: "tl-priv-picker-back",
+        type: "button",
+        class: "tn-back",
+        "aria-label": "Quay lại",
+        onclick: function () {
+          if (isGroupStep2) {
+            state.selectedPrivGroup = null;
+            state.privGroupMembers = [];
+            state.privGroupErr = "";
+            state.composePrivDraft = [];
+            state.composePrivQuery = "";
+            state.composePrivErr = "";
+          } else {
+            state.composePrivPickerOpen = false;
+            state.composePrivErr = "";
+          }
+          draw();
+        },
+      }, "←"),
+      h("strong", {}, pickerTitle),
+      headDone);
+
+    var listEl = h("div", { class: "tn-priv-list" });
+    var allGroups = isGroupStep1 ? availablePrivacyGroups() : [];
+    var allCandidates = isGroupStep2 ? (Array.isArray(state.privGroupMembers) ? state.privGroupMembers : []) : (isGroupStep1 ? [] : availablePrivacyFriends(mode));
+
+    function renderGroupRows() {
+      var qFold = foldViText(state.composePrivQuery).trim();
+      var filtered = qFold
+        ? allGroups.filter(function (g) { return foldViText(g.name).indexOf(qFold) >= 0 || foldViText(g.id).indexOf(qFold) >= 0; })
+        : allGroups;
+      if (!filtered.length) {
+        return [h("p", { class: "inote" }, state.contactsLoading ? "Đang tải danh sách nhóm…" : "Không tìm thấy nhóm phù hợp.")];
+      }
+      return filtered.map(function (g) {
+        return h("button", {
+          type: "button",
+          class: "tn-priv-group-item",
+          "data-group-id": g.id,
+          onclick: function () { loadGroupMembersForPrivacy(g); },
+        },
+          h("span", { class: "tn-priv-item-name" }, g.name),
+          g.member_count != null ? h("span", { class: "tn-priv-group-meta" }, g.member_count + " thành viên") : null,
+          h("span", { class: "tn-priv-go" }, "›"));
+      });
+    }
+
+    function renderCandidateRows() {
+      var qFold = foldViText(state.composePrivQuery).trim();
+      var draftList = Array.isArray(state.composePrivDraft) ? state.composePrivDraft : [];
+      var draftMap = {};
+      draftList.forEach(function (d) { if (d && d.uid != null) draftMap[String(d.uid)] = true; });
+      // Include manually added UIDs not in allCandidates
+      var merged = allCandidates.slice();
+      var seen = {};
+      merged.forEach(function (m) { seen[String(m.uid)] = true; });
+      if (!isGroupStep2) {
+        draftList.forEach(function (d) {
+          var du = String(d.uid);
+          if (!seen[du]) {
+            seen[du] = true;
+            merged.push({ uid: du, name: d.name || ("UID " + du), avt: "" });
+          }
+        });
+      }
+      var filtered = qFold
+        ? merged.filter(function (f) { return foldViText(f.name).indexOf(qFold) >= 0 || String(f.uid).toLowerCase().indexOf(qFold) >= 0; })
+        : merged;
+      if (!filtered.length) {
+        var loadingAny = state.privGroupLoading || state.contactsLoading || state.friendsLoading;
+        return [h("p", { class: "inote" }, loadingAny ? "Đang tải danh sách…" : "Không tìm thấy bạn phù hợp.")];
+      }
+      return filtered.map(function (f) {
+        var uidStr = String(f.uid);
+        var cb = h("input", {
+          type: "checkbox",
+          "data-priv-uid": uidStr,
+          onchange: function (e) {
+            var want = Boolean(e.target.checked);
+            if (want) {
+              if (state.composePrivDraft.some(function (x) { return String(x.uid) === uidStr; })) return;
+              if (state.composePrivDraft.length >= 100) {
+                e.target.checked = false;
+                state.composePrivErr = "Chỉ được chọn tối đa 100 bạn bè.";
+                draw();
+                return;
+              }
+              state.composePrivDraft = state.composePrivDraft.concat([{ uid: uidStr, name: f.name }]);
+              state.composePrivErr = "";
+            } else {
+              state.composePrivDraft = state.composePrivDraft.filter(function (x) { return String(x.uid) !== uidStr; });
+              state.composePrivErr = "";
+            }
+            draw();
+          },
+        });
+        cb.checked = Boolean(draftMap[uidStr]);
+        return h("label", { class: "tn-priv-item" },
+          cb,
+          makeAvatar(f.avt || "", f.name, uidStr, "sm"),
+          h("span", { class: "tn-priv-item-name" }, f.name));
+      });
+    }
+
+    var searchIn = h("input", {
+      id: "tl-priv-search",
+      type: "text",
+      class: "tn-priv-search",
+      placeholder: isGroupStep1 ? "Tìm tên nhóm…" : "Tìm tên hoặc UID…",
+      value: state.composePrivQuery || "",
+      oninput: function (e) {
+        state.composePrivQuery = e.target.value;
+        var rows = isGroupStep1 ? renderGroupRows() : renderCandidateRows();
+        listEl.replaceChildren.apply(listEl, rows);
+      },
+    });
+    searchIn.value = state.composePrivQuery || "";
+
+    listEl.replaceChildren.apply(listEl, isGroupStep1 ? renderGroupRows() : renderCandidateRows());
+
+    var manualRow = null;
+    if (!isGroupMode) {
+      var manualIn = h("input", {
+        id: "tl-priv-manual-uid",
+        type: "text",
+        inputmode: "numeric",
+        placeholder: "Hoặc nhập UID bạn bè…",
+        value: state.composePrivManualUid || "",
+        oninput: function (e) { state.composePrivManualUid = e.target.value; },
+      });
+      manualIn.value = state.composePrivManualUid || "";
+      manualRow = h("div", { class: "tn-priv-manual-row" },
+        manualIn,
+        h("button", {
+          id: "tl-priv-manual-btn",
+          type: "button",
+          class: "btn sm",
+          onclick: function () {
+            var uidStr = String(state.composePrivManualUid || "").trim();
+            var selfUid = String((state.status && state.status.uid != null ? state.status.uid : "") || currentUid() || "");
+            if (!/^[1-9][0-9]*$/.test(uidStr) || uidStr === selfUid || uidStr === "100617995") {
+              state.composePrivErr = "UID bạn bè không hợp lệ.";
+              draw();
+              return;
+            }
+            if (state.composePrivDraft.some(function (x) { return String(x.uid) === uidStr; })) {
+              state.composePrivManualUid = "";
+              state.composePrivErr = "";
+              draw();
+              return;
+            }
+            if (state.composePrivDraft.length >= 100) {
+              state.composePrivErr = "Chỉ được chọn tối đa 100 bạn bè.";
+              draw();
+              return;
+            }
+            state.composePrivDraft = state.composePrivDraft.concat([{ uid: uidStr, name: "UID " + uidStr }]);
+            state.composePrivManualUid = "";
+            state.composePrivErr = "";
+            draw();
+          },
+        }, "Thêm"));
+    }
+
+    var bodyKids = [searchIn];
+    if (isGroupStep1) {
+      if (state.contactsLoading) bodyKids.push(h("p", { class: "inote" }, "Đang tải danh sách nhóm…"));
+      if (state.contactsErr) bodyKids.push(h("p", { class: "tn-priv-err" }, window.RaloErrors.text(state.contactsErr)));
+      bodyKids.push(listEl);
+    } else {
+      bodyKids.push(h("p", { class: "tn-priv-count" }, "Đã chọn " + state.composePrivDraft.length + "/100"));
+      if (isGroupStep2 && state.privGroupLoading) bodyKids.push(h("p", { class: "inote" }, "Đang tải thành viên nhóm…"));
+      if (isGroupStep2 && state.privGroupErr) bodyKids.push(h("p", { class: "tn-priv-err" }, window.RaloErrors.text(state.privGroupErr)));
+      if (mode === "some_contacts" && state.contactsErr) bodyKids.push(h("p", { class: "tn-priv-err" }, window.RaloErrors.text(state.contactsErr)));
+      if (state.composePrivErr) bodyKids.push(h("p", { class: "tn-priv-err" }, window.RaloErrors.text(state.composePrivErr)));
+      bodyKids.push(listEl);
+      if (manualRow) bodyKids.push(manualRow);
+    }
+
+    return h("div", { class: "tn-priv-panel tn-priv-picker" },
+      head,
+      h("div", { class: "tn-priv-picker-body" }, bodyKids));
+  }
+
   var privSheet = state.composePrivOpen ? h("div", { class: "tn-priv-sheet", role: "dialog", "aria-label": "Ai được xem bài đăng này?",
-    onclick: function (e) { if (e.target === e.currentTarget) { state.composePrivOpen = false; draw(); } } },
-    h("div", { class: "tn-priv-panel" },
-      h("div", { class: "tn-priv-head" }, h("strong", {}, "Ai được xem bài đăng này?"),
-        h("button", { type: "button", class: "tn-priv-done", onclick: function () { state.composePrivOpen = false; draw(); } }, "XONG")),
-      privRow("friends", "Bạn bè", "Trừ bạn bè đã bị chặn xem", "friends"),
-      privRow("only_me", "Mình tôi", "Chỉ mình bạn được xem", "lock"),
-      privRow("some", "Một số bạn bè", "Chọn bạn bè được xem", "tag"),
-      privRow("some_contacts", "Bạn bè từ danh bạ", "Chọn bạn bè được xem từ danh bạ", null, true),
-      privRow("some_groups", "Bạn bè trong nhóm", "Chọn bạn bè được xem từ nhóm", null, true),
-      privRow("except", "Bạn bè ngoại trừ…", "Chọn bạn bè không được xem", "friends"))) : null;
+    onclick: function (e) { if (e.target === e.currentTarget) { state.composePrivOpen = false; state.composePrivPickerOpen = false; state.composePrivErr = ""; draw(); } } },
+    state.composePrivPickerOpen
+      ? renderPrivPickerPanel()
+      : h("div", { class: "tn-priv-panel" },
+          h("div", { class: "tn-priv-head" }, h("strong", {}, "Ai được xem bài đăng này?"),
+            h("button", { type: "button", class: "tn-priv-done", onclick: function () { state.composePrivOpen = false; draw(); } }, "XONG")),
+          privRow("friends", "Bạn bè", "Trừ bạn bè đã bị chặn xem", "friends"),
+          privRow("only_me", "Mình tôi", "Chỉ mình bạn được xem", "lock"),
+          privRow("some", "Một số bạn bè", "Chọn bạn bè được xem", "tag"),
+          privRow("some_contacts", "Bạn bè từ danh bạ", "Chọn bạn bè được xem từ danh bạ", null, true),
+          privRow("some_groups", "Bạn bè trong nhóm", "Chọn bạn bè được xem từ nhóm", null, true),
+          privRow("except", "Bạn bè ngoại trừ…", "Chọn bạn bè không được xem", "friends"))) : null;
 
   // Chỉ mẫu có màu để xem trước: máy chủ trả nhiều mẫu typofeed_info=null (đo 13/12: 9/10).
   const previewable = state.typoPresets.filter(function (p) { return argbToCss(p.bg_color); });
@@ -3630,58 +4384,132 @@ function renderLoggedInView() {
   }, state.composeBusy ? "Đang đăng…" : "Đăng");
   composeSubmitBtn.disabled = Boolean(state.composeBusy || !canSubmitPost());
 
-  // Vị trí: API nhận longitude/latitude/name (docs/TUONG-NHA-TUY-CHON-DANG-BAI.md), Ralo không có
-  // tìm địa điểm ⇒ lấy toạ độ của trình duyệt + tên tự gõ.
+  // Vị trí / check-in: lấy địa điểm gần đây từ /api/timeline/places theo toạ độ thiết bị + tìm kiếm.
   var loc = state.composeLocation;
-  var locForm = state.composeLocOpen ? h("div", { class: "tn-loc-form" },
-    h("input", { id: "tl-loc-name", type: "text", placeholder: "Tên địa điểm (vd: Nhà, Hà Nội)", value: state.composeLocDraft.name || "",
-      oninput: function (e) { state.composeLocDraft.name = e.target.value; } }),
-    h("div", { class: "tn-loc-acts" },
-      h("button", { type: "button", onclick: function () {
-        if (typeof navigator === "undefined" || !navigator.geolocation) { state.composeLocErr = "Trình duyệt không cho lấy vị trí."; draw(); return; }
-        state.composeLocErr = "Đang lấy vị trí…"; draw();
-        navigator.geolocation.getCurrentPosition(function (pos) {
-          state.composeLocDraft.latitude = pos.coords.latitude; state.composeLocDraft.longitude = pos.coords.longitude;
-          state.composeLocErr = ""; draw();
-        }, function () { state.composeLocErr = "Không lấy được vị trí (chưa cho phép?)."; draw(); }, { timeout: 15000 });
-      } }, state.composeLocDraft.latitude != null ? "Đã có toạ độ ✓" : "Lấy vị trí hiện tại"),
-      h("button", { type: "button", class: "tn-loc-done", onclick: function () {
-        var d = state.composeLocDraft, name = String(d.name || "").trim();
-        if (d.latitude == null || !name) { state.composeLocErr = "Cần cả toạ độ và tên địa điểm."; draw(); return; }
-        state.composeLocation = { longitude: d.longitude, latitude: d.latitude, name: name };
-        state.composeLocOpen = false; state.composeLocErr = ""; draw();
-      } }, "Xong")),
-    state.composeLocErr ? h("p", { class: "inote" }, state.composeLocErr) : null) : null;
-
-  function availableTagFriends() {
-    var selfUid = String((st && st.uid != null ? st.uid : "") || currentUid() || "");
-    var byUid = {};
-    var out = [];
-    function pushPerson(uidVal, nameVal, avtVal) {
-      var u = uidVal != null ? String(uidVal).trim() : "";
-      if (!u || u === selfUid || u === "100617995" || byUid[u]) return;
-      byUid[u] = true;
-      out.push({
-        uid: u,
-        name: String(nameVal || ("UID " + u)),
-        avt: String(avtVal || ""),
+  function formatPlaceDist(p) {
+    if (!p) return "";
+    if (p.distance_text) return String(p.distance_text);
+    var d = p.distance != null ? Number(p.distance) : (p.distance_m != null ? Number(p.distance_m) : NaN);
+    if (!Number.isFinite(d) || d < 0) return "";
+    if (d < 1000) return Math.round(d) + " m";
+    return (d / 1000).toFixed(1) + " km";
+  }
+  var locForm = null;
+  if (state.composeLocOpen) {
+    var locListEl = h("div", { class: "tn-loc-list" });
+    function renderLocListItems() {
+      var qRaw = String(state.composeLocQuery || "").trim();
+      var qFold = foldViText(qRaw);
+      var allPlaces = Array.isArray(state.composeLocPlaces) ? state.composeLocPlaces : [];
+      var filtered = qFold
+        ? allPlaces.filter(function (p) {
+            if (!p) return false;
+            return foldViText(p.name).indexOf(qFold) >= 0 || foldViText(p.address).indexOf(qFold) >= 0;
+          })
+        : allPlaces.filter(Boolean);
+      var hasExact = qRaw && filtered.some(function (p) {
+        return String(p.name || "").trim().toLowerCase() === qRaw.toLowerCase();
       });
-    }
-    (Array.isArray(state.friendsList) ? state.friendsList : []).forEach(function (f) {
-      if (!f) return;
-      pushPerson(f.uid != null ? f.uid : f.id, f.display_name || f.dpn || f.name, f.avatar_url || f.avt || f.avatar);
-    });
-    (Array.isArray(state.posts) ? state.posts : []).forEach(function (p) {
-      if (!p) return;
-      pushPerson(postAuthorUid(p), postAuthorName(p), postAuthorAvatar(p));
-      if (Array.isArray(p.tags)) {
-        p.tags.forEach(function (t) {
-          if (!t) return;
-          pushPerson(t.uid != null ? t.uid : t.id, t.name || t.dpn || t.display_name, t.avt || t.avatar_url || t.avatar);
-        });
+      var items = [];
+      if (qRaw && state.composeLocCoords && !hasExact) {
+        items.push(h("button", {
+          type: "button",
+          class: "tn-loc-item tn-loc-custom",
+          onclick: function () {
+            state.composeLocation = {
+              longitude: Number(state.composeLocCoords.longitude),
+              latitude: Number(state.composeLocCoords.latitude),
+              name: qRaw,
+            };
+            state.composeLocOpen = false;
+            state.composeLocErr = "";
+            draw();
+          },
+        }, h("span", { class: "tn-loc-item-name" }, "Dùng «" + qRaw + "» tại vị trí hiện tại")));
       }
+      filtered.forEach(function (p) {
+        var distText = formatPlaceDist(p);
+        var addrText = String(p.address || "");
+        items.push(h("button", {
+          type: "button",
+          class: "tn-loc-item",
+          onclick: function () {
+            if (p.lat == null || p.lng == null || !Number.isFinite(Number(p.lat)) || !Number.isFinite(Number(p.lng))) {
+              state.composeLocErr = "Địa điểm này thiếu toạ độ hợp lệ.";
+              draw();
+              return;
+            }
+            state.composeLocation = {
+              longitude: Number(p.lng),
+              latitude: Number(p.lat),
+              name: String(p.name || ""),
+            };
+            state.composeLocOpen = false;
+            state.composeLocErr = "";
+            draw();
+          },
+        },
+          h("span", { class: "tn-loc-item-name" }, String(p.name || "")),
+          (addrText || distText) ? h("span", { class: "tn-loc-item-addr" },
+            addrText,
+            (addrText && distText) ? " · " : "",
+            distText ? h("span", { class: "tn-loc-item-dist" }, distText) : null) : null));
+      });
+      if (!items.length && !state.composeLocLoading && !state.composeLocErr) {
+        items.push(h("p", { class: "tn-loc-status" }, "Chưa có địa điểm phù hợp."));
+      }
+      return items;
+    }
+    var locSearchIn = h("input", {
+      id: "tl-loc-search",
+      type: "text",
+      placeholder: "Tìm tên địa điểm…",
+      value: state.composeLocQuery || "",
+      oninput: function (e) {
+        state.composeLocQuery = e.target.value;
+        locListEl.replaceChildren.apply(locListEl, renderLocListItems());
+      },
+      onkeydown: function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          fetchNearbyPlaces({
+            lat: state.composeLocCoords ? state.composeLocCoords.latitude : null,
+            lng: state.composeLocCoords ? state.composeLocCoords.longitude : null,
+            q: state.composeLocQuery,
+          });
+        }
+      },
     });
-    return out;
+    locSearchIn.value = state.composeLocQuery || "";
+    locListEl.replaceChildren.apply(locListEl, renderLocListItems());
+    locForm = h("div", { class: "tn-tool-panel tn-loc-panel", role: "region", "aria-label": "Chọn vị trí" },
+      h("div", { class: "tn-tool-panel-head" },
+        h("strong", {}, "Chọn vị trí"),
+        h("button", { type: "button", class: "tn-chip-x", onclick: function () { state.composeLocOpen = false; draw(); } }, "Đóng")),
+      h("div", { class: "tn-panel-manual-row" },
+        locSearchIn,
+        h("button", {
+          id: "tl-loc-search-btn",
+          type: "button",
+          class: "btn sm",
+          onclick: function () {
+            fetchNearbyPlaces({
+              lat: state.composeLocCoords ? state.composeLocCoords.latitude : null,
+              lng: state.composeLocCoords ? state.composeLocCoords.longitude : null,
+              q: state.composeLocQuery,
+            });
+          },
+        }, "Tìm")),
+      state.composeLocLoading ? h("p", { class: "tn-loc-status" }, "Đang tìm địa điểm…") : null,
+      (state.composeLocErr || (state.composeLocDenied && !state.composeLocCoords)) ? h("p", { class: "tn-loc-status" + (state.composeLocErr ? " tn-loc-err" : "") },
+        state.composeLocErr ? window.RaloErrors.text(state.composeLocErr) : null,
+        (state.composeLocErr && state.composeLocDenied && !state.composeLocCoords) ? " " : null,
+        (state.composeLocDenied && !state.composeLocCoords) ? h("button", {
+          type: "button",
+          class: "tn-loc-retry",
+          onclick: function () { requestDevicePlaces(); },
+        }, "Lấy lại vị trí") : null) : null,
+      locListEl);
   }
 
   function renderTagListItems(list) {
@@ -4040,7 +4868,7 @@ function renderLoggedInView() {
     },
   },
     h("div", { class: "tn-compose-heading" },
-      h("button", { type: "button", class: "tn-back", "aria-label": "Quay lại", onclick: function () { state.composeExpanded = false; state.composePrivOpen = false; state.composeBgOpen = false; draw(); } }, "←"),
+      h("button", { type: "button", class: "tn-back", "aria-label": "Quay lại", onclick: function () { state.composeExpanded = false; state.composePrivOpen = false; state.composePrivPickerOpen = false; state.composeBgOpen = false; state.composeLocOpen = false; draw(); } }, "←"),
       h("button", { type: "button", class: "tn-priv-btn", "aria-haspopup": "dialog", onclick: function () { state.composePrivOpen = true; draw(); } },
         h("span", { class: "tn-priv-title" }, tnIcon(privCur.icon), h("strong", {}, privCur.title), tnIcon("down", "tn-caret")),
         h("span", { class: "tn-priv-sub" }, privCur.sub)),
@@ -4121,7 +4949,12 @@ function renderLoggedInView() {
       h("label", { for: "tl-compose-file", class: "tn-tool tn-photo-chip", tabindex: "0", role: "button",
         onkeydown: function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } }
       }, tnIcon("image"), h("span", {}, "Ảnh")),
-      tool("Vị trí", "pin", function () { state.composeLocOpen = !state.composeLocOpen; draw(); }, false, "tn-tool-loc", "tl-tool-loc"),
+      tool("Vị trí", "pin", function () {
+        state.composeExpanded = true;
+        state.composeLocOpen = !state.composeLocOpen;
+        if (state.composeLocOpen && !state.composeLocPlaces.length && !state.composeLocLoading) requestDevicePlaces();
+        else draw();
+      }, false, "tn-tool-loc", "tl-tool-loc"),
       tool("Video", "video", function () { state.composeExpanded = true; videoInput.click(); }, false, "tn-tool-video", "tl-tool-video"),
       tool("Album", "album", function () { state.composeExpanded = true; albumInput.click(); }, false, "tn-tool-album", "tl-tool-album"),
       tool("Sticker", "smile", function () {
@@ -4276,6 +5109,7 @@ function reset() {
   closeMediaViewer();
   closePostModal();
   state = makeInitialState();
+  resetContactsCache();
   var page = ctx.loginHost || viewElement("timeline-page");
   if (page) page.replaceChildren();
   updateSubHeader();

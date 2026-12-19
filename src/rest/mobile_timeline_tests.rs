@@ -342,6 +342,7 @@ async fn new_timeline_endpoints_gate_unauthenticated_and_pc_mode() {
         ("GET", "/api/timeline/stickers", ""),
         ("GET", "/api/timeline/music", ""),
         ("GET", "/api/timeline/friends", ""),
+        ("GET", "/api/timeline/places", ""),
     ] {
         let (code, _, resp) = send(&app, method, path, "", body).await;
         assert_eq!(
@@ -358,6 +359,7 @@ async fn new_timeline_endpoints_gate_unauthenticated_and_pc_mode() {
         ("GET", "/api/timeline/stickers", ""),
         ("GET", "/api/timeline/music", ""),
         ("GET", "/api/timeline/friends", ""),
+        ("GET", "/api/timeline/places", ""),
     ] {
         let (code, _, resp) = send(&app, method, path, &cookie, body).await;
         assert_eq!(code, 501, "{method} {path}");
@@ -573,4 +575,146 @@ async fn mobile_login_rejects_invalid_device_profile_and_status_reports_profile(
             (400, json!({"error": "device_profile_khong_hop_le"}))
         );
     }
+}
+
+#[tokio::test]
+async fn timeline_places_sends_cmd_813_and_filters_or_requests_location() {
+    use super::mobile_test_harness::{
+        FakeSocketReply, seed_mobile_account, session_with_fake_socket_and_http,
+        spawn_fake_mobile_socket,
+    };
+
+    let replies = vec![
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "srcType": 3,
+                "current_location": {
+                    "title": "Quán Cà Phê",
+                    "address": "10 Đường Nguyễn Huệ",
+                    "srcId": "cur_1",
+                    "distance": 0,
+                    "location": {"lat": 10.7769, "lon": 106.7009}
+                },
+                "entries": [
+                    {
+                        "title": "Công Viên",
+                        "address": "2 Đường Lê Lợi",
+                        "srcId": "ent_1",
+                        "distance": 250,
+                        "location": {"lat": 10.777, "lon": 106.701}
+                    }
+                ]
+            }
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {
+                "srcType": 3,
+                "current_location": {
+                    "title": "Quán Cà Phê",
+                    "address": "10 Đường Nguyễn Huệ",
+                    "srcId": "cur_1",
+                    "distance": 0,
+                    "location": {"lat": 10.7769, "lon": 106.7009}
+                },
+                "entries": [
+                    {
+                        "title": "Công Viên",
+                        "address": "2 Đường Lê Lợi",
+                        "srcId": "ent_1",
+                        "distance": 250,
+                        "location": {"lat": 10.777, "lon": 106.701}
+                    }
+                ]
+            }
+        })),
+    ];
+    let (port, fake_sock) = spawn_fake_mobile_socket(1001, replies).await;
+    let session = session_with_fake_socket_and_http(1001, port, None, &[]);
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // Missing both lat and lng -> needs_location: true, no socket command
+    let (c_empty, _, body_empty) = send(&app, "GET", "/api/timeline/places", &cookie, "").await;
+    assert_eq!(c_empty, 200);
+    assert_eq!(body_empty["ok"], true);
+    assert_eq!(body_empty["needs_location"], true);
+    assert_eq!(body_empty["keyword_search_supported"], false);
+    assert_eq!(body_empty["places"], json!([]));
+    assert!(fake_sock.recorded.lock().unwrap().is_empty());
+
+    // Only lat provided -> 400, no socket command
+    let (c_half, _, body_half) =
+        send(&app, "GET", "/api/timeline/places?lat=10.7769", &cookie, "").await;
+    assert_eq!((c_half, body_half), (400, json!({"error": "toa_do_khong_hop_le"})));
+    assert!(fake_sock.recorded.lock().unwrap().is_empty());
+
+    // Valid coords with Vietnamese ASCII-folded filter `q`
+    let (c_ok, _, body_ok) = send(
+        &app,
+        "GET",
+        "/api/timeline/places?lat=10.7769&lng=106.7009&page=2&limit=15&src_type=3&q=nguyen%20hue",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(c_ok, 200);
+    assert_eq!(body_ok["ok"], true);
+    assert_eq!(body_ok["needs_location"], false);
+    assert_eq!(body_ok["keyword_search_supported"], false);
+    assert_eq!(body_ok["src_type"], 3);
+    assert_eq!(body_ok["has_more"], false);
+    let places = body_ok["places"].as_array().unwrap();
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0]["name"], "Quán Cà Phê");
+    assert_eq!(places[0]["is_current"], true);
+
+    {
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let call = &recorded[0];
+        assert_eq!(call.cmd, 813_i16);
+        assert_eq!(call.sub_cmd, 0_i8);
+        assert_eq!(call.body.len(), 25);
+        assert_eq!(&call.body[0..8], &106.7009_f64.to_le_bytes());
+        assert_eq!(&call.body[8..16], &10.7769_f64.to_le_bytes());
+        assert_eq!(&call.body[16..20], &2_i32.to_le_bytes());
+        assert_eq!(&call.body[20..24], &15_i32.to_le_bytes());
+        assert_eq!(call.body[24], 3_u8);
+    }
+
+    // limit=1 with 1 entry -> has_more: true, and NFD-decomposed q matches NFC address
+    let (c_nfd, _, body_nfd) = send(
+        &app,
+        "GET",
+        "/api/timeline/places?lat=10.7769&lng=106.7009&limit=1&q=nguye%CC%82%CC%83n%20hue%CC%A3%CC%82",
+        &cookie,
+        "",
+    )
+    .await;
+    assert_eq!(c_nfd, 200);
+    assert_eq!(body_nfd["has_more"], true);
+    let nfd_places = body_nfd["places"].as_array().unwrap();
+    assert_eq!(nfd_places.len(), 1);
+    assert_eq!(nfd_places[0]["name"], "Quán Cà Phê");
+
+    // Reject self UID in privacy_ids
+    let (c_self, _, body_self) = send(
+        &app,
+        "POST",
+        "/api/timeline/post",
+        &cookie,
+        r#"{"text":"hi","privacy":"some","privacy_ids":[1001]}"#,
+    )
+    .await;
+    assert_eq!(
+        (c_self, body_self),
+        (400, json!({"error": "privacy_ids_khong_hop_le"}))
+    );
+
+    fake_sock.peer.abort();
 }

@@ -29,6 +29,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
@@ -80,6 +81,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_MEDIA_PERMISSIONS = 2001;
     private static final int REQ_CAMERA_FOR_CAPTURE = 2002;
     private static final int REQ_BLUETOOTH_CONNECT = 2003;
+    private static final int REQ_LOCATION_PERMISSION = 2004;
 
     private WebView webView;
     private ScrollView setupOverlay;
@@ -101,6 +103,8 @@ public class MainActivity extends AppCompatActivity {
     private int previousAudioMode = AudioManager.MODE_NORMAL;
     private AudioFocusRequest audioFocusRequest = null;
     private PermissionRequest pendingPermissionRequest;
+    private String pendingGeoOrigin;
+    private GeolocationPermissions.Callback pendingGeoCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
     private ValueCallback<Uri[]> filePathCallback;
     private Uri pendingCameraImageUri;
@@ -289,6 +293,7 @@ public class MainActivity extends AppCompatActivity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setGeolocationEnabled(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         // Cỡ chữ hệ thống lớn làm WebView phóng to cả giao diện (chữ, ảnh đại diện, hàng chat) ⇒ giữ 100% như app Zalo.
         settings.setTextZoom(100);
@@ -320,6 +325,19 @@ public class MainActivity extends AppCompatActivity {
                         pendingPermissionRequest = null;
                     }
                 });
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(
+                    String origin,
+                    GeolocationPermissions.Callback callback
+            ) {
+                runOnUiThread(() -> handleGeolocationPermissionPrompt(origin, callback));
+            }
+
+            @Override
+            public void onGeolocationPermissionsHidePrompt() {
+                runOnUiThread(() -> cancelPendingGeoPermission());
             }
 
             @Override
@@ -526,6 +544,50 @@ public class MainActivity extends AppCompatActivity {
         );
     }
 
+    private void handleGeolocationPermissionPrompt(
+            String origin,
+            GeolocationPermissions.Callback callback
+    ) {
+        if (callback == null) {
+            return;
+        }
+        if (origin == null
+                || savedServerOrigin == null
+                || !ServerUrlValidator.isSameOrigin(origin, savedServerOrigin)) {
+            callback.invoke(origin, false, false);
+            return;
+        }
+        boolean hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+        if (hasFine || hasCoarse) {
+            callback.invoke(origin, true, false);
+            return;
+        }
+        cancelPendingGeoPermission();
+        pendingGeoOrigin = origin;
+        pendingGeoCallback = callback;
+        ActivityCompat.requestPermissions(
+                this,
+                new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                },
+                REQ_LOCATION_PERMISSION
+        );
+    }
+
+    private void cancelPendingGeoPermission() {
+        if (pendingGeoCallback != null) {
+            GeolocationPermissions.Callback cb = pendingGeoCallback;
+            String origin = pendingGeoOrigin;
+            pendingGeoCallback = null;
+            pendingGeoOrigin = null;
+            cb.invoke(origin, false, false);
+        }
+    }
+
     private void grantWebResources(PermissionRequest request, boolean grantAudio, boolean grantVideo) {
         String[] resources = request.getResources();
         if (resources == null) {
@@ -570,6 +632,26 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_BLUETOOTH_CONNECT) {
             if (callAudioModeActive) {
                 applyAudioRoute(preferSpeakerRoute);
+            }
+            return;
+        }
+        if (requestCode == REQ_LOCATION_PERMISSION) {
+            GeolocationPermissions.Callback cb = pendingGeoCallback;
+            String origin = pendingGeoOrigin;
+            pendingGeoCallback = null;
+            pendingGeoOrigin = null;
+            if (webView != null) {
+                webView.onResume();
+            }
+            if (cb != null) {
+                boolean hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                boolean hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        == PackageManager.PERMISSION_GRANTED;
+                boolean sameOrigin = origin != null
+                        && savedServerOrigin != null
+                        && ServerUrlValidator.isSameOrigin(origin, savedServerOrigin);
+                cb.invoke(origin, sameOrigin && (hasFine || hasCoarse), false);
             }
             return;
         }
@@ -1261,7 +1343,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         CookieManager.getInstance().flush();
-        if (webView != null && !callMediaActive && pendingPermissionRequest == null && filePathCallback == null) {
+        if (webView != null && !callMediaActive && pendingPermissionRequest == null && pendingGeoCallback == null && filePathCallback == null) {
             webView.onPause();
         }
         super.onPause();
@@ -1279,6 +1361,7 @@ public class MainActivity extends AppCompatActivity {
             pendingPermissionRequest.deny();
             pendingPermissionRequest = null;
         }
+        cancelPendingGeoPermission();
         cancelFileChooser();
         setCallMediaActive(false);
         exitCallAudioMode();

@@ -38,7 +38,10 @@ pub fn is_preset_source_id(id: &str) -> bool {
 }
 pub const DEFAULT_TIMEOUT_S: u64 = 45;
 pub const MAX_TIMEOUT_S: u64 = 120;
-pub const DEFAULT_MAX_TOKENS: u32 = 512;
+/// 0 = KHÔNG giới hạn: không gửi `max_tokens`, để model tự quyết như Local OpenAI LLM trên HA (19/12 chủ máy).
+/// 512 cũ là mặc định cứng chưa từng có ô chỉnh trên giao diện ⇒ đọc tệp cũ coi 512 là 0 (`legacy_max_tokens`).
+pub const DEFAULT_MAX_TOKENS: u32 = 0;
+const LEGACY_DEFAULT_MAX_TOKENS: u32 = 512;
 pub const MAX_TOKENS_CAP: u32 = 4096;
 pub const MAX_INSTRUCTION_CHARS: usize = 500;
 pub const MAX_CONTEXT_MESSAGES: usize = 20;
@@ -54,6 +57,11 @@ fn default_timeout_s() -> u64 {
 
 fn default_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
+}
+
+fn legacy_max_tokens<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = <u32 as serde::Deserialize>::deserialize(d)?;
+    Ok(if v == LEGACY_DEFAULT_MAX_TOKENS { 0 } else { v.min(MAX_TOKENS_CAP) })
 }
 
 fn default_state() -> String {
@@ -125,7 +133,7 @@ pub struct SourceConfig {
     pub agent_id: String,
     #[serde(default = "default_timeout_s")]
     pub timeout_s: u64,
-    #[serde(default = "default_max_tokens")]
+    #[serde(default = "default_max_tokens", deserialize_with = "legacy_max_tokens")]
     pub max_tokens: u32,
     #[serde(default)]
     pub use_for_automation: bool,
@@ -835,8 +843,8 @@ impl AiStore {
             .get("max_tokens")
             .and_then(Value::as_u64)
             .map(|v| v as u32)
-            .unwrap_or(DEFAULT_MAX_TOKENS)
-            .clamp(1, MAX_TOKENS_CAP);
+            .unwrap_or_else(|| existing_prev.map(|p| p.max_tokens).unwrap_or(DEFAULT_MAX_TOKENS))
+            .min(MAX_TOKENS_CAP);
 
         let new_key = body
             .get("api_key")

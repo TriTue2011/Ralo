@@ -1189,14 +1189,14 @@ impl Worker {
                     let now = Instant::now();
                     let mut bwe_updated = false;
                     let mut twcc_rx = false;
+                    if let Some(rr) = bwe::parse_rr_feedback(&p[5..], self.own, bwe::current_ntp_mid()) {
+                        self.bwe.on_rr(&rr, now);
+                        bwe_updated = true;
+                    }
                     if let Some(fb) = bwe::parse_twcc_feedback(&p[5..]) {
                         self.bwe.on_twcc(&fb, &self.twcc_sent, now);
                         bwe_updated = true;
                         twcc_rx = true;
-                    }
-                    if let Some(rr) = bwe::parse_rr_feedback(&p[5..], self.own, bwe::current_ntp_mid()) {
-                        self.bwe.on_rr(&rr, now);
-                        bwe_updated = true;
                     }
                     if bwe_updated {
                         {
