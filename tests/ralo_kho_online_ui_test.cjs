@@ -983,6 +983,103 @@ describe("Kho online UI — Tạo nguồn, kiểm tra giờ làm mới, hiển t
     assert.ok(updatedCard && updatedCard.textContent.includes("2 trang"), "renderKbList phải bỏ qua phần tử null và render card hợp lệ");
     assert.equal(env.pendingPollTimers().length, 0);
   });
+
+  it("hiển thị attempts (> 1) và ngày giữ bản cũ trong khối «Lỗi gần đây» và giữ nguyên item cũ không có metadata", async () => {
+    const pad = (n) => (n < 10 ? "0" + n : String(n));
+    const d = new Date(1765929600 * 1000);
+    const expectedDate = pad(d.getDate()) + "/" + pad(d.getMonth() + 1) + "/" + d.getFullYear();
+
+    const categories = [
+      {
+        id: "cat_retry_meta",
+        label: "Kho thử lại",
+        cong_khai: true,
+        source_type: "online",
+        source_config: {
+          online_url: "https://help.example.com/vi/",
+          online_refresh_time: "03:00",
+        },
+        doc_count: 1,
+        online_status: {
+          syncing: false,
+          page_count: 1,
+          error_count: 4,
+          last_sync_at: 1765929600,
+          recent_errors: [
+            { url: "https://help.example.com/vi/a", code: "http_loi", message: "HTTP 502", attempts: 3, kept_old_at: 1765929600 },
+            { url: "https://help.example.com/vi/b", code: "http_loi", message: "HTTP 502", attempts: 3 },
+            { url: "https://help.example.com/vi/c", code: "ai_xac_thuc_that_bai", message: "HTTP 403", attempts: 1, kept_old_at: 1765929600 },
+            { url: "https://help.example.com/vi/d", code: "http_loi", message: "HTTP 502" },
+          ],
+        },
+      },
+    ];
+
+    const api = async (url) => {
+      if (url === "/api/ai/sources") {
+        return { default_source_id: "gemini", sources: [{ id: "gemini", type: "openai_compat", name: "Gemini", has_key: true, state: "ok" }] };
+      }
+      if (url === "/api/ai/autoreply") {
+        return { bat_tong: false, cooldown_s: 30, min_confidence: 0.25, nguoi_la: {}, danh_ba: {}, nguoi_cu_the: [], nhom: [] };
+      }
+      if (url === "/api/ai/kb/categories") {
+        return { categories };
+      }
+      if (url === "/api/ai/kb/categories/cat_retry_meta/docs?preview=1&limit=3") {
+        return { docs: [] };
+      }
+      if (url.startsWith("/api/ai/autoreply/logs")) return { logs: [] };
+      return { ok: true };
+    };
+
+    const env = createMockEnv();
+    const root = await env.RaloAiSettings.renderAiSettings({
+      h: env.h,
+      svg: env.svg,
+      put: env.put,
+      section: env.section,
+      api,
+      toast: () => {},
+      uiConfirm: async () => true,
+      S: {},
+    });
+    env.document.body.append(root);
+    env.document.getElementById("ai-tab-autoreply").click();
+    await tick();
+
+    const card = root.querySelector('[data-cat-id="cat_retry_meta"]');
+    assert.ok(card, "Phải render card cat_retry_meta");
+    const rows = card.querySelectorAll(".ai-kb-online-error-row");
+    assert.equal(rows.length, 4, "Phải render đủ 4 dòng lỗi gần đây");
+
+    const rowTexts = Array.from(rows).map((r) => {
+      const msgEl = r.querySelector(".ai-kb-online-error-msg");
+      return msgEl ? msgEl.textContent : "";
+    });
+
+    assert.equal(
+      rowTexts[0],
+      "HTTP 502 (đã thử 3 lần, giữ bản cũ ngày " + expectedDate + ")",
+      "Item a phải hiển thị đủ số lần thử và ngày giữ bản cũ"
+    );
+    assert.equal(
+      rowTexts[1],
+      "HTTP 502 (đã thử 3 lần)",
+      "Item b không có kept_old_at chỉ hiển thị số lần thử"
+    );
+    assert.equal(rowTexts[1].includes("giữ bản cũ"), false);
+    assert.equal(
+      rowTexts[2],
+      "HTTP 403 (giữ bản cũ ngày " + expectedDate + ")",
+      "Item c có attempts=1 chỉ hiển thị giữ bản cũ, không hiển thị đã thử 1 lần"
+    );
+    assert.equal(rowTexts[2].includes("đã thử 1 lần"), false);
+    assert.equal(
+      rowTexts[3],
+      "HTTP 502",
+      "Item d không có attempts/kept_old_at không có dấu ngoặc"
+    );
+  });
 });
 
 describe("Kiểm tra tĩnh APK / Safari 15 / LUAT-BO-TEN.md cho phần Kho online", () => {

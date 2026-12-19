@@ -377,9 +377,21 @@ async fn execute(
         }
         "get_group_blocked_members" | "get_group_blocked_member" => {
             let gid = parse_gid_i32(body)?;
-            let page_i64 = parse_i64_default(body, &["page"], 0)?;
+            let payload_obj = body.get("payload").filter(|v| v.is_object());
+            let page_src = if body.get("page").is_some_and(|v| !v.is_null() && *v != "") {
+                body
+            } else {
+                payload_obj.unwrap_or(body)
+            };
+            let page_i64 = parse_i64_default(page_src, &["page"], 0)?;
             let page = u8::try_from(page_i64).map_err(|_| bad("page phai tu 0 den 255"))?;
-            let last_id_i64 = parse_i64_default(body, &["last_id", "lastId"], 0)?;
+            let last_src = ["last_id", "lastId"]
+                .iter()
+                .any(|&k| body.get(k).is_some_and(|v| !v.is_null() && *v != ""))
+                .then_some(body)
+                .or(payload_obj)
+                .unwrap_or(body);
+            let last_id_i64 = parse_i64_default(last_src, &["last_id", "lastId"], 0)?;
             if last_id_i64 < 0 || last_id_i64 > i64::from(i32::MAX) {
                 return Err(bad("last_id khong hop le"));
             }
@@ -739,10 +751,11 @@ async fn execute(
             if uids.is_empty() && phones.is_empty() {
                 return Err(bad("thieu members"));
             }
+            let member_types = parse_optional_i16_list(body, &["memberTypes", "member_types"])?;
             let params = map_mobile_err(
                 app,
                 session_gen,
-                build_add_user_to_group_params(gid, &uids, &phones),
+                build_add_user_to_group_params_with_types(gid, &uids, &member_types, &phones),
             )
             .await?;
             socket_checked(
@@ -1404,6 +1417,36 @@ fn parse_optional_ids_i32(body: &Value, keys: &[&str]) -> Result<Vec<i32>, Respo
         Value::Array(arr) if arr.is_empty() => Ok(Vec::new()),
         _ => parse_ids_i32(body, keys),
     }
+}
+
+fn parse_optional_i16_list(body: &Value, keys: &[&str]) -> Result<Vec<i16>, Response> {
+    let Some((key, val)) = keys
+        .iter()
+        .find_map(|&k| body.get(k).filter(|v| !v.is_null()).map(|v| (k, v)))
+    else {
+        return Ok(Vec::new());
+    };
+    let arr = match val {
+        Value::Array(items) => items,
+        Value::String(s) if s.trim().is_empty() => return Ok(Vec::new()),
+        _ => return Err(bad(&format!("{key} phai la mang so nguyen"))),
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = match item {
+            Value::Number(num) => num
+                .as_i64()
+                .ok_or_else(|| bad(&format!("{key} khong hop le")))?,
+            Value::String(s) => s
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| bad(&format!("{key} khong hop le")))?,
+            _ => return Err(bad(&format!("{key} khong hop le"))),
+        };
+        let v = i16::try_from(n).map_err(|_| bad(&format!("{key} vuot qua gioi han")))?;
+        out.push(v);
+    }
+    Ok(out)
 }
 
 fn parse_optional_str_list(body: &Value, keys: &[&str]) -> Result<Vec<String>, Response> {

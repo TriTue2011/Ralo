@@ -587,9 +587,9 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
 
     // 4. Gán máy chủ MCP cho danh_ba để sau đó kiểm tra tỉa ID khi xoá
     const friendCard = root.querySelector('[data-group-kind="danh_ba"]');
-    const friendModeSel = friendCard.querySelector('[data-ar-field="dung_cong_cu"]');
-    friendModeSel.value = "tools";
-    friendModeSel.dispatchEvent({ type: "change" });
+    const friendModeCb = friendCard.querySelector('input[data-ar-field="dung_cong_cu"]');
+    friendModeCb.checked = true;
+    friendModeCb.dispatchEvent({ type: "change" });
     const friendMcpCb = friendCard.querySelector('[data-mcp-server="thoi_tiet_ha_noi"]');
     assert.ok(friendMcpCb);
     friendMcpCb.checked = true;
@@ -707,18 +707,36 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     assert.equal(groupScopeWrap.hidden, false);
     assert.equal(groupMcpWrap.hidden, true);
 
-    // Chuyển danh_ba và nhom sang "tools"
-    const friendSel = friendCard.querySelector('[data-ar-field="dung_cong_cu"]');
-    friendSel.value = "tools";
-    friendSel.dispatchEvent({ type: "change" });
+    // Chuyển danh_ba sang cả 2 nguồn rồi sang chỉ MCP; nhom bật cả 2 nguồn (KB + MCP)
+    const friendKbCb = friendCard.querySelector('input[data-ar-field="dung_kb"]');
+    const friendMcpModeCb = friendCard.querySelector('input[data-ar-field="dung_cong_cu"]');
+    assert.equal(friendKbCb.checked, true);
+    assert.equal(friendMcpModeCb.checked, false);
+
+    friendMcpModeCb.checked = true;
+    friendMcpModeCb.dispatchEvent({ type: "change" });
+    assert.equal(friendScopeWrap.hidden, false, "Bật cả hai phải giữ scopeWrap");
+    assert.equal(friendMcpWrap.hidden, false, "Bật cả hai phải hiện mcpWrap");
+    assert.ok(friendCard.querySelector(".ai-src-row-model").textContent.includes("KB + Công cụ MCP"));
+
+    friendKbCb.checked = false;
+    friendKbCb.dispatchEvent({ type: "change" });
     assert.equal(friendScopeWrap.hidden, true);
     assert.equal(friendMcpWrap.hidden, false);
+    assert.ok(friendCard.querySelector(".ai-src-row-model").textContent.includes("Công cụ MCP"));
+
+    // Thử bỏ tích nốt nguồn cuối cùng -> giữ lại checked=true và hiện lỗi
+    friendMcpModeCb.checked = false;
+    friendMcpModeCb.dispatchEvent({ type: "change" });
+    assert.equal(friendMcpModeCb.checked, true, "Không được phép bỏ tích cả hai nguồn");
+    assert.equal(friendCard.querySelector(".ai-ar-source-mode-err").hidden, false);
+
     friendCard.querySelector('[data-mcp-server="crm_srv"]').checked = true;
 
-    const groupSel = groupRow.querySelector('[data-ar-field="dung_cong_cu"]');
-    groupSel.value = "tools";
-    groupSel.dispatchEvent({ type: "change" });
-    assert.equal(groupScopeWrap.hidden, true);
+    const groupMcpModeCb = groupRow.querySelector('input[data-ar-field="dung_cong_cu"]');
+    groupMcpModeCb.checked = true;
+    groupMcpModeCb.dispatchEvent({ type: "change" });
+    assert.equal(groupScopeWrap.hidden, false);
     assert.equal(groupMcpWrap.hidden, false);
     groupRow.querySelector('[data-mcp-server="crm_srv"]').checked = true;
 
@@ -729,27 +747,34 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
 
     const putCall = calls.find((c) => c.url === "/api/ai/autoreply" && c.method === "PUT");
     assert.ok(putCall);
+    assert.equal(putCall.body.danh_ba.dung_kb, false);
     assert.equal(putCall.body.danh_ba.dung_cong_cu, true);
     assert.deepEqual(Array.from(putCall.body.danh_ba.mcp_server_ids), ["crm_srv"]);
+    assert.equal(putCall.body.nhom[0].dung_kb, true);
     assert.equal(putCall.body.nhom[0].dung_cong_cu, true);
     assert.deepEqual(Array.from(putCall.body.nhom[0].mcp_server_ids), ["crm_srv"]);
     assert.equal(putCall.body.mcp_servers.length, 1);
     assert.equal(putCall.body.mcp_servers[0].id, "crm_srv");
 
-    // Chuyển lại "kb" -> hiện lại .ai-ar-scope-wrap và ẩn .ai-ar-mcp-wrap
+    // Sau render lại: bật lại dung_kb rồi bỏ dung_cong_cu -> hiện lại .ai-ar-scope-wrap và ẩn .ai-ar-mcp-wrap
     const friendCardAfter = root.querySelector('[data-group-kind="danh_ba"]');
-    const friendSelAfter = friendCardAfter.querySelector('[data-ar-field="dung_cong_cu"]');
-    assert.equal(friendSelAfter.value, "tools");
+    const friendKbAfter = friendCardAfter.querySelector('input[data-ar-field="dung_kb"]');
+    const friendMcpAfter = friendCardAfter.querySelector('input[data-ar-field="dung_cong_cu"]');
+    assert.equal(friendKbAfter.checked, false);
+    assert.equal(friendMcpAfter.checked, true);
     assert.equal(friendCardAfter.querySelector(".ai-ar-scope-wrap").hidden, true);
     assert.equal(friendCardAfter.querySelector(".ai-ar-mcp-wrap").hidden, false);
 
-    friendSelAfter.value = "kb";
-    friendSelAfter.dispatchEvent({ type: "change" });
+    friendKbAfter.checked = true;
+    friendKbAfter.dispatchEvent({ type: "change" });
+    friendMcpAfter.checked = false;
+    friendMcpAfter.dispatchEvent({ type: "change" });
     assert.equal(friendCardAfter.querySelector(".ai-ar-scope-wrap").hidden, false);
     assert.equal(friendCardAfter.querySelector(".ai-ar-mcp-wrap").hidden, true);
   });
 
   it("hiển thị dry-run test và nhật ký với dung_cong_cu, tools_used, loi_mcp và bo_qua_het_vong", async () => {
+    let dryRunMode = "tools_only";
     const api = async (url, method = "GET", body) => {
       if (url === "/api/ai/sources") {
         return {
@@ -807,11 +832,37 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
               outcome: "bo_qua_het_vong",
               reason: "het_vong_cong_cu",
             },
+            {
+              id: "log_dual_ok",
+              at: 1700000950,
+              sender_name: "Khách D",
+              dung_kb: true,
+              dung_cong_cu: true,
+              tools_used: ["tra_don"],
+              grounded: false,
+              outcome: "da_gui",
+              reply_text: "Đơn đã giao sáng nay.",
+            },
           ],
         };
       }
       if (url === "/api/ai/autoreply/test" && method === "POST") {
         if (!body || !body.confirm) return { error: "can_xac_nhan_lai", status: 403 };
+        if (dryRunMode === "dual_fallback") {
+          return {
+            matched: true,
+            group_kind: "danh_ba",
+            mode: "tu_gui",
+            dung_kb: true,
+            dung_cong_cu: true,
+            tools_used: ["thoi_tiet"],
+            tool_rounds: 1,
+            grounded: false,
+            confidence: 0.1,
+            snippets: [],
+            reply_preview: "Hà Nội 26°C từ MCP.",
+          };
+        }
         return {
           matched: true,
           group_kind: "danh_ba",
@@ -840,6 +891,7 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     const logsEl = env.document.getElementById("ai-ar-logs-list");
     const logsText = logsEl.textContent;
     assert.ok(logsText.includes("Công cụ MCP"), "Log dung_cong_cu phải hiển thị nhãn Công cụ MCP");
+    assert.ok(logsText.includes("KB + Công cụ MCP"), "Log chế độ kép phải hiển thị nhãn KB + Công cụ MCP");
     assert.equal(logsText.includes("Nối đất CHƯA ĐẠT"), false, "Log dung_cong_cu không được hiển thị Nối đất CHƯA ĐẠT");
     assert.ok(logsText.includes("Công cụ đã dùng: thoi_tiet, ngay_gio"));
     assert.ok(logsText.includes("Lỗi MCP"));
@@ -869,5 +921,19 @@ describe("MCP Tool-Calling UI — Máy chủ MCP, Ma trận công cụ, Dry-run 
     assert.equal(testOutText.includes("CHƯA ĐẠT nối đất"), false);
     assert.ok(testOutText.includes("Công cụ đã dùng: thoi_tiet"));
     assert.ok(testOutText.includes("Thời tiết Hà Nội 26°C."));
+
+    // 3. Dry-run test ở chế độ kép (KB + MCP fallback)
+    dryRunMode = "dual_fallback";
+    env.document.getElementById("ai-ar-test-btn").click();
+    await tick();
+    const dlg2 = env.document.querySelector(".fwd-dlg");
+    env.document.getElementById("ai-confirm-input").value = "pin-123";
+    dlg2.querySelector(".btn.primary").click();
+    await tick();
+
+    const dualOutText = env.document.getElementById("ai-ar-test-out").textContent;
+    assert.ok(dualOutText.includes("Chế độ: KB + Công cụ (MCP)"));
+    assert.ok(dualOutText.includes("KB thiếu → dùng MCP"));
+    assert.ok(dualOutText.includes("Hà Nội 26°C từ MCP."));
   });
 });

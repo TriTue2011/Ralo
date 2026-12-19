@@ -515,7 +515,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envA.hook.S.cm.loaded = true;
     await envA.hook.startBrowserCam();
 
-    const tickA = envA.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
+    const tickA = envA.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24));
     assert.ok(tickA, "camera capture interval must be active");
     tickA.fn();
     await flushMicrotasks();
@@ -544,7 +544,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envB.hook.S.cm.id = "503";
     envB.hook.S.cm.loaded = true;
     await envB.hook.startBrowserCam();
-    envB.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20)).fn();
+    envB.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24)).fn();
     await flushMicrotasks();
     assert.ok(envB.fetchCalls.some((c) => c.base === "/api/call/video/in/503"), "must recover via toDataURL when toBlob returns null");
     envB.hook.stopBrowserCam(false);
@@ -561,7 +561,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     envC.hook.S.cm.id = "504";
     envC.hook.S.cm.loaded = true;
     await envC.hook.startBrowserCam();
-    const tickC = envC.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
+    const tickC = envC.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24));
     for (let i = 0; i < 10; i++) {
       tickC.fn();
       await flushMicrotasks();
@@ -603,7 +603,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     assert.equal(env.createdVideos[0].playCalls, 2);
 
     // Advance 4.1s while videoWidth is still 0 -> surfaces [NoVideoFrame]
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24));
     env.advanceNow(4100);
     tick.fn();
     await flushMicrotasks();
@@ -701,7 +701,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     env.hook.S.cm.loaded = true;
 
     await env.hook.startBrowserCam();
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24));
     tick.fn();
     await flushMicrotasks();
 
@@ -783,7 +783,7 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     env.hook.S.cm.loaded = true;
     await env.hook.startBrowserCam();
 
-    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 20));
+    const tick = env.intervals.find((i) => !i.cleared && Math.round(i.ms) === Math.round(1000 / 24));
     // First frame OK
     tick.fn();
     await flushMicrotasks();
@@ -889,5 +889,200 @@ describe("macOS WebKit/WKWebView camera pipeline & diagnostics", () => {
     env.hook.S.cur = { id: "u1", type: "user", name: "Người Thử" };
     env.window.__raloMacOpenChatSearch();
     assert.equal(env.hook.S.chatSearch.open, true);
+  });
+
+  it("11. captures 1280x720@24fps without upscaling 640x480 and drops JPEG quality to 0.55 when >240KB", async () => {
+    // 11a & 11b: 1920x1080 source requests 1280x720@24 (max 30), paces at 1000/24, scales down to 1280x720 at q=0.78
+    const gumConstraints = [];
+    const blobCalls = [];
+    const stream1080 = makeMockStream();
+    const env1080 = createCamHarness({
+      videoWidth: 1920,
+      videoHeight: 1080,
+      mediaDevices: {
+        enumerateDevices: async () => [],
+        getUserMedia: async (c) => {
+          gumConstraints.push(JSON.parse(JSON.stringify(c)));
+          return stream1080;
+        },
+      },
+      onToBlob: (cb, mime, quality, canvas) => {
+        blobCalls.push({ width: canvas.width, height: canvas.height, mime, quality });
+        cb(new env1080.window.Blob([makeJpegBytes(0x78)], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    env1080.hook.S.calls.active = { call_id: "512", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    env1080.hook.S.cm.id = "512";
+    env1080.hook.S.cm.loaded = true;
+    await env1080.hook.startBrowserCam();
+
+    assert.deepEqual(gumConstraints, [
+      { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } }, audio: false },
+    ]);
+    const tick1080 = env1080.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    assert.ok(tick1080, "capture interval must be paced at 1000 / 24");
+    tick1080.fn();
+    await flushMicrotasks();
+
+    assert.equal(blobCalls.length, 1);
+    assert.equal(blobCalls[0].width, 1280);
+    assert.equal(blobCalls[0].height, 720);
+    assert.equal(blobCalls[0].quality, 0.78);
+    env1080.hook.stopBrowserCam(false);
+
+    // 11c: 640x480 smaller source must NOT be upscaled
+    const smallBlobCalls = [];
+    const stream480 = makeMockStream();
+    const env480 = createCamHarness({
+      videoWidth: 640,
+      videoHeight: 480,
+      mediaDevices: { enumerateDevices: async () => [], getUserMedia: async () => stream480 },
+      onToBlob: (cb, mime, quality, canvas) => {
+        smallBlobCalls.push({ width: canvas.width, height: canvas.height, quality });
+        cb(new env480.window.Blob([makeJpegBytes(0x48)], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    env480.hook.S.calls.active = { call_id: "513", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    env480.hook.S.cm.id = "513";
+    env480.hook.S.cm.loaded = true;
+    await env480.hook.startBrowserCam();
+
+    const tick480 = env480.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    tick480.fn();
+    await flushMicrotasks();
+
+    assert.equal(smallBlobCalls.length, 1);
+    assert.equal(smallBlobCalls[0].width, 640);
+    assert.equal(smallBlobCalls[0].height, 480);
+    assert.equal(smallBlobCalls[0].quality, 0.78);
+    env480.hook.stopBrowserCam(false);
+
+    // 11d: first JPEG > 240 * 1024 bytes falls back to quality 0.55 before POSTing
+    const oversizeCalls = [];
+    const streamBig = makeMockStream();
+    const oversizeBytes = new Uint8Array(240 * 1024 + 10);
+    oversizeBytes.set(makeJpegBytes(0x99), 0);
+    const fallbackBytes = makeJpegBytes(0x55);
+    const envBig = createCamHarness({
+      videoWidth: 1280,
+      videoHeight: 720,
+      mediaDevices: { enumerateDevices: async () => [], getUserMedia: async () => streamBig },
+      onToBlob: (cb, mime, quality, canvas) => {
+        oversizeCalls.push({ width: canvas.width, height: canvas.height, quality });
+        const payload = quality > 0.6 ? oversizeBytes : fallbackBytes;
+        cb(new envBig.window.Blob([payload], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    envBig.hook.S.calls.active = { call_id: "514", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    envBig.hook.S.cm.id = "514";
+    envBig.hook.S.cm.loaded = true;
+    await envBig.hook.startBrowserCam();
+
+    const tickBig = envBig.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    tickBig.fn();
+    await flushMicrotasks();
+
+    assert.deepEqual(oversizeCalls.map((c) => c.quality), [0.78, 0.55]);
+    const postBig = envBig.fetchCalls.find((c) => c.base === "/api/call/video/in/514");
+    assert.ok(postBig, "must POST fallback frame after re-encoding at quality 0.55");
+    assert.equal(postBig.body.size, fallbackBytes.length);
+    envBig.hook.stopBrowserCam(false);
+  });
+
+  it("11e & 11f. keeps stepping down JPEG quality/canvas size to <=256KiB and drops frame locally without stopping camera when still >256KiB", async () => {
+    // 11e: 0.78, 0.55, and 0.4 all return 260 * 1024 bytes (> 256 KiB); stepping down further to 0.28 returns <= 256 KiB
+    const hardOversizeBytes = new Uint8Array(260 * 1024);
+    hardOversizeBytes.set(makeJpegBytes(0x9a), 0);
+    const smallFallbackBytes = makeJpegBytes(0x28);
+
+    const stepDownCalls = [];
+    const streamStepDown = makeMockStream();
+    const envStepDown = createCamHarness({
+      videoWidth: 1280,
+      videoHeight: 720,
+      mediaDevices: { enumerateDevices: async () => [], getUserMedia: async () => streamStepDown },
+      onToBlob: (cb, mime, quality, canvas) => {
+        stepDownCalls.push({ width: canvas.width, height: canvas.height, quality });
+        const payload = quality > 0.3 && canvas.width >= 1280 ? hardOversizeBytes : smallFallbackBytes;
+        cb(new envStepDown.window.Blob([payload], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    envStepDown.hook.S.calls.active = { call_id: "515", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    envStepDown.hook.S.cm.id = "515";
+    envStepDown.hook.S.cm.loaded = true;
+    await envStepDown.hook.startBrowserCam();
+
+    const tickStepDown = envStepDown.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    tickStepDown.fn();
+    await flushMicrotasks(80);
+
+    assert.deepEqual(stepDownCalls.map((c) => c.quality), [0.78, 0.55, 0.4, 0.28]);
+    const postStepDown = envStepDown.fetchCalls.find((c) => c.base === "/api/call/video/in/515");
+    assert.ok(postStepDown, "must POST frame once quality step-down produces <= 256 KiB");
+    assert.ok(postStepDown.body.size <= 256 * 1024);
+    assert.equal(postStepDown.body.size, smallFallbackBytes.length);
+    envStepDown.hook.stopBrowserCam(false);
+
+    // 11e (canvas downscale branch): all qualities at 1280x720 stay > 256 KiB, resized canvas (< 1280) succeeds <= 256 KiB
+    const resizeCalls = [];
+    const streamResize = makeMockStream();
+    const envResize = createCamHarness({
+      videoWidth: 1280,
+      videoHeight: 720,
+      mediaDevices: { enumerateDevices: async () => [], getUserMedia: async () => streamResize },
+      onToBlob: (cb, mime, quality, canvas) => {
+        resizeCalls.push({ width: canvas.width, height: canvas.height, quality });
+        const payload = canvas.width < 1280 ? smallFallbackBytes : hardOversizeBytes;
+        cb(new envResize.window.Blob([payload], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    envResize.hook.S.calls.active = { call_id: "516", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    envResize.hook.S.cm.id = "516";
+    envResize.hook.S.cm.loaded = true;
+    await envResize.hook.startBrowserCam();
+
+    const tickResize = envResize.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    tickResize.fn();
+    await flushMicrotasks(80);
+
+    assert.ok(resizeCalls.some((c) => c.width < 1280 && c.height < 720), "must downscale canvas when all full-res qualities exceed 256 KiB");
+    const postResize = envResize.fetchCalls.find((c) => c.base === "/api/call/video/in/516");
+    assert.ok(postResize, "must POST frame once downscaled canvas produces <= 256 KiB");
+    assert.ok(postResize.body.size <= 256 * 1024);
+    assert.equal(postResize.body.size, smallFallbackBytes.length);
+    envResize.hook.stopBrowserCam(false);
+
+    // 11f: every encode attempt (including lowest quality and downscaled canvas) returns 260 * 1024 bytes -> skip POST, keep camera active
+    const dropCalls = [];
+    const streamDrop = makeMockStream();
+    const envDrop = createCamHarness({
+      videoWidth: 1280,
+      videoHeight: 720,
+      mediaDevices: { enumerateDevices: async () => [], getUserMedia: async () => streamDrop },
+      onToBlob: (cb, mime, quality, canvas) => {
+        dropCalls.push({ width: canvas.width, height: canvas.height, quality });
+        cb(new envDrop.window.Blob([hardOversizeBytes], { type: mime || "image/jpeg" }));
+      },
+    });
+    await flushMicrotasks();
+    envDrop.hook.S.calls.active = { call_id: "517", thread_id: "u1", type: "video", status: "answered", answered_at: 10, media: { settling: false } };
+    envDrop.hook.S.cm.id = "517";
+    envDrop.hook.S.cm.loaded = true;
+    await envDrop.hook.startBrowserCam();
+
+    const tickDrop = envDrop.intervals.find((i) => !i.cleared && Math.abs(i.ms - 1000 / 24) < 0.01);
+    tickDrop.fn();
+    await flushMicrotasks(80);
+
+    assert.ok(dropCalls.length >= 9, "must exhaust quality and downscale retries before dropping frame");
+    const videoPosts = envDrop.fetchCalls.filter((c) => c.base.startsWith("/api/call/video/in/"));
+    assert.equal(videoPosts.length, 0, "must NOT POST frame to /api/call/video/in/... when still > 256 KiB");
+    assert.equal(envDrop.hook.S.cm.bcam, true, "must keep browser camera running after skipping oversize frame");
+    envDrop.hook.stopBrowserCam(false);
   });
 });

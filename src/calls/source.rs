@@ -575,12 +575,13 @@ pub struct Input {
     pub test: bool,
     file: Option<std::fs::File>,
     http: Option<reqwest::Response>,
+    http_prefix: Vec<u8>,
     rtsp: Option<Rtsp>,
     browser: Option<std::sync::Arc<super::browser_cam::BrowserFeed>>,
 }
 impl Input {
     pub async fn prepare(source: Source, allow_loopback: bool) -> Result<Self, ()> {
-        let mut input = Self { args: Vec::new(), test: false, file: None, http: None, rtsp: None, browser: None };
+        let mut input = Self { args: Vec::new(), test: false, file: None, http: None, http_prefix: Vec::new(), rtsp: None, browser: None };
         let args: &[&str] = match source {
             Source::Test => { input.test = true; &[] }
             Source::File(file) => {
@@ -589,7 +590,16 @@ impl Input {
             }
             Source::Browser(feed) => {
                 input.browser = Some(feed);
-                &["-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-f", "mjpeg", "-framerate", "20", "-i", "pipe:0"]
+                input.args = ["-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-f", "mjpeg", "-framerate"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain([
+                        super::browser_cam::FEED_FPS.to_string(),
+                        "-i".to_owned(),
+                        "pipe:0".to_owned(),
+                    ])
+                    .collect();
+                return Ok(input);
             }
             Source::Network(url) if matches!(url.scheme(), "http" | "https") => {
                 input.http = Some(http(url, allow_loopback).await?);
@@ -625,7 +635,7 @@ impl Input {
             // macOS: /dev/fd/0 là dup nên chia sẻ offset với các bản try_clone (replay) — luôn bắt đầu từ đầu tệp.
             let _ = crate::fd_path::rewind(&mut file);
             Stdio::from(file)
-        } else if self.http.is_some() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
+        } else if self.http.is_some() || !self.http_prefix.is_empty() || self.browser.is_some() { Stdio::piped() } else { Stdio::null() };
         Command::new(binary).args(args).env_remove("http_proxy").env_remove("https_proxy")
             .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").stdin(stdin)
             .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()
@@ -635,13 +645,45 @@ impl Input {
         self.spawn_command(super::video::ffmpeg_bin(), args)
     }
 
+    /// Stream up to `max_bytes` from the live HTTP response into a probe stdin while keeping
+    /// every consumed chunk in `http_prefix` so `feed()` replays from byte 0 on the same GET.
+    pub async fn feed_http_probe_prefix(&mut self, stdin: &mut ChildStdin, max_bytes: usize) {
+        loop {
+            if self.http_prefix.len() >= max_bytes {
+                break;
+            }
+            let Some(response) = self.http.as_mut() else {
+                break;
+            };
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = max_bytes.saturating_sub(self.http_prefix.len());
+                    self.http_prefix.extend_from_slice(&chunk);
+                    let to_write = chunk.len().min(remaining);
+                    if to_write == 0 || stdin.write_all(&chunk[..to_write]).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.http = None;
+                    break;
+                }
+            }
+        }
+    }
+
     pub async fn feed(self, stdin: Option<ChildStdin>) -> Result<(), ()> {
         if let Some(rtsp) = self.rtsp { return rtsp.run().await; }
         if let Some(feed) = self.browser { return feed.feed(stdin.ok_or(())?).await; }
-        let Some(mut response) = self.http else { return Ok(()); };
+        if self.http.is_none() && self.http_prefix.is_empty() { return Ok(()); }
         let mut stdin = stdin.ok_or(())?;
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            stdin.write_all(&chunk).await.map_err(|_| ())?;
+        if !self.http_prefix.is_empty() {
+            stdin.write_all(&self.http_prefix).await.map_err(|_| ())?;
+        }
+        if let Some(mut response) = self.http {
+            while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+                stdin.write_all(&chunk).await.map_err(|_| ())?;
+            }
         }
         stdin.shutdown().await.map_err(|_| ())
     }
@@ -1147,13 +1189,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_source_uses_nobuffer_mjpeg_framerate_20_without_wallclock_timestamps() {
+    async fn browser_source_uses_nobuffer_mjpeg_feed_fps_without_wallclock_timestamps() {
         let input = Input::prepare(
             Source::Browser(crate::calls::browser_cam::BrowserFeed::new()),
             false,
         )
         .await
         .unwrap();
+        assert_eq!(crate::calls::browser_cam::FEED_FPS, 24u64);
+        let expected_fps = crate::calls::browser_cam::FEED_FPS.to_string();
         assert_eq!(
             input.args,
             [
@@ -1164,7 +1208,7 @@ mod tests {
                 "-f",
                 "mjpeg",
                 "-framerate",
-                "20",
+                expected_fps.as_str(),
                 "-i",
                 "pipe:0",
             ]
@@ -1225,5 +1269,52 @@ mod tests {
         );
         assert_eq!(rtsp_input.args.len(), 16);
         assert!(rtsp_input.args[15].starts_with("rtsp://127.0.0.1:"));
+    }
+
+    #[tokio::test]
+    async fn http_probe_prefix_replays_full_body_from_single_get() {
+        use tokio::io::AsyncReadExt;
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0u64));
+        let hits_route = std::sync::Arc::clone(&hits);
+        let server = crate::test_support::FakeZalo::spawn(axum::Router::new().route(
+            "/once",
+            axum::routing::get(move || {
+                let hits_inner = std::sync::Arc::clone(&hits_route);
+                async move {
+                    let n = hits_inner.fetch_add(1u64, std::sync::atomic::Ordering::SeqCst) + 1u64;
+                    if n == 1u64 {
+                        (axum::http::StatusCode::OK, b"abcdef0123456789".as_slice())
+                    } else {
+                        (axum::http::StatusCode::GONE, b"".as_slice())
+                    }
+                }
+            }),
+        ))
+        .await;
+        let url = Url::parse(&format!("http://{}/once", server.addr)).unwrap();
+        let mut input = super::Input::prepare(super::Source::Network(url), true).await.unwrap();
+
+        let mut probe_child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut probe_stdin = probe_child.stdin.take().unwrap();
+        input.feed_http_probe_prefix(&mut probe_stdin, 6usize).await;
+        drop(probe_stdin);
+        let probe_out = probe_child.wait_with_output().await.unwrap();
+        assert_eq!(probe_out.stdout, b"abcdef");
+
+        let mut enc_child = input.spawn_command(std::ffi::OsString::from("cat"), Vec::new()).unwrap();
+        let enc_stdin = enc_child.stdin.take();
+        let mut enc_stdout = enc_child.stdout.take().unwrap();
+        input.feed(enc_stdin).await.unwrap();
+        let mut full_body = Vec::new();
+        enc_stdout.read_to_end(&mut full_body).await.unwrap();
+        let _ = enc_child.wait().await;
+        assert_eq!(full_body, b"abcdef0123456789");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1u64);
     }
 }

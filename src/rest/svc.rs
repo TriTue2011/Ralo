@@ -58,6 +58,7 @@ pub(super) fn has_mobile_handler(action: &str) -> bool {
                 | "delete_message"
                 | "add_reaction"
                 | "send_sticker"
+                | "send_location"
                 | "get_group_info"
                 | "get_own_id"
                 | "get_user_info"
@@ -66,11 +67,11 @@ pub(super) fn has_mobile_handler(action: &str) -> bool {
 }
 /// B8: phan loai handler theo dung thu tu nhanh trong `dispatch`
 /// (manual -> upload -> wire -> zca -> multistep -> legacy -> native ->
-/// chua_trien_khai). Moi action chi thuoc mot loai; unverified = zca hoac
+/// mobile_only -> chua_trien_khai). Moi action chi thuoc mot loai; unverified = zca hoac
 /// multistep (dispatch danh dau `unverified: true` cho hai loai nay).
 pub(super) fn handler_summary() -> Value {
     let mut counts = serde_json::Map::new();
-    for kind in ["manual", "upload", "wire", "zca", "multistep", "legacy", "native", "chua_trien_khai"] {
+    for kind in ["manual", "upload", "wire", "zca", "multistep", "legacy", "native", "mobile_only", "chua_trien_khai"] {
         counts.insert(kind.to_owned(), json!(0));
     }
     let mut unverified: Vec<String> = Vec::new();
@@ -89,6 +90,8 @@ pub(super) fn handler_summary() -> Value {
             "legacy"
         } else if entry.native {
             "native"
+        } else if entry.mobile_only {
+            "mobile_only"
         } else {
             "chua_trien_khai"
         };
@@ -116,22 +119,14 @@ fn ids(value:&Value)->Result<Vec<String>,Response>{
 }
 fn reaction(body:&Value)->Result<(i64,String),Response>{
     let icon=text(body,"icon")?.trim();
-    let mapped=match icon {
-        "haha"=>(0,":>"),"like"=>(3,"/-strong"),"heart"=>(5,"/-heart"),"wow"=>(32,":o"),"cry"=>(2,":-(("),"angry"=>(20,":-h"),
-        "kiss"=>(8,":-*"),"tears_of_joy"=>(7,":')"),"shit"=>(66,"/-shit"),"rose"=>(120,"/-rose"),"broken_heart"=>(65,"/-break"),"dislike"=>(4,"/-weak"),
-        "love"=>(29,";xx"),"confused"=>(51,";-/"),"wink"=>(45,";-)"),"fade"=>(121,"/-fade"),"sun"=>(67,"/-li"),"birthday"=>(126,"/-bd"),
-        "bomb"=>(127,"/-bome"),"ok"=>(68,"/-ok"),"peace"=>(69,"/-v"),"thanks"=>(70,"/-thanks"),"punch"=>(71,"/-punch"),"share"=>(72,"/-share"),"pray"=>(73,"_()_"),
-        "no"=>(131,"/-no"),"bad"=>(132,"/-bad"),"love_you"=>(133,"/-loveu"),"sad"=>(1,"--b"),"very_sad"=>(16,":(("),"cool"=>(21,"x-)"),
-        "nerd"=>(22,"8-)"),"big_smile"=>(23,";-d"),"sunglasses"=>(26,"b-)"),"neutral"=>(30,":--|"),"sad_face"=>(35,"p-("),"bye"=>(36,":-bye"),
-        "sleepy"=>(38,"|-)"),"wipe"=>(39,":wipe"),"dig"=>(42,":-dig"),"anguish"=>(44,"&-("),"handclap"=>(46,":handclap"),"angry_face"=>(47,">-("),
-        "f_chair"=>(48,":-f"),"l_chair"=>(49,":-l"),"r_chair"=>(50,":-r"),"silent"=>(52,";-x"),"surprise"=>(53,":-o"),"embarrassed"=>(54,";-s"),
-        "afraid"=>(60,";-a"),"sad2"=>(61,":-<"),"big_laugh"=>(62,":))"),"rich"=>(63,"$-)"),"beer"=>(99,"/-beer"),
-        "none"=>(-1,""),
-        _=>{
-            let value=body["r_type"].as_i64().or_else(||body["r_type"].as_str()?.trim().parse::<i64>().ok()).ok_or_else(||bad("r_type phai la so"))?;
-            let icon=if value==-1{text(body,"r_icon")?.trim().to_owned()}else{id(body,"r_icon")?};
-            return Ok((value,icon));
-        },
+    let mapped=if icon=="none"{
+        (-1_i64,"")
+    }else if let Some(&(_,r_type,r_icon))=crate::zalo::rich_text::REACTION_ICONS.iter().find(|&&(k,_,_)|k==icon){
+        (r_type,r_icon)
+    }else{
+        let value=body["r_type"].as_i64().or_else(||body["r_type"].as_str()?.trim().parse::<i64>().ok()).ok_or_else(||bad("r_type phai la so"))?;
+        let icon=if value==-1{text(body,"r_icon")?.trim().to_owned()}else{id(body,"r_icon")?};
+        return Ok((value,icon));
     };Ok((mapped.0,mapped.1.into()))
 }
 pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String>,request:Request)->Response {
@@ -179,11 +174,17 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
         }
         return mobile_dispatch(&app, &action, request).await;
     }
-    let receive=match send::receiving(&app,&request){Ok(r)=>r,Err(e)=>return e};
+    if !super::authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
     if action.is_empty() || !action.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         || !include_str!("svc_actions.txt").split_whitespace().any(|a|a==action) {
         return error(StatusCode::NOT_FOUND,"action_khong_hop_le");
     }
+    if let Err(e) = super::account_mode::require(app.zalo.mode(), &action) {
+        return e;
+    }
+    let receive=match send::receiving(&app,&request){Ok(r)=>r,Err(e)=>return e};
     let Some(entry) = wire::ENTRIES.get(&action) else {
         return error(StatusCode::NOT_IMPLEMENTED,"chua_trien_khai");
     };
@@ -364,7 +365,16 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
             response["source"]=json!("zca");
             response["unverified"]=json!(true);
         }
-        if ralo_seconds > 0 && matches!(action.as_str(), "send_sticker" | "quote_message") {
+        let (quote_text, quote_mentions) = if action == "quote_message" {
+            let qt = crate::zalo::cursor::text(&body["text"]).trim().to_owned();
+            let qm = crate::zalo::chat::mentions(&qt, &body["mentions"]).unwrap_or_default();
+            (qt, qm)
+        } else {
+            (String::new(), Vec::new())
+        };
+        if (ralo_seconds > 0 || (action == "quote_message" && !quote_mentions.is_empty()))
+            && matches!(action.as_str(), "send_sticker" | "quote_message")
+        {
             let (kind_str, thread_id) = match sent_target {
                 Some((k, t)) => (k, t),
                 None => {
@@ -384,13 +394,8 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
                 sent_cid.map(|c| c.to_string()).unwrap_or_default()
             };
             let own = receive.chat.own();
-            let quote_text = if action == "quote_message" {
-                send::text(&body, "text").unwrap_or("").trim().to_owned()
-            } else {
-                String::new()
-            };
             let ts_val = sent_cid.unwrap_or_else(|| (crate::auth::now() * 1000.0) as u64);
-            let local_msg = json!({
+            let mut local_msg = json!({
                 "id": mid,
                 "client_id": cid_str,
                 "sender_id": own,
@@ -408,20 +413,32 @@ pub(super) async fn dispatch(State(app):State<Arc<App>>,Path(action):Path<String
                     "msgType": if action == "send_sticker" { "chat.sticker" } else { "webchat" },
                 }
             });
-            let _ = send::attach_ralo_auto_delete_msg(
-                &app.zalo.deletion,
-                kind_str,
-                &thread_id,
-                local_msg,
-                &mut response,
-                ralo_seconds,
-                &ralo_mode,
-            )
-            .await;
-            if let Some((eff, is_group)) = pc_effective_ttl {
-                send::attach_effective_ttl_fields(&mut response, eff, is_group);
+            if kind_str == "group" && !quote_mentions.is_empty() {
+                local_msg["mentions"] = json!(quote_mentions);
+                local_msg["raw"]["mentions"] = json!(quote_mentions);
             }
-            return send::send_json_response(response);
+            if ralo_seconds > 0 {
+                let _ = send::attach_ralo_auto_delete_msg(
+                    &app.zalo.deletion,
+                    kind_str,
+                    &thread_id,
+                    local_msg,
+                    &mut response,
+                    ralo_seconds,
+                    &ralo_mode,
+                )
+                .await;
+                if let Some((eff, is_group)) = pc_effective_ttl {
+                    send::attach_effective_ttl_fields(&mut response, eff, is_group);
+                }
+                return send::send_json_response(response);
+            } else if kind_str == "group" && !thread_id.is_empty() && !mid.is_empty() {
+                let store = receive.ingress.store.clone();
+                let k = kind_str.to_owned();
+                let t = thread_id.clone();
+                let m = local_msg.clone();
+                let _ = tokio::task::spawn_blocking(move || store.record(&k, &t, &m)).await;
+            }
         }
         if let Some((eff, is_group)) = pc_effective_ttl {
             send::attach_effective_ttl_fields(&mut response, eff, is_group);
@@ -1367,6 +1384,18 @@ async fn mobile_dispatch(app: &App, action: &str, request: Request) -> Response 
                     return send::send_json_response(resp);
                 }
                 Err(e) => Err(mobile_err_resp(e)),
+            }
+        }
+        "send_location" => {
+            let thread = match id(&body, "thread_id") { Ok(v) => v, Err(e) => return e };
+            match send::mobile_sendlocation_body(app, thread, body).await {
+                Ok(mut resp) => {
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("action".to_owned(), json!(action));
+                    }
+                    return send::send_json_response(resp);
+                }
+                Err(e) => return e,
             }
         }
         "get_user_info" => 'prof: {

@@ -22,8 +22,9 @@ use crate::{
     ai::{
         AiStore,
         autoreply::{
-            AutoReplyConfig, AutoReplyLogEntry, AutoReplyService, GroundingCheck, GroupRule,
-            IncomingMessage, MatchDecision, McpServerConfig, ReplyMode, SpecificRule,
+            AutoReplyConfig, AutoReplyLogEntry, AutoReplyService, DEFAULT_INSUFFICIENT_DATA_REPLY,
+            DEFAULT_UNPRICED_CONTACT_REPLY, GroundingCheck, GroupRule, IncomingMessage,
+            MatchDecision, McpServerConfig, ReplyMode, SpecificRule,
             build_grounded_autoreply_prompts, build_grounding_check_prompts, match_rule,
             parse_grounding_check_json,
         },
@@ -504,12 +505,14 @@ async fn grounding_gate_autosend_draft_cooldown_antiloop_and_logs() {
     assert_eq!(ai_calls.load(Ordering::Relaxed), 0);
     assert!(sent_msgs.lock().unwrap().is_empty());
 
-    // 2) Grounded query but AI answers KHONG_DU_DU_LIEU -> MUST NOT send
+    // 2) Grounded query but AI answers KHONG_DU_DU_LIEU in TuGui mode -> sends fallback reply when enabled
     *next_reply.lock().unwrap() = "KHONG_DU_DU_LIEU".to_owned();
     let grounded_q = base_incoming("Giá gói cơ bản bao nhiêu?");
+    let mut fallback_q = base_incoming("Giá gói cơ bản bao nhiêu?");
+    fallback_q.thread_id = "friend-fallback".to_owned();
     let sent_c = sent_msgs.clone();
     let out2 = svc
-        .process_incoming(&ai, &grounded_q, move |tt, tid, msg| {
+        .process_incoming(&ai, &fallback_q, move |tt, tid, msg| {
             let sent_c = sent_c.clone();
             async move {
                 sent_c.lock().unwrap().push((tt, tid, msg));
@@ -518,9 +521,20 @@ async fn grounding_gate_autosend_draft_cooldown_antiloop_and_logs() {
         })
         .await;
     assert_eq!(out2.outcome, "bo_qua_khong_du_du_lieu");
-    assert!(!out2.sent);
-    assert_eq!(ai_calls.load(Ordering::Relaxed), 1);
-    assert!(sent_msgs.lock().unwrap().is_empty());
+    assert_eq!(out2.reason, "ai_khong_du_du_lieu");
+    assert!(out2.sent);
+    assert_eq!(
+        out2.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+    assert!(out2.log_entry.as_ref().unwrap().da_gui_cau_cho);
+    assert_eq!(ai_calls.load(Ordering::Relaxed), 1_usize);
+    {
+        let msgs = sent_msgs.lock().unwrap();
+        assert_eq!(msgs.len(), 1_usize);
+        assert_eq!(msgs[0].2, DEFAULT_INSUFFICIENT_DATA_REPLY);
+    }
+    sent_msgs.lock().unwrap().clear();
 
     // 3) Stranger in goi_y mode -> AI called, draft logged, NEVER sent
     *next_reply.lock().unwrap() = "Giá gói cơ bản là 199.000đ/tháng ạ.".to_owned();
@@ -1906,6 +1920,7 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
                 ai_source_id: "s1".to_owned(),
                 che_do: ReplyMode::GoiY,
                 data_scope: Vec::new(),
+                dung_kb: false,
                 dung_cong_cu: true,
                 mcp_server_ids: vec!["mcp1".to_owned()],
                 ..Default::default()
@@ -1915,12 +1930,14 @@ async fn tool_calling_loop_sends_reply_bounds_rounds_empty_cooldown_and_antiloop
                 ai_source_id: "s1".to_owned(),
                 che_do: ReplyMode::TuGui,
                 data_scope: Vec::new(),
+                dung_kb: false,
                 dung_cong_cu: true,
                 mcp_server_ids: vec!["mcp1".to_owned()],
                 ..Default::default()
             },
             nguoi_cu_the: Vec::new(),
             nhom: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2592,6 +2609,9 @@ fn grounding_check_parser_and_legacy_deserialization() {
             matched_keywords: vec!["gia".to_owned()],
         }],
         reason: "ok",
+        catalog: None,
+        catalog_only: false,
+        summary: None,
     };
     let long_reply = format!(
         "{}Miễn phí giao hàng toàn quốc",
@@ -2621,6 +2641,7 @@ fn grounding_check_parser_and_legacy_deserialization() {
     assert!(!old_cfg.danh_ba.chi_noi_dung);
     assert!(!old_cfg.nguoi_cu_the[0].chi_noi_dung);
     assert!(!old_cfg.nhom[0].chi_noi_dung);
+    assert!(old_cfg.gui_cau_chua_du_thong_tin);
 
     let old_log: AutoReplyLogEntry = serde_json::from_str(
         r##"{
@@ -2648,6 +2669,66 @@ fn grounding_check_parser_and_legacy_deserialization() {
     .unwrap();
     assert!(!old_log.chi_noi_dung);
     assert!(old_log.kiem_can_cu.is_none());
+    assert!(old_log.dung_kb);
+    assert!(!old_log.dung_cong_cu);
+
+    let old_mcp_log: AutoReplyLogEntry = serde_json::from_str(
+        r##"{
+            "id": "l1",
+            "at": 1700000000,
+            "thread_type": "user",
+            "thread_id": "u1",
+            "sender_id": "u1",
+            "sender_name": "A",
+            "group_kind": "danh_ba",
+            "ai_source_id": "s1",
+            "ai_source_name": "OpenAI",
+            "category_id": "c1",
+            "category_label": "Giá",
+            "grounded": true,
+            "confidence": 0.9,
+            "mode": "tu_gui",
+            "outcome": "da_gui",
+            "reason": "ok",
+            "incoming_preview": "xin giá",
+            "reply_text": "199k",
+            "citations": [],
+            "dung_cong_cu": true
+        }"##,
+    )
+    .unwrap();
+    assert!(!old_mcp_log.dung_kb);
+    assert!(old_mcp_log.dung_cong_cu);
+
+    let explicit_off_log: AutoReplyLogEntry = serde_json::from_str(
+        r##"{
+            "id": "l1",
+            "at": 1700000000,
+            "thread_type": "user",
+            "thread_id": "u1",
+            "sender_id": "u1",
+            "sender_name": "A",
+            "group_kind": "danh_ba",
+            "ai_source_id": "s1",
+            "ai_source_name": "OpenAI",
+            "category_id": "c1",
+            "category_label": "Giá",
+            "grounded": true,
+            "confidence": 0.9,
+            "mode": "tu_gui",
+            "outcome": "da_gui",
+            "reason": "ok",
+            "incoming_preview": "xin giá",
+            "reply_text": "199k",
+            "citations": [],
+            "dung_kb": false,
+            "dung_cong_cu": false
+        }"##,
+    )
+    .unwrap();
+    assert!(!explicit_off_log.dung_kb);
+    assert!(!explicit_off_log.dung_cong_cu);
+    assert!(!old_log.da_gui_cau_cho);
 }
 
 #[tokio::test]
@@ -2907,6 +2988,7 @@ async fn chi_noi_dung_overrides_tools_and_enforces_grounding_check() {
                     allow_private: true,
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3503,4 +3585,3052 @@ async fn rest_kb_online_sync_and_preview_endpoints() {
         assert!(p_str.contains("Nguồn: https://kb.example.com/help/"));
         assert!(p_str.contains(&format!("# Muc {}", idx + 1_usize)));
     }
+}
+
+#[test]
+fn source_mode_legacy_deserialization_and_validation() {
+    // 1) JSON cũ thiếu `dung_kb` cho GroupRule & SpecificRule
+    let g_tools: GroupRule =
+        serde_json::from_str(r##"{"bat":true,"dung_cong_cu":true}"##).unwrap();
+    assert!(!g_tools.dung_kb);
+    assert!(g_tools.dung_cong_cu);
+
+    let g_kb_only: GroupRule =
+        serde_json::from_str(r##"{"bat":true,"dung_cong_cu":false}"##).unwrap();
+    assert!(g_kb_only.dung_kb);
+    assert!(!g_kb_only.dung_cong_cu);
+
+    let g_missing_both: GroupRule = serde_json::from_str(r##"{"bat":true}"##).unwrap();
+    assert!(g_missing_both.dung_kb);
+    assert!(!g_missing_both.dung_cong_cu);
+
+    let g_both_true: GroupRule =
+        serde_json::from_str(r##"{"bat":true,"dung_kb":true,"dung_cong_cu":true}"##).unwrap();
+    assert!(g_both_true.dung_kb);
+    assert!(g_both_true.dung_cong_cu);
+
+    let s_tools: SpecificRule =
+        serde_json::from_str(r##"{"id":"u1","bat":true,"dung_cong_cu":true}"##).unwrap();
+    assert!(!s_tools.dung_kb);
+    assert!(s_tools.dung_cong_cu);
+
+    let s_kb_only: SpecificRule =
+        serde_json::from_str(r##"{"id":"u1","bat":true,"dung_cong_cu":false}"##).unwrap();
+    assert!(s_kb_only.dung_kb);
+    assert!(!s_kb_only.dung_cong_cu);
+
+    let s_missing_both: SpecificRule =
+        serde_json::from_str(r##"{"id":"u1","bat":true}"##).unwrap();
+    assert!(s_missing_both.dung_kb);
+    assert!(!s_missing_both.dung_cong_cu);
+
+    assert!(serde_json::from_str::<SpecificRule>(r##"{"bat":true}"##).is_err());
+
+    // 2) save_config từ chối dung_kb=false && dung_cong_cu=false ở mọi loại quy tắc (kể cả bat=false)
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-source-mode-1111",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+    let svc = AutoReplyService::new(&root.0);
+
+    for bat_flag in [true, false] {
+        let mut cfg_nl = AutoReplyConfig::default();
+        cfg_nl.nguoi_la = GroupRule {
+            bat: bat_flag,
+            ai_source_id: if bat_flag {
+                "s1".to_owned()
+            } else {
+                String::new()
+            },
+            dung_kb: false,
+            dung_cong_cu: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.save_config(&ai, cfg_nl).unwrap_err(),
+            "phai_chon_it_nhat_mot_nguon"
+        );
+
+        let mut cfg_db = AutoReplyConfig::default();
+        cfg_db.danh_ba = GroupRule {
+            bat: bat_flag,
+            ai_source_id: if bat_flag {
+                "s1".to_owned()
+            } else {
+                String::new()
+            },
+            dung_kb: false,
+            dung_cong_cu: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.save_config(&ai, cfg_db).unwrap_err(),
+            "phai_chon_it_nhat_mot_nguon"
+        );
+
+        let mut cfg_nct = AutoReplyConfig::default();
+        cfg_nct.nguoi_cu_the = vec![SpecificRule {
+            id: "u-specific".to_owned(),
+            bat: bat_flag,
+            ai_source_id: if bat_flag {
+                "s1".to_owned()
+            } else {
+                String::new()
+            },
+            dung_kb: false,
+            dung_cong_cu: false,
+            ..Default::default()
+        }];
+        assert_eq!(
+            svc.save_config(&ai, cfg_nct).unwrap_err(),
+            "phai_chon_it_nhat_mot_nguon"
+        );
+
+        let mut cfg_nhom = AutoReplyConfig::default();
+        cfg_nhom.nhom = vec![SpecificRule {
+            id: "g-specific".to_owned(),
+            bat: bat_flag,
+            ai_source_id: if bat_flag {
+                "s1".to_owned()
+            } else {
+                String::new()
+            },
+            dung_kb: false,
+            dung_cong_cu: false,
+            ..Default::default()
+        }];
+        assert_eq!(
+            svc.save_config(&ai, cfg_nhom).unwrap_err(),
+            "phai_chon_it_nhat_mot_nguon"
+        );
+    }
+
+    // 3) chi_noi_dung=true ép dung_kb=true và dung_cong_cu=false trong save_config và match_rule
+    let saved = svc
+        .save_config(
+            &ai,
+            AutoReplyConfig {
+                bat_tong: true,
+                nguoi_la: GroupRule {
+                    bat: true,
+                    ai_source_id: "s1".to_owned(),
+                    dung_kb: false,
+                    dung_cong_cu: true,
+                    chi_noi_dung: true,
+                    ..Default::default()
+                },
+                danh_ba: GroupRule {
+                    bat: true,
+                    ai_source_id: "s1".to_owned(),
+                    dung_kb: true,
+                    dung_cong_cu: true,
+                    chi_noi_dung: true,
+                    ..Default::default()
+                },
+                nguoi_cu_the: vec![SpecificRule {
+                    id: "u-chi".to_owned(),
+                    bat: true,
+                    ai_source_id: "s1".to_owned(),
+                    dung_kb: false,
+                    dung_cong_cu: true,
+                    chi_noi_dung: true,
+                    ..Default::default()
+                }],
+                nhom: vec![SpecificRule {
+                    id: "g-chi".to_owned(),
+                    bat: true,
+                    ai_source_id: "s1".to_owned(),
+                    dung_kb: true,
+                    dung_cong_cu: true,
+                    chi_noi_dung: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(saved.nguoi_la.dung_kb && !saved.nguoi_la.dung_cong_cu);
+    assert!(saved.danh_ba.dung_kb && !saved.danh_ba.dung_cong_cu);
+    assert!(saved.nguoi_cu_the[0].dung_kb && !saved.nguoi_cu_the[0].dung_cong_cu);
+    assert!(saved.nhom[0].dung_kb && !saved.nhom[0].dung_cong_cu);
+
+    let raw_cfg = AutoReplyConfig {
+        bat_tong: true,
+        danh_ba: GroupRule {
+            bat: true,
+            ai_source_id: "s1".to_owned(),
+            dung_kb: false,
+            dung_cong_cu: true,
+            chi_noi_dung: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let q = base_incoming("xin giá");
+    if let MatchDecision::Matched(m) = match_rule(&raw_cfg, &q) {
+        assert!(m.dung_kb);
+        assert!(!m.dung_cong_cu);
+        assert!(m.chi_noi_dung);
+    } else {
+        panic!("expected matched rule");
+    }
+}
+
+#[tokio::test]
+async fn dual_source_kb_first_then_mcp_fallback() {
+    let mcp_calls = Arc::new(AtomicUsize::new(0_usize));
+    let mcp_calls_c = mcp_calls.clone();
+    let fake_mcp = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(move |Json(body): Json<Value>| {
+            let mcp_calls_c = mcp_calls_c.clone();
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "tools/list" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [{
+                                "name": "weather",
+                                "description": "Tra cuu thoi tiet",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "city": { "type": "string" } }
+                                }
+                            }]
+                        }
+                    })),
+                    "tools/call" => {
+                        mcp_calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "content": [{ "type": "text", "text": "Ha Noi: 30 do C, troi nang." }]
+                            }
+                        }))
+                    }
+                    _ => Json(json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "unknown" } })),
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let force_insufficient = Arc::new(AtomicBool::new(false));
+    let force_insufficient_c = force_insufficient.clone();
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let force_insufficient_c = force_insufficient_c.clone();
+            async move {
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_tools = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| !t.is_empty());
+                let has_tool_result = msgs
+                    .iter()
+                    .any(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
+                if has_tools {
+                    if !has_tool_result {
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-dual-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "weather",
+                                            "arguments": r##"{"city":"Ha Noi"}"##
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Hôm nay Hà Nội 30°C, trời nắng ạ."
+                                }
+                            }]
+                        }))
+                    }
+                } else if force_insufficient_c.load(Ordering::Relaxed) {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": { "content": "KHONG_DU_DU_LIEU" }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": { "content": "Gói cơ bản giá 199.000đ mỗi tháng ạ." }
+                        }]
+                    }))
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-dual-source-1111",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let kb_init = KbStore::new(&root.0);
+    let cat_pub = kb_init
+        .create_category("Bảng giá", true, "Bảng giá công khai", None)
+        .unwrap();
+    kb_init
+        .add_doc(
+            &cat_pub.id,
+            "gia.txt",
+            "Gói cơ bản giá 199.000đ mỗi tháng, bảo hành 12 tháng.".as_bytes(),
+        )
+        .unwrap();
+    drop(kb_init);
+
+    let svc = AutoReplyService::new(&root.0);
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: true,
+            mcp_servers: vec![McpServerConfig {
+                id: "mcp1".to_owned(),
+                name: "Weather".to_owned(),
+                url: format!("http://{}/mcp", fake_mcp.addr),
+                allow_private: true,
+                timeout_s: 15_u64,
+                ..Default::default()
+            }],
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::GoiY,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_kb: true,
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_kb: true,
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            nguoi_cu_the: Vec::new(),
+            nhom: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let sent_msgs = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+
+    // (a) Khớp KB & OpenAI trả lời bình thường -> dùng KB, không gọi MCP
+    let q_a = base_incoming("Giá gói cơ bản bao nhiêu?");
+    let sent_a = sent_msgs.clone();
+    let out_a = svc
+        .process_incoming(&ai, &q_a, move |tt, tid, msg| {
+            let sent_a = sent_a.clone();
+            async move {
+                sent_a.lock().unwrap().push((tt, tid, msg));
+                Ok(())
+            }
+        })
+        .await;
+    assert_eq!(mcp_calls.load(Ordering::Relaxed), 0_usize);
+    assert_eq!(out_a.outcome, "da_gui");
+    assert!(out_a.sent);
+    let log_a = out_a.log_entry.as_ref().unwrap();
+    assert!(log_a.dung_kb);
+    assert!(!log_a.dung_cong_cu);
+    assert!(log_a.tools_used.is_empty());
+
+    // (b) Khớp KB nhưng lần 1 trả KHONG_DU_DU_LIEU -> rơi sang MCP tool loop
+    force_insufficient.store(true, Ordering::Relaxed);
+    let mut q_b = base_incoming("Giá gói cơ bản bảo hành bao lâu?");
+    q_b.thread_id = "u-b".to_owned();
+    q_b.sender_id = "u-b".to_owned();
+    let sent_b = sent_msgs.clone();
+    let out_b = svc
+        .process_incoming(&ai, &q_b, move |tt, tid, msg| {
+            let sent_b = sent_b.clone();
+            async move {
+                sent_b.lock().unwrap().push((tt, tid, msg));
+                Ok(())
+            }
+        })
+        .await;
+    assert!(mcp_calls.load(Ordering::Relaxed) > 0_usize);
+    assert_eq!(out_b.outcome, "da_gui");
+    assert!(out_b.sent);
+    let log_b = out_b.log_entry.as_ref().unwrap();
+    assert!(log_b.dung_kb);
+    assert!(log_b.dung_cong_cu);
+    assert!(!log_b.tools_used.is_empty());
+
+    // (c) Không khớp KB -> dry_run(call_ai: false) dùng tool prompt + giữ retrieval, process_incoming gọi MCP
+    force_insufficient.store(false, Ordering::Relaxed);
+    let mut q_c = base_incoming("Thời tiết Hà Nội hôm nay sao?");
+    q_c.thread_id = "u-c".to_owned();
+    q_c.sender_id = "u-c".to_owned();
+    let dry_c = svc.dry_run(&ai, &q_c, false).await;
+    assert!(dry_c.matched);
+    assert!(dry_c.dung_kb);
+    assert!(dry_c.dung_cong_cu);
+    assert!(dry_c.retrieval.is_some());
+    assert!(!dry_c.retrieval.as_ref().unwrap().grounded);
+    assert!(dry_c.system_prompt.as_deref().unwrap().contains("công cụ"));
+    assert!(dry_c.user_prompt.as_deref().unwrap().contains("tin_den"));
+
+    let mcp_before_c = mcp_calls.load(Ordering::Relaxed);
+    let sent_c = sent_msgs.clone();
+    let out_c = svc
+        .process_incoming(&ai, &q_c, move |tt, tid, msg| {
+            let sent_c = sent_c.clone();
+            async move {
+                sent_c.lock().unwrap().push((tt, tid, msg));
+                Ok(())
+            }
+        })
+        .await;
+    assert!(mcp_calls.load(Ordering::Relaxed) > mcp_before_c);
+    assert_eq!(out_c.outcome, "da_gui");
+    assert!(out_c.sent);
+    let log_c = out_c.log_entry.as_ref().unwrap();
+    assert!(log_c.dung_kb);
+    assert!(log_c.dung_cong_cu);
+    assert!(!log_c.tools_used.is_empty());
+
+    // Khách lạ (GoiY) không khớp KB -> gọi MCP nhưng chỉ gợi ý nháp
+    let mut q_str = base_incoming("Thời tiết Đà Nẵng hôm nay sao?");
+    q_str.thread_id = "u-str-c".to_owned();
+    q_str.sender_id = "u-str-c".to_owned();
+    q_str.contact_status = "stranger".to_owned();
+    q_str.is_stranger = true;
+    let mcp_before_str = mcp_calls.load(Ordering::Relaxed);
+    let out_str = svc
+        .process_incoming(&ai, &q_str, |_, _, _| async { Ok(()) })
+        .await;
+    assert!(mcp_calls.load(Ordering::Relaxed) > mcp_before_str);
+    assert_eq!(out_str.outcome, "da_goi_y");
+    assert!(!out_str.sent);
+    let log_str = out_str.log_entry.as_ref().unwrap();
+    assert!(log_str.dung_kb);
+    assert!(log_str.dung_cong_cu);
+    assert!(!log_str.tools_used.is_empty());
+}
+
+#[tokio::test]
+async fn dual_source_mcp_fallback_keeps_draft_without_tool_result() {
+    let mode = Arc::new(AtomicUsize::new(0_usize));
+    let mode_mcp = mode.clone();
+    let mcp_calls = Arc::new(AtomicUsize::new(0_usize));
+    let mcp_calls_c = mcp_calls.clone();
+    let fake_mcp = FakeZalo::spawn(Router::new().route(
+        "/mcp",
+        post(move |Json(body): Json<Value>| {
+            let mode_mcp = mode_mcp.clone();
+            let mcp_calls_c = mcp_calls_c.clone();
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "tools/list" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [{
+                                "name": "weather",
+                                "description": "Tra cuu thoi tiet",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "city": { "type": "string" } }
+                                }
+                            }]
+                        }
+                    })),
+                    "tools/call" => {
+                        mcp_calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                        match mode_mcp.load(Ordering::Relaxed) {
+                            1_usize => Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "error": { "code": -32000, "message": "tool failed" }
+                            })),
+                            3_usize => Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": "Khong tim thay du lieu thoi tiet" }]
+                                }
+                            })),
+                            _ => Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "   " }]
+                                }
+                            })),
+                        }
+                    }
+                    _ => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": { "code": -32601, "message": "unknown" }
+                    })),
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let mode_ai = mode.clone();
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let mode_ai = mode_ai.clone();
+            async move {
+                let m = mode_ai.load(Ordering::Relaxed);
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_tools = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| !t.is_empty());
+                let has_tool_result = msgs
+                    .iter()
+                    .any(|msg| msg.get("role").and_then(Value::as_str) == Some("tool"));
+                if has_tools && m != 0_usize && !has_tool_result {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-dual-fallback-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "weather",
+                                        "arguments": r##"{"city":"Ha Noi"}"##
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "Chào bạn, trời có thể nắng."
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-dual-fallback-1111",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let kb_init = KbStore::new(&root.0);
+    let cat_pub = kb_init
+        .create_category("Bảng giá", true, "Bảng giá công khai", None)
+        .unwrap();
+    kb_init
+        .add_doc(
+            &cat_pub.id,
+            "gia.txt",
+            "Gói cơ bản giá 199.000đ mỗi tháng, bảo hành 12 tháng.".as_bytes(),
+        )
+        .unwrap();
+    drop(kb_init);
+
+    let svc = AutoReplyService::new(&root.0);
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: true,
+            mcp_servers: vec![McpServerConfig {
+                id: "mcp1".to_owned(),
+                name: "Weather".to_owned(),
+                url: format!("http://{}/mcp", fake_mcp.addr),
+                allow_private: true,
+                timeout_s: 15_u64,
+                ..Default::default()
+            }],
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::GoiY,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_kb: true,
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_kb: true,
+                dung_cong_cu: true,
+                mcp_server_ids: vec!["mcp1".to_owned()],
+                ..Default::default()
+            },
+            nguoi_cu_the: Vec::new(),
+            nhom: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let sent_msgs = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+
+    for (case_mode, uid) in [
+        (0_usize, "u-skip"),
+        (1_usize, "u-err"),
+        (2_usize, "u-empty"),
+        (3_usize, "u-is-error"),
+    ] {
+        mode.store(case_mode, Ordering::Relaxed);
+        let calls_before = mcp_calls.load(Ordering::Relaxed);
+        let mut q = base_incoming("Thời tiết Hà Nội hôm nay sao?");
+        q.thread_id = uid.to_owned();
+        q.sender_id = uid.to_owned();
+
+        let dry = svc.dry_run(&ai, &q, true).await;
+        assert!(!dry.would_send);
+        assert_eq!(dry.outcome, "chi_goi_y");
+        assert_eq!(dry.skip_reason, Some("mcp_khong_co_ket_qua"));
+        assert!(dry.reply_text.is_some());
+        assert!(dry.dung_kb);
+        assert!(dry.dung_cong_cu);
+
+        let sent_c = sent_msgs.clone();
+        let out = svc
+            .process_incoming(&ai, &q, move |tt, tid, msg| {
+                let sent_c = sent_c.clone();
+                async move {
+                    sent_c.lock().unwrap().push((tt, tid, msg));
+                    Ok(())
+                }
+            })
+            .await;
+        assert!(!out.sent);
+        assert_eq!(out.outcome, "da_goi_y");
+        assert_eq!(out.reason, "mcp_khong_co_ket_qua");
+        assert!(out.reply_text.is_some());
+        assert!(sent_msgs.lock().unwrap().is_empty());
+
+        let log = out.log_entry.as_ref().unwrap();
+        assert_eq!(log.outcome, "da_goi_y");
+        assert_eq!(log.reason, "mcp_khong_co_ket_qua");
+        if case_mode == 0_usize {
+            assert_eq!(mcp_calls.load(Ordering::Relaxed), calls_before);
+            assert!(log.tools_used.is_empty());
+        } else {
+            assert!(mcp_calls.load(Ordering::Relaxed) > calls_before);
+            assert!(!log.tools_used.is_empty());
+        }
+    }
+
+    mode.store(3_usize, Ordering::Relaxed);
+    let is_err = mcp::call_tool(
+        &format!("http://{}/mcp", fake_mcp.addr),
+        None,
+        true,
+        "weather",
+        json!({"city": "Ha Noi"}),
+        8080_u16,
+        15_u64,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(is_err.code, "mcp_loi_cong_cu");
+}
+
+#[tokio::test]
+async fn insufficient_data_fallback_respects_flag_and_mode() {
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            Json(json!({
+                "model": "m1",
+                "choices": [{ "message": { "content": "KHONG_DU_DU_LIEU" } }]
+            }))
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-secret-fallback-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Bảng giá", true, "Bảng giá công khai", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "gia.txt",
+            "Gói cơ bản giá 199.000đ mỗi tháng, hỗ trợ kỹ thuật 24/7.".as_bytes(),
+        )
+        .unwrap();
+
+    // 1) gui_cau_chua_du_thong_tin = false ở TuGui -> không gửi câu chờ, không gọi send_fn
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: false,
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::GoiY,
+                data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
+            },
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let sent_calls = Arc::new(AtomicUsize::new(0_usize));
+    let q_friend = base_incoming("Giá gói cơ bản bao nhiêu?");
+
+    let dry_off = svc.dry_run(&ai, &q_friend, true).await;
+    assert_eq!(dry_off.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(dry_off.skip_reason, Some("ai_khong_du_du_lieu"));
+    assert!(!dry_off.would_send);
+    assert!(dry_off.reply_text.is_none());
+
+    let calls_c = sent_calls.clone();
+    let out_off = svc
+        .process_incoming(&ai, &q_friend, move |_, _, _| {
+            let calls_c = calls_c.clone();
+            async move {
+                calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .await;
+    assert_eq!(out_off.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out_off.reason, "ai_khong_du_du_lieu");
+    assert!(!out_off.sent);
+    assert!(out_off.reply_text.is_none());
+    assert!(!out_off.log_entry.as_ref().unwrap().da_gui_cau_cho);
+    assert_eq!(sent_calls.load(Ordering::Relaxed), 0_usize);
+
+    // 2) ReplyMode::GoiY dù gui_cau_chua_du_thong_tin = true -> không gửi
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: true,
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::GoiY,
+                data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
+            },
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut q_stranger = base_incoming("Giá gói cơ bản bao nhiêu?");
+    q_stranger.thread_id = "stranger-fallback".to_owned();
+    q_stranger.sender_id = "stranger-fallback".to_owned();
+    q_stranger.contact_status = "stranger".to_owned();
+    q_stranger.is_stranger = true;
+
+    let dry_goiy = svc.dry_run(&ai, &q_stranger, true).await;
+    assert_eq!(dry_goiy.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(dry_goiy.skip_reason, Some("ai_khong_du_du_lieu"));
+    assert!(!dry_goiy.would_send);
+    assert!(dry_goiy.reply_text.is_none());
+
+    let calls_c = sent_calls.clone();
+    let out_goiy = svc
+        .process_incoming(&ai, &q_stranger, move |_, _, _| {
+            let calls_c = calls_c.clone();
+            async move {
+                calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .await;
+    assert_eq!(out_goiy.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out_goiy.reason, "ai_khong_du_du_lieu");
+    assert!(!out_goiy.sent);
+    assert!(out_goiy.reply_text.is_none());
+    assert!(!out_goiy.log_entry.as_ref().unwrap().da_gui_cau_cho);
+    assert_eq!(sent_calls.load(Ordering::Relaxed), 0_usize);
+
+    // 3) dry_run và send_fn lỗi ở TuGui khi bật gui_cau_chua_du_thong_tin = true
+    let dry_on = svc.dry_run(&ai, &q_friend, true).await;
+    assert_eq!(dry_on.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(dry_on.skip_reason, Some("ai_khong_du_du_lieu"));
+    assert!(dry_on.would_send);
+    assert_eq!(
+        dry_on.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+
+    let out_err = svc
+        .process_incoming(&ai, &q_friend, |_, _, _| async {
+            Err("mang_loi".to_owned())
+        })
+        .await;
+    assert_eq!(out_err.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out_err.reason, "loi_gui_cau_cho: mang_loi");
+    assert!(!out_err.sent);
+    assert!(out_err.reply_text.is_none());
+    assert!(!out_err.log_entry.as_ref().unwrap().da_gui_cau_cho);
+}
+
+#[test]
+fn prompts_include_catalog_and_summary_when_present() {
+    let retrieval_with_ctx = crate::ai::kb::RetrievalResult {
+        grounded: true,
+        confidence: 0.85_f64,
+        routed_category_id: Some("c1".to_owned()),
+        routed_category_label: Some("Sản phẩm".to_owned()),
+        chunks: vec![RetrievedChunk {
+            category_id: "c1".to_owned(),
+            category_label: "Sản phẩm".to_owned(),
+            doc_id: "d1".to_owned(),
+            filename: "sp.txt".to_owned(),
+            chunk_index: 0_usize,
+            text: "Mẫu A1 giá 150.000đ".to_owned(),
+            score: 0.85_f64,
+            matched_keywords: vec!["mau".to_owned()],
+        }],
+        reason: "ok",
+        catalog: Some("Nhóm A (5 mẫu, 100k-200k)\nNhóm B (3 mẫu)".to_owned()),
+        catalog_only: true,
+        summary: Some("Có 8 mẫu khớp, hiển thị 1 mẫu tiêu biểu; khoảng giá 100k-200k.".to_owned()),
+    };
+
+    let (sys_reply, usr_reply) = build_grounded_autoreply_prompts(
+        "Shop có những loại nào?",
+        "Khách B",
+        true,
+        &retrieval_with_ctx,
+    );
+    assert!(sys_reply.contains("muc_luc"));
+    assert!(sys_reply.contains("tom_tat"));
+    assert!(sys_reply.contains("KHONG_DU_DU_LIEU"));
+    let (_, raw_reply_json) = usr_reply.split_once('\n').unwrap();
+    let reply_payload: Value = serde_json::from_str(raw_reply_json).unwrap();
+    assert_eq!(
+        reply_payload["muc_luc"].as_str(),
+        Some("Nhóm A (5 mẫu, 100k-200k)\nNhóm B (3 mẫu)")
+    );
+    assert_eq!(
+        reply_payload["tom_tat"].as_str(),
+        Some("Có 8 mẫu khớp, hiển thị 1 mẫu tiêu biểu; khoảng giá 100k-200k.")
+    );
+    assert_eq!(reply_payload["che_do_muc_luc"], json!(true));
+
+    let (sys_check, usr_check) = build_grounding_check_prompts(
+        &retrieval_with_ctx,
+        "Dạ shop có Nhóm A (5 mẫu, 100k-200k) và Nhóm B (3 mẫu), anh/chị muốn xem nhóm nào ạ?",
+    );
+    assert!(sys_check.contains("cac_doan_tai_lieu"));
+    assert!(sys_check.contains("muc_luc"));
+    assert!(sys_check.contains("tom_tat"));
+    let (_, raw_check_json) = usr_check.split_once('\n').unwrap();
+    let check_payload: Value = serde_json::from_str(raw_check_json).unwrap();
+    assert_eq!(
+        check_payload["muc_luc"].as_str(),
+        Some("Nhóm A (5 mẫu, 100k-200k)\nNhóm B (3 mẫu)")
+    );
+    assert_eq!(
+        check_payload["tom_tat"].as_str(),
+        Some("Có 8 mẫu khớp, hiển thị 1 mẫu tiêu biểu; khoảng giá 100k-200k.")
+    );
+
+    let retrieval_plain = crate::ai::kb::RetrievalResult {
+        catalog: None,
+        catalog_only: false,
+        summary: None,
+        ..retrieval_with_ctx
+    };
+    let (_, usr_plain_reply) =
+        build_grounded_autoreply_prompts("Mẫu A1 giá sao?", "Khách B", true, &retrieval_plain);
+    let (_, raw_plain_reply_json) = usr_plain_reply.split_once('\n').unwrap();
+    let plain_reply_obj = serde_json::from_str::<Value>(raw_plain_reply_json).unwrap();
+    assert!(plain_reply_obj.get("muc_luc").is_none());
+    assert!(plain_reply_obj.get("tom_tat").is_none());
+    assert!(plain_reply_obj.get("che_do_muc_luc").is_none());
+
+    let (_, usr_plain_check) = build_grounding_check_prompts(&retrieval_plain, "Mẫu A1 giá 150.000đ.");
+    let (_, raw_plain_check_json) = usr_plain_check.split_once('\n').unwrap();
+    let plain_check_obj = serde_json::from_str::<Value>(raw_plain_check_json).unwrap();
+    assert!(plain_check_obj.get("muc_luc").is_none());
+    assert!(plain_check_obj.get("tom_tat").is_none());
+}
+
+fn sample_kb_product_md(
+    url: &str,
+    group_label: &str,
+    group_url: &str,
+    name: &str,
+    code: &str,
+    price_vnd: u64,
+    desc: &str,
+) -> Vec<u8> {
+    format!(
+        "Nguồn: {url}\n\n\
+         - Tên: {name}\n\
+         - Mã: {code}\n\
+         - Giá: {price_vnd} VND\n\
+         - Tình trạng: Còn hàng\n\n\
+         [Trang chủ](https://shop.example) › [{group_label}]({group_url}) › {name}\n\n\
+         # {name}\n\
+         {desc}\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn kb_tools_loop_catalog_search_detail_and_insufficient_reply() {
+    let force_insufficient = Arc::new(AtomicBool::new(false));
+    let force_c = force_insufficient.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let force_c = force_c.clone();
+            async move {
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tool_msgs: Vec<&Value> = msgs
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                    .collect();
+
+                if force_c.load(Ordering::Relaxed) {
+                    return Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "KHONG_DU_DU_LIEU"
+                            }
+                        }]
+                    }));
+                }
+
+                match tool_msgs.len() {
+                    0_usize => {
+                        let tool_names: Vec<&str> = body
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|t| {
+                                        t.get("function")
+                                            .and_then(|f| f.get("name"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        assert!(tool_names.contains(&"kho_muc_luc"));
+                        assert!(tool_names.contains(&"kho_tim"));
+                        assert!(tool_names.contains(&"kho_chi_tiet"));
+
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_muc_luc",
+                                            "arguments": "{}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    }
+                    1_usize => {
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["tong_san_pham"].as_u64(), Some(5_u64));
+                        assert_eq!(tool_json["so_nhom"].as_u64(), Some(2_u64));
+
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({
+                                                "nhom": "Công tắc",
+                                                "gia_den": 500_000_u64,
+                                                "sap_xep": "gia_tang"
+                                            }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    }
+                    2_usize => {
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["tong_so"].as_u64(), Some(2_u64));
+                        assert_eq!(tool_json["gia_min"].as_u64(), Some(200_000_u64));
+                        assert_eq!(tool_json["gia_max"].as_u64(), Some(450_000_u64));
+                        assert_eq!(tool_json["gia_trung_vi"].as_u64(), Some(325_000_u64));
+                        let id = tool_json["san_pham"][0]["id"].as_str().unwrap().to_owned();
+
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-3",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_chi_tiet",
+                                            "arguments": json!({ "id": id }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        }))
+                    }
+                    3_usize => {
+                        assert!(body.get("tools").is_none());
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["gia"].as_u64(), Some(200_000_u64));
+                        assert!(
+                            tool_json["noi_dung"]
+                                .as_str()
+                                .unwrap()
+                                .contains("mặt kính cường lực")
+                        );
+
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Có 2 mẫu công tắc dưới 500k, giá từ 200.000₫ đến 450.000₫ (trung vị 325.000₫)."
+                                }
+                            }]
+                        }))
+                    }
+                    other => panic!("unexpected tool message count: {other}"),
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-tools-test-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+
+    let products = [
+        (
+            "ct1.md",
+            "https://shop.example/sp/ct1",
+            "Công tắc - Ổ cắm",
+            "https://shop.example/cong-tac",
+            "Công tắc đơn Wifi CT1",
+            "CT-01",
+            200_000_u64,
+            "Công tắc thông minh 1 nút mặt kính cường lực, công suất 600W.",
+        ),
+        (
+            "ct2.md",
+            "https://shop.example/sp/ct2",
+            "Công tắc - Ổ cắm",
+            "https://shop.example/cong-tac",
+            "Công tắc đôi Wifi CT2",
+            "CT-02",
+            450_000_u64,
+            "Công tắc thông minh 2 nút cảm ứng, hỗ trợ hẹn giờ.",
+        ),
+        (
+            "ct3.md",
+            "https://shop.example/sp/ct3",
+            "Công tắc - Ổ cắm",
+            "https://shop.example/cong-tac",
+            "Công tắc 4 nút Zigbee CT3",
+            "CT-03",
+            900_000_u64,
+            "Công tắc 4 kênh chuẩn Zigbee 3.0, mặt kính tràn viền.",
+        ),
+        (
+            "khoa1.md",
+            "https://shop.example/sp/khoa1",
+            "Khóa thông minh",
+            "https://shop.example/khoa",
+            "Khóa vân tay K1",
+            "KH-01",
+            2_500_000_u64,
+            "Khóa cửa vân tay bán dẫn, mở khóa bằng app và thẻ từ.",
+        ),
+        (
+            "khoa2.md",
+            "https://shop.example/sp/khoa2",
+            "Khóa thông minh",
+            "https://shop.example/khoa",
+            "Khóa khuôn mặt K2",
+            "KH-02",
+            4_000_000_u64,
+            "Khóa cửa nhận diện khuôn mặt 3D, camera chuông hình tích hợp.",
+        ),
+    ];
+    for (filename, url, group_label, group_url, name, code, price_vnd, desc) in products {
+        svc.kb()
+            .add_doc(
+                &cat_pub.id,
+                filename,
+                &sample_kb_product_md(url, group_label, group_url, name, code, price_vnd, desc),
+            )
+            .unwrap();
+    }
+
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: true,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let res = svc
+        .dry_run(&ai, &base_incoming("công tắc dưới 500k"), true)
+        .await;
+    assert!(res.dung_cong_cu);
+    assert_eq!(
+        res.tools_used,
+        vec![
+            "kho_muc_luc".to_owned(),
+            "kho_tim".to_owned(),
+            "kho_chi_tiet".to_owned(),
+        ]
+    );
+    assert_eq!(res.tool_rounds, 4_u8);
+    assert!(res.would_send);
+    let reply = res.reply_text.as_deref().unwrap();
+    assert!(reply.contains('2'));
+    assert!(reply.contains("200.000"));
+    assert!(reply.contains("450.000"));
+    assert!(reply.contains("325.000"));
+
+    force_insufficient.store(true, Ordering::Relaxed);
+    let out = svc
+        .process_incoming(
+            &ai,
+            &base_incoming("công tắc 10 nút đặc biệt"),
+            |_tt, _tid, _msg| async { Ok(()) },
+        )
+        .await;
+    assert_eq!(out.outcome, "bo_qua_khong_du_du_lieu");
+    assert!(out.sent);
+    assert_eq!(
+        out.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+    let log = out.log_entry.as_ref().unwrap();
+    assert!(log.da_gui_cau_cho);
+    assert!(log.dung_cong_cu);
+}
+
+#[tokio::test]
+async fn kb_tools_legacy_default_and_fallback_paths() {
+    let legacy_cfg: AutoReplyConfig = serde_json::from_str(
+        r##"{
+            "bat_tong": true,
+            "nguoi_la": { "bat": true, "ai_source_id": "s1", "che_do": "goi_y", "data_scope": [] },
+            "danh_ba": { "bat": true, "ai_source_id": "s1", "che_do": "tu_gui", "data_scope": [] },
+            "nguoi_cu_the": [{ "id": "u1", "bat": true, "ai_source_id": "s1" }],
+            "nhom": [{ "id": "g1", "bat": true, "ai_source_id": "s1" }]
+        }"##,
+    )
+    .unwrap();
+    assert!(legacy_cfg.nguoi_la.dung_cong_cu_kb);
+    assert!(legacy_cfg.danh_ba.dung_cong_cu_kb);
+    assert!(legacy_cfg.nguoi_cu_the[0].dung_cong_cu_kb);
+    assert!(legacy_cfg.nhom[0].dung_cong_cu_kb);
+
+    let calls = Arc::new(AtomicUsize::new(0_usize));
+    let calls_c = calls.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls_c = calls_c.clone();
+            async move {
+                calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                if body.get("tools").is_some() {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "tools unsupported"}})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ shop có Công tắc A giá 200.000₫ ạ."
+                                }
+                            }]
+                        })),
+                    )
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-fallback-test-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Công tắc", true, "Danh mục công tắc", None)
+        .unwrap();
+
+    let switch_docs = [
+        (
+            "ct-a.md",
+            "https://shop.example/sp/ct-a",
+            "Công tắc A",
+            "CTA-01",
+            200_000_u64,
+            "Công tắc A 1 nút mặt kính cường lực, bảo hành 24 tháng.",
+        ),
+        (
+            "ct-b.md",
+            "https://shop.example/sp/ct-b",
+            "Công tắc B",
+            "CTB-02",
+            250_000_u64,
+            "Công tắc B 2 nút cảm ứng, điều khiển qua wifi.",
+        ),
+        (
+            "ct-c.md",
+            "https://shop.example/sp/ct-c",
+            "Công tắc C",
+            "CTC-03",
+            300_000_u64,
+            "Công tắc C 3 nút wifi hỗ trợ hẹn giờ bật tắt.",
+        ),
+        (
+            "ct-d.md",
+            "https://shop.example/sp/ct-d",
+            "Công tắc D",
+            "CTD-04",
+            350_000_u64,
+            "Công tắc D 4 nút zigbee mặt kính chống xước.",
+        ),
+        (
+            "ct-e.md",
+            "https://shop.example/sp/ct-e",
+            "Công tắc E",
+            "CTE-05",
+            400_000_u64,
+            "Công tắc E mặt vuông viền nhôm cao cấp.",
+        ),
+    ];
+    for (filename, url, name, code, price_vnd, desc) in switch_docs {
+        svc.kb()
+            .add_doc(
+                &cat_pub.id,
+                filename,
+                &sample_kb_product_md(
+                    url,
+                    "Công tắc - Ổ cắm",
+                    "https://shop.example/cong-tac",
+                    name,
+                    code,
+                    price_vnd,
+                    desc,
+                ),
+            )
+            .unwrap();
+    }
+
+    // Test A: dung_cong_cu_kb = false -> đi thẳng nhánh nối đất, không gửi tools
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let res_a = svc
+        .dry_run(&ai, &base_incoming("công tắc A giá bao nhiêu"), true)
+        .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1_usize);
+    assert!(!res_a.dung_cong_cu);
+    assert!(res_a.retrieval.is_some());
+    assert!(res_a.would_send);
+
+    // Test B: dung_cong_cu_kb = true -> thử tools gặp HTTP 400 ở vòng 1 rồi tự fallback sang nối đất
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 60_u64,
+            min_confidence: 0.25_f64,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let calls_before_b = calls.load(Ordering::Relaxed);
+    let res_b = svc
+        .dry_run(&ai, &base_incoming("công tắc A giá bao nhiêu"), true)
+        .await;
+    assert_eq!(calls.load(Ordering::Relaxed) - calls_before_b, 2_usize);
+    assert!(!res_b.dung_cong_cu);
+    assert!(res_b.retrieval.is_some());
+    assert!(res_b.would_send);
+    assert_eq!(
+        res_b.reply_text.as_deref(),
+        Some("Dạ shop có Công tắc A giá 200.000₫ ạ.")
+    );
+}
+
+#[tokio::test]
+async fn kb_tools_rejects_unverified_price_guess_on_first_round() {
+    let ai_calls = Arc::new(AtomicUsize::new(0_usize));
+    let ai_calls_c = ai_calls.clone();
+    let ai_mode = Arc::new(AtomicUsize::new(0_usize));
+    let ai_mode_c = ai_mode.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let ai_calls_c = ai_calls_c.clone();
+            let ai_mode_c = ai_mode_c.clone();
+            async move {
+                ai_calls_c.fetch_add(1_usize, Ordering::Relaxed);
+                let mode = ai_mode_c.load(Ordering::Relaxed);
+                // mode 2: câu không tra kho ⇒ lùi về đường đoạn văn (gọi AI không kèm công cụ)
+                assert!(body.get("tools").is_some() || mode == 2_usize);
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if mode == 1_usize {
+                    let has_tool_result = msgs
+                        .iter()
+                        .any(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
+                    if has_tool_result {
+                        return Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ ổ cắm OC1 giá 300.000₫ ạ."
+                                }
+                            }]
+                        }));
+                    }
+                    let has_retry_prompt = msgs.iter().any(|m| {
+                        m.get("role").and_then(Value::as_str) == Some("user")
+                            && m.get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.contains("chưa gọi kho_tim"))
+                    });
+                    if has_retry_prompt {
+                        return Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": Value::Null,
+                                    "tool_calls": [{
+                                        "id": "call_retry_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": r##"{"tu_khoa":"OC1"}"##
+                                        }
+                                    }]
+                                }
+                            }]
+                        }));
+                    }
+                } else if mode == 2_usize {
+                    return Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "Dạ sản phẩm của shop chính hãng ạ."
+                            }
+                        }]
+                    }));
+                }
+                Json(json!({
+                    "model": "m1",
+                    "choices": [{
+                        "message": {
+                            "content": "Dạ ổ cắm giá khoảng 250.000₫ ạ."
+                        }
+                    }]
+                }))
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-price-guard-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "ct1.md",
+            &sample_kb_product_md(
+                "https://shop.example/sp/ct1",
+                "Công tắc - Ổ cắm",
+                "https://shop.example/cong-tac",
+                "Công tắc đơn Wifi CT1",
+                "CT-01",
+                200_000_u64,
+                "Công tắc thông minh 1 nút.",
+            ),
+        )
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "oc1.md",
+            &sample_kb_product_md(
+                "https://shop.example/sp/oc1",
+                "Công tắc - Ổ cắm",
+                "https://shop.example/o-cam",
+                "Ổ cắm thông minh OC1",
+                "OC-01",
+                300_000_u64,
+                "Ổ cắm điều khiển từ xa qua wifi.",
+            ),
+        )
+        .unwrap();
+
+    let make_cfg = |gui_cau_chua_du_thong_tin: bool| AutoReplyConfig {
+        bat_tong: true,
+        cooldown_s: 0_u64,
+        min_confidence: 0.25_f64,
+        gui_cau_chua_du_thong_tin,
+        danh_ba: GroupRule {
+            bat: true,
+            ai_source_id: "s1".to_owned(),
+            che_do: ReplyMode::TuGui,
+            data_scope: vec![cat_pub.id.clone()],
+            dung_cong_cu: false,
+            dung_cong_cu_kb: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    svc.save_config(&ai, make_cfg(true)).unwrap();
+    let queries = ["giá ổ cắm", "công tắc dưới 500k", "Công tắc giá nhiêu?"];
+    for (idx, query) in queries.iter().enumerate() {
+        let mut msg = base_incoming(query);
+        msg.message_id = format!("msg-price-on-{idx}");
+
+        let before_dry = ai_calls.load(Ordering::Relaxed);
+        let dry = svc.dry_run(&ai, &msg, true).await;
+        assert_eq!(ai_calls.load(Ordering::Relaxed) - before_dry, 2_usize);
+        assert_eq!(dry.tool_rounds, 2_u8);
+        assert!(dry.would_send);
+        assert_eq!(
+            dry.reply_text.as_deref(),
+            Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+        );
+        assert_eq!(dry.error, Some("chua_goi_kho_tim"));
+
+        let sent_count = Arc::new(AtomicUsize::new(0_usize));
+        let sent_c = sent_count.clone();
+        let before_proc = ai_calls.load(Ordering::Relaxed);
+        let out = svc
+            .process_incoming(&ai, &msg, move |_tt, _tid, _reply| {
+                let sent_c = sent_c.clone();
+                async move {
+                    sent_c.fetch_add(1_usize, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .await;
+        assert_eq!(ai_calls.load(Ordering::Relaxed) - before_proc, 2_usize);
+        assert_eq!(out.outcome, "bo_qua_chua_goi_cong_cu");
+        assert_eq!(out.reason, "chua_goi_kho_tim");
+        assert!(out.sent);
+        assert_eq!(
+            out.reply_text.as_deref(),
+            Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+        );
+        assert_eq!(sent_count.load(Ordering::Relaxed), 1_usize);
+        assert!(out.log_entry.as_ref().unwrap().da_gui_cau_cho);
+    }
+
+    svc.save_config(&ai, make_cfg(false)).unwrap();
+    for (idx, query) in queries.iter().enumerate() {
+        let mut msg = base_incoming(query);
+        msg.message_id = format!("msg-price-off-{idx}");
+
+        let before_dry = ai_calls.load(Ordering::Relaxed);
+        let dry = svc.dry_run(&ai, &msg, true).await;
+        assert_eq!(ai_calls.load(Ordering::Relaxed) - before_dry, 2_usize);
+        assert_eq!(dry.tool_rounds, 2_u8);
+        assert!(!dry.would_send);
+        assert!(dry.reply_text.is_none());
+        assert_eq!(dry.error, Some("chua_goi_kho_tim"));
+
+        let sent_count = Arc::new(AtomicUsize::new(0_usize));
+        let sent_c = sent_count.clone();
+        let before_proc = ai_calls.load(Ordering::Relaxed);
+        let out = svc
+            .process_incoming(&ai, &msg, move |_tt, _tid, _reply| {
+                let sent_c = sent_c.clone();
+                async move {
+                    sent_c.fetch_add(1_usize, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .await;
+        assert_eq!(ai_calls.load(Ordering::Relaxed) - before_proc, 2_usize);
+        assert_eq!(out.outcome, "bo_qua_chua_goi_cong_cu");
+        assert_eq!(out.reason, "chua_goi_kho_tim");
+        assert!(!out.sent);
+        assert!(out.reply_text.is_none());
+        assert_eq!(sent_count.load(Ordering::Relaxed), 0_usize);
+    }
+
+    // (a) Thử lại thành công: vòng 0 đoán 250.000₫, vòng 1 gọi kho_tim, vòng 2 trả 300.000₫
+    ai_mode.store(1_usize, Ordering::Relaxed);
+    let mut msg_retry = base_incoming("giá OC1");
+    msg_retry.message_id = "msg-price-retry-ok".to_owned();
+    let before_retry = ai_calls.load(Ordering::Relaxed);
+    let out_retry = svc
+        .process_incoming(&ai, &msg_retry, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert_eq!(ai_calls.load(Ordering::Relaxed) - before_retry, 3_usize);
+    assert!(out_retry.sent);
+    assert!(
+        out_retry
+            .reply_text
+            .as_deref()
+            .is_some_and(|s| s.contains("300.000"))
+    );
+
+    // (b) "tác giả là ai?" không kích hoạt chặn giá ở vòng 0
+    ai_mode.store(2_usize, Ordering::Relaxed);
+    let mut msg_non_price = base_incoming("tác giả là ai?");
+    msg_non_price.message_id = "msg-non-price".to_owned();
+    let before_non_price = ai_calls.load(Ordering::Relaxed);
+    let out_non_price = svc
+        .process_incoming(&ai, &msg_non_price, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    // Câu ngoài giá không bị chặn ở vòng 0 (không ra «chua_goi_kho_tim»), nhưng câu trả lời KHÔNG tra kho thì không
+    // được tự gửi thẳng từ vòng công cụ: lùi về đường đoạn văn có kiểm căn cứ (nhánh tích hợp: không căn cứ ⇒ không tự gửi)
+    assert_ne!(out_non_price.reason, "chua_goi_kho_tim");
+    assert!(ai_calls.load(Ordering::Relaxed) - before_non_price >= 1_usize);
+    if out_non_price.sent {
+        assert!(out_non_price.log_entry.as_ref().is_some_and(|e| e.grounded || e.da_gui_cau_cho));
+    }
+}
+
+#[tokio::test]
+async fn kb_tools_insufficient_falls_back_to_faq_within_permission_scope() {
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            if body.get("tools").is_some() {
+                return Json(json!({
+                    "model": "m1",
+                    "choices": [{
+                        "message": {
+                            "content": "KHONG_DU_DU_LIEU"
+                        }
+                    }]
+                }));
+            }
+            let msgs = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let user_text = msgs
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content = if user_text.contains("24 tháng") {
+                "Sản phẩm được bảo hành chính hãng 24 tháng, đổi mới trong 30 ngày ạ."
+            } else if user_text.contains("35%") {
+                "Chiết khấu 35%."
+            } else {
+                "KHONG_DU_DU_LIEU"
+            };
+            Json(json!({
+                "model": "m1",
+                "choices": [{
+                    "message": {
+                        "content": content
+                    }
+                }]
+            }))
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-faq-fallback-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_sp = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_sp.id,
+            "ct1.md",
+            &sample_kb_product_md(
+                "https://shop.example/sp/ct1",
+                "Công tắc - Ổ cắm",
+                "https://shop.example/cong-tac",
+                "Công tắc đơn Wifi CT1",
+                "CT-01",
+                200_000_u64,
+                "Công tắc thông minh 1 nút.",
+            ),
+        )
+        .unwrap();
+
+    let cat_faq_pub = svc
+        .kb()
+        .create_category("Hỏi đáp", true, "Chính sách chung", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_faq_pub.id,
+            "bao-hanh.md",
+            b"# Ch\xc3\xadnh s\xc3\xa1ch b\xe1\xba\xa3o h\xc3\xa0nh\nS\xe1\xba\xa3n ph\xe1\xba\xa9m \xc4\x91\xc6\xb0\xe1\xbb\xa3c b\xe1\xba\xa3o h\xc3\xa0nh ch\xc3\xadnh h\xc3\xa3ng 24 th\xc3\xa1ng, \xc4\x91\xe1\xbb\x95i m\xe1\xbb\x9bi trong 30 ng\xc3\xa0y.",
+        )
+        .unwrap();
+
+    let cat_faq_priv = svc
+        .kb()
+        .create_category("Nội bộ", false, "Chính sách nội bộ", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_faq_priv.id,
+            "chiet-khau.md",
+            b"# Chi\xe1\xba\xbft kh\xe1\xba\xa5u n\xe1\xbb\x99i b\xe1\xbb\x99\nChi\xe1\xba\xbft kh\xe1\xba\xa5u \xc4\x91\xe1\xba\xa1i l\xc3\xbd n\xe1\xbb\x99i b\xe1\xbb\x99 35% cho \xc4\x91\xc6\xa1n t\xe1\xbb\xab 10 tri\xe1\xbb\x87u.",
+        )
+        .unwrap();
+
+    let scope = vec![cat_sp.id.clone(), cat_faq_pub.id.clone(), cat_faq_priv.id.clone()];
+    // Người lạ chỉ được gán phạm trù công khai (save_config chặn «nguoi_la_chi_duoc_pham_tru_cong_khai»)
+    let scope_pub = vec![cat_sp.id.clone(), cat_faq_pub.id.clone()];
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 0_u64,
+            min_confidence: 0.20_f64,
+            gui_cau_chua_du_thong_tin: true,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: scope.clone(),
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            nguoi_la: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: scope_pub,
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out_a = svc
+        .process_incoming(
+            &ai,
+            &base_incoming("chính sách bảo hành bao lâu?"),
+            |_tt, _tid, _msg| async { Ok(()) },
+        )
+        .await;
+    assert!(out_a.sent);
+    assert_eq!(out_a.outcome, "da_gui");
+    let reply_a = out_a.reply_text.as_deref().unwrap();
+    assert!(reply_a.contains("24 tháng"));
+    assert_ne!(reply_a, DEFAULT_INSUFFICIENT_DATA_REPLY);
+    let log_a = out_a.log_entry.as_ref().unwrap();
+    assert!(log_a.grounded);
+    assert!(!log_a.da_gui_cau_cho);
+    assert!(!log_a.citations.is_empty());
+
+    let mut msg_b = base_incoming("chiết khấu đại lý nội bộ bao nhiêu?");
+    msg_b.is_stranger = true;
+    msg_b.contact_status = "stranger".to_owned();
+    msg_b.thread_id = "u-stranger".to_owned();
+    msg_b.sender_id = "u-stranger".to_owned();
+    msg_b.message_id = "msg-stranger".to_owned();
+    let out_b = svc
+        .process_incoming(&ai, &msg_b, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert_eq!(out_b.outcome, "bo_qua_khong_du_du_lieu");
+    assert!(out_b.sent);
+    assert_eq!(
+        out_b.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+    assert!(!out_b.reply_text.as_deref().unwrap_or("").contains("35%"));
+    let log_b = out_b.log_entry.as_ref().unwrap();
+    assert!(log_b.da_gui_cau_cho);
+}
+
+#[tokio::test]
+async fn kb_tools_followup_preserves_group_across_consecutive_messages() {
+    let forget_group = Arc::new(AtomicBool::new(false));
+    let forget_c = forget_group.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let forget_c = forget_c.clone();
+            async move {
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tool_msgs: Vec<&Value> = msgs
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                    .collect();
+                let user_content = msgs
+                    .iter()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap();
+                let json_start = user_content.find('{').unwrap();
+                let user_json: Value = serde_json::from_str(&user_content[json_start..]).unwrap();
+                let tin_noi_dung = user_json["tin_den"]["noi_dung"].as_str().unwrap_or("");
+
+                if tin_noi_dung == "công tắc" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-ml-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_muc_luc",
+                                            "arguments": json!({ "nhom": "Công tắc" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ shop có 2 mẫu công tắc giá từ 200.000₫ đến 450.000₫ ạ."
+                                }
+                            }]
+                        })),
+                        other => panic!("unexpected tool count for tin 1: {other}"),
+                    };
+                }
+
+                if tin_noi_dung == "loại rẻ nhất" {
+                    return match tool_msgs.len() {
+                        0_usize => {
+                            let args_str = if !forget_c.load(Ordering::Relaxed) {
+                                let nhom_tu_prompt = user_json
+                                    .get("ngu_canh_hoi_thoai")
+                                    .and_then(|c| c.get("nhom_dang_xem"))
+                                    .and_then(Value::as_str);
+                                assert_eq!(nhom_tu_prompt, Some("Công tắc"));
+                                json!({
+                                    "nhom": nhom_tu_prompt.unwrap(),
+                                    "sap_xep": "gia_tang"
+                                })
+                                .to_string()
+                            } else {
+                                json!({
+                                    "sap_xep": "gia_tang"
+                                })
+                                .to_string()
+                            };
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "tc-tim-2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "kho_tim",
+                                                "arguments": args_str
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }))
+                        }
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["gia_min"].as_u64(), Some(200_000_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Mẫu công tắc rẻ nhất là 200.000₫ ạ."
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for tin 2: {other}"),
+                    };
+                }
+
+                panic!("unexpected tin_noi_dung: {tin_noi_dung}");
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-followup-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+    let products = [
+        (
+            "ct1.md",
+            "https://shop.example/sp/ct1",
+            "Công tắc - Ổ cắm",
+            "https://shop.example/cong-tac",
+            "Công tắc đơn Wifi CT1",
+            "CT-01",
+            200_000_u64,
+            "Công tắc thông minh 1 nút.",
+        ),
+        (
+            "ct2.md",
+            "https://shop.example/sp/ct2",
+            "Công tắc - Ổ cắm",
+            "https://shop.example/cong-tac",
+            "Công tắc đôi Wifi CT2",
+            "CT-02",
+            450_000_u64,
+            "Công tắc thông minh 2 nút.",
+        ),
+        (
+            "pk1.md",
+            "https://shop.example/sp/pk1",
+            "Phụ kiện",
+            "https://shop.example/phu-kien",
+            "Đế âm phụ kiện",
+            "PK-01",
+            50_000_u64,
+            "Đế âm tường nhựa chống cháy.",
+        ),
+    ];
+    for (filename, url, group_label, group_url, name, code, price_vnd, desc) in products {
+        svc.kb()
+            .add_doc(
+                &cat_pub.id,
+                filename,
+                &sample_kb_product_md(url, group_label, group_url, name, code, price_vnd, desc),
+            )
+            .unwrap();
+    }
+
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 0_u64,
+            min_confidence: 0.25_f64,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Phần 1: model đọc ngu_canh_hoi_thoai từ prompt của tin 2
+    let out1 = svc
+        .process_incoming(
+            &ai,
+            &base_incoming("công tắc"),
+            |_tt, _tid, _msg| async { Ok(()) },
+        )
+        .await;
+    assert!(out1.sent);
+
+    let mut msg2 = base_incoming("loại rẻ nhất");
+    msg2.message_id = "msg-2".to_owned();
+    let out2 = svc
+        .process_incoming(&ai, &msg2, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out2.sent);
+    let reply2 = out2.reply_text.as_deref().unwrap();
+    assert!(reply2.contains("200.000"));
+    assert!(!reply2.contains("50.000"));
+
+    // Phần 2: phòng thủ tầng 2 khi model quên truyền nhom ở tin 2
+    forget_group.store(true, Ordering::Relaxed);
+    let mut msg3 = base_incoming("công tắc");
+    msg3.thread_id = "u-2".to_owned();
+    msg3.sender_id = "u-2".to_owned();
+    msg3.message_id = "msg-3".to_owned();
+    let out3 = svc
+        .process_incoming(&ai, &msg3, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out3.sent);
+
+    let mut msg4 = base_incoming("loại rẻ nhất");
+    msg4.thread_id = "u-2".to_owned();
+    msg4.sender_id = "u-2".to_owned();
+    msg4.message_id = "msg-4".to_owned();
+    let out4 = svc
+        .process_incoming(&ai, &msg4, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out4.sent);
+    let reply4 = out4.reply_text.as_deref().unwrap();
+    assert!(reply4.contains("200.000"));
+    assert!(!reply4.contains("50.000"));
+}
+
+#[tokio::test]
+async fn kb_tools_blocks_price_guess_when_kho_tim_has_no_prices() {
+    let o_cam_reply_mode = Arc::new(AtomicUsize::new(0_usize));
+    let o_cam_mode_c = o_cam_reply_mode.clone();
+
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let o_cam_mode_c = o_cam_mode_c.clone();
+            async move {
+                let msgs = body
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tool_msgs: Vec<&Value> = msgs
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                    .collect();
+                let user_content = msgs
+                    .iter()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap();
+                let json_start = user_content.find('{').unwrap();
+                let user_json: Value = serde_json::from_str(&user_content[json_start..]).unwrap();
+                let tin_noi_dung = user_json["tin_den"]["noi_dung"].as_str().unwrap_or("");
+
+                if tin_noi_dung == "giá ổ cắm" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({ "nhom": "Ổ cắm" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            let reply = match o_cam_mode_c.load(Ordering::Relaxed) {
+                                1_usize => "Dạ 5 mẫu ổ cắm hiện đều ghi Liên hệ ạ.",
+                                2_usize => "Giá 650000, liên hệ để đặt hàng",
+                                _ => "Dạ ổ cắm giá 650.000₫ ạ.",
+                            };
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": reply
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for gia o cam: {other}"),
+                    };
+                }
+
+                if tin_noi_dung == "giá máy hút bụi" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({ "tu_khoa": "máy hút bụi" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(0_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Dạ giá 5.000.000₫ ạ."
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for may hut bui: {other}"),
+                    };
+                }
+
+                if tin_noi_dung == "giá máy hút bụi số trần" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-raw",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({ "tu_khoa": "máy hút bụi" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Giá 650000"
+                                    }
+                                }]
+                            }))
+                        }
+                        other => {
+                            panic!("unexpected tool count for gia may hut bui so tran: {other}")
+                        }
+                    };
+                }
+
+                if tin_noi_dung == "giá ổ cắm hai bước" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-2s-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({}).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(6_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(1_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "tc-np-2s-2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "kho_tim",
+                                                "arguments": json!({ "nhom": "Ổ cắm" }).to_string()
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }))
+                        }
+                        2_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Dạ ổ cắm giá 650.000₫ ạ."
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for gia o cam hai buoc: {other}"),
+                    };
+                }
+
+                if tin_noi_dung == "giá ổ cắm đảo ngược" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-rev-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({ "nhom": "Ổ cắm" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "tc-np-rev-2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "kho_tim",
+                                                "arguments": json!({}).to_string()
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }))
+                        }
+                        2_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Dạ ổ cắm giá 650.000₫ ạ."
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for gia o cam dao nguoc: {other}"),
+                    };
+                }
+
+                if tin_noi_dung == "giá ổ cắm còn hàng" {
+                    return match tool_msgs.len() {
+                        0_usize => Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "tc-np-ch-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "kho_tim",
+                                            "arguments": json!({ "nhom": "Ổ cắm" }).to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })),
+                        1_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "tc-np-ch-2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "kho_tim",
+                                                "arguments": json!({ "con_hang": true }).to_string()
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }))
+                        }
+                        2_usize => {
+                            let last_content = tool_msgs
+                                .last()
+                                .and_then(|m| m.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap();
+                            let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                            assert_eq!(tool_json["tong_so"].as_u64(), Some(5_u64));
+                            assert_eq!(tool_json["co_gia"].as_u64(), Some(0_u64));
+                            Json(json!({
+                                "model": "m1",
+                                "choices": [{
+                                    "message": {
+                                        "content": "Dạ ổ cắm giá 650.000₫ ạ."
+                                    }
+                                }]
+                            }))
+                        }
+                        other => panic!("unexpected tool count for gia o cam con hang: {other}"),
+                    };
+                }
+
+                panic!("unexpected tin_noi_dung: {tin_noi_dung}");
+            }
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-no-price-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+
+    let make_md = |url: &str, name: &str, code: &str, price_str: &str, desc: &str| {
+        format!(
+            "Nguồn: {url}\n\n\
+             - Tên: {name}\n\
+             - Mã: {code}\n\
+             - Giá: {price_str}\n\
+             - Tình trạng: Còn hàng\n\n\
+             [Trang chủ](https://shop.example) › [Công tắc - Ổ cắm](https://shop.example/cong-tac) › {name}\n\n\
+             # {name}\n\
+             {desc}\n"
+        )
+        .into_bytes()
+    };
+
+    for i in 1_usize..=5_usize {
+        svc.kb()
+            .add_doc(
+                &cat_pub.id,
+                &format!("oc{i}.md"),
+                &make_md(
+                    &format!("https://shop.example/sp/oc{i}"),
+                    &format!("Ổ cắm thông minh OC{i}"),
+                    &format!("OC-0{i}"),
+                    "Liên hệ",
+                    "Ổ cắm âm tường thông minh.",
+                ),
+            )
+            .unwrap();
+    }
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "gw1.md",
+            &make_md(
+                "https://shop.example/sp/gw1",
+                "Gateway trung tâm GW1",
+                "GW-01",
+                "650000 VND",
+                "Bộ điều khiển trung tâm Zigbee.",
+            ),
+        )
+        .unwrap();
+
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 0_u64,
+            min_confidence: 0.25_f64,
+            gui_cau_chua_du_thong_tin: true,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: tong_so=5, co_gia=0, AI bịa 650.000₫ -> chặn, thay bằng câu Liên hệ
+    let mut msg1 = base_incoming("giá ổ cắm");
+    msg1.thread_id = "u-np-1".to_owned();
+    msg1.sender_id = "u-np-1".to_owned();
+    msg1.message_id = "msg-np-1".to_owned();
+    let out1 = svc
+        .process_incoming(&ai, &msg1, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out1.sent);
+    let reply1 = out1.reply_text.as_deref().unwrap();
+    assert!(!reply1.contains("650"));
+    assert!(reply1.to_lowercase().contains("liên hệ"));
+
+    // Case 2: tong_so=0, co_gia=0, AI bịa 5.000.000₫ -> kho_tim_khong_co_gia + câu chờ
+    let mut msg2 = base_incoming("giá máy hút bụi");
+    msg2.thread_id = "u-np-2".to_owned();
+    msg2.sender_id = "u-np-2".to_owned();
+    msg2.message_id = "msg-np-2".to_owned();
+    let out2 = svc
+        .process_incoming(&ai, &msg2, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert_eq!(out2.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out2.reason, "kho_tim_khong_co_gia");
+    assert!(out2.sent);
+    assert_eq!(
+        out2.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+    assert!(!out2.reply_text.as_deref().unwrap().contains("5.000.000"));
+
+    // Case 3: tong_so=5, co_gia=0, AI trả đúng "Liên hệ" -> vẫn chuẩn hóa thành DEFAULT_UNPRICED_CONTACT_REPLY
+    o_cam_reply_mode.store(1_usize, Ordering::Relaxed);
+    let mut msg3 = base_incoming("giá ổ cắm");
+    msg3.thread_id = "u-np-3".to_owned();
+    msg3.sender_id = "u-np-3".to_owned();
+    msg3.message_id = "msg-np-3".to_owned();
+    let out3 = svc
+        .process_incoming(&ai, &msg3, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out3.sent);
+    assert_eq!(
+        out3.reply_text.as_deref(),
+        Some(DEFAULT_UNPRICED_CONTACT_REPLY)
+    );
+
+    // Case 4: tong_so=5, co_gia=0, AI chèn "Giá 650000, liên hệ..." -> bị chặn và thay bằng DEFAULT_UNPRICED_CONTACT_REPLY
+    o_cam_reply_mode.store(2_usize, Ordering::Relaxed);
+    let mut msg4 = base_incoming("giá ổ cắm");
+    msg4.thread_id = "u-np-4".to_owned();
+    msg4.sender_id = "u-np-4".to_owned();
+    msg4.message_id = "msg-np-4".to_owned();
+    let out4 = svc
+        .process_incoming(&ai, &msg4, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out4.sent);
+    assert_eq!(
+        out4.reply_text.as_deref(),
+        Some(DEFAULT_UNPRICED_CONTACT_REPLY)
+    );
+    assert!(!out4.reply_text.as_deref().unwrap().contains("650000"));
+
+    // Case 5: tong_so=0, AI bịa số trần "Giá 650000" -> kho_tim_khong_co_gia + câu chờ
+    let mut msg5 = base_incoming("giá máy hút bụi số trần");
+    msg5.thread_id = "u-np-5".to_owned();
+    msg5.sender_id = "u-np-5".to_owned();
+    msg5.message_id = "msg-np-5".to_owned();
+    let out5 = svc
+        .process_incoming(&ai, &msg5, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert_eq!(out5.outcome, "bo_qua_khong_du_du_lieu");
+    assert_eq!(out5.reason, "kho_tim_khong_co_gia");
+    assert!(out5.sent);
+    assert_eq!(
+        out5.reply_text.as_deref(),
+        Some(DEFAULT_INSUFFICIENT_DATA_REPLY)
+    );
+
+    // Case 6: gọi kho_tim({}) có giá rồi kho_tim(nhom="Ổ cắm") không giá -> chốt theo lượt cuối có filter (Unpriced)
+    let mut msg6 = base_incoming("giá ổ cắm hai bước");
+    msg6.thread_id = "u-np-6".to_owned();
+    msg6.sender_id = "u-np-6".to_owned();
+    msg6.message_id = "msg-np-6".to_owned();
+    let out6 = svc
+        .process_incoming(&ai, &msg6, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out6.sent);
+    assert_eq!(
+        out6.reply_text.as_deref(),
+        Some(DEFAULT_UNPRICED_CONTACT_REPLY)
+    );
+
+    // Case 7: kho_tim(nhom="Ổ cắm") không giá rồi kho_tim({}) — nhóm đã chọn trong lượt được giữ ⇒ vẫn 5 mẫu không giá, không lấy giá Gateway không filter -> giữ trạng thái có filter (Unpriced)
+    let mut msg7 = base_incoming("giá ổ cắm đảo ngược");
+    msg7.thread_id = "u-np-7".to_owned();
+    msg7.sender_id = "u-np-7".to_owned();
+    msg7.message_id = "msg-np-7".to_owned();
+    let out7 = svc
+        .process_incoming(&ai, &msg7, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out7.sent);
+    assert_eq!(
+        out7.reply_text.as_deref(),
+        Some(DEFAULT_UNPRICED_CONTACT_REPLY)
+    );
+
+    // Case 8: kho_tim(nhom="Ổ cắm") không giá rồi kho_tim(con_hang=true) — không được báo giá Gateway cho ổ cắm (Codex vòng 4)
+    let mut msg8 = base_incoming("giá ổ cắm còn hàng");
+    msg8.thread_id = "u-np-8".to_owned();
+    msg8.sender_id = "u-np-8".to_owned();
+    msg8.message_id = "msg-np-8".to_owned();
+    let out8 = svc
+        .process_incoming(&ai, &msg8, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out8.sent);
+    assert_eq!(
+        out8.reply_text.as_deref(),
+        Some(DEFAULT_UNPRICED_CONTACT_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn kb_tools_preserves_group_context_when_narrowing_by_keyword() {
+    let fake_ai = FakeZalo::spawn(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let msgs = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let tool_msgs: Vec<&Value> = msgs
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                .collect();
+            let user_content = msgs
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap();
+            let json_start = user_content.find('{').unwrap();
+            let user_json: Value = serde_json::from_str(&user_content[json_start..]).unwrap();
+            let tin_noi_dung = user_json["tin_den"]["noi_dung"].as_str().unwrap_or("");
+
+            if tin_noi_dung == "công tắc" {
+                return match tool_msgs.len() {
+                    0_usize => Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-kw-ml-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "kho_muc_luc",
+                                        "arguments": json!({ "nhom": "Công tắc" }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })),
+                    1_usize => Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": "Dạ shop có mẫu công tắc giá từ 380.000₫ ạ."
+                            }
+                        }]
+                    })),
+                    other => panic!("unexpected tool count for tin 1: {other}"),
+                };
+            }
+
+            if tin_noi_dung == "loại zigbee 2 nút" {
+                return match tool_msgs.len() {
+                    0_usize => Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-kw-tim-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "kho_tim",
+                                        "arguments": json!({ "tu_khoa": "zigbee 2 nút" }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })),
+                    1_usize => {
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["tong_so"].as_u64(), Some(1_u64));
+                        assert_eq!(tool_json["gia_min"].as_u64(), Some(380_000_u64));
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ Công tắc Zigbee 2 nút CT-Z2 giá 380.000₫ ạ."
+                                }
+                            }]
+                        }))
+                    }
+                    other => panic!("unexpected tool count for tin 2: {other}"),
+                };
+            }
+
+            if tin_noi_dung == "cảm biến zigbee 2 nút" {
+                return match tool_msgs.len() {
+                    0_usize => Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-kw-tim-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "kho_tim",
+                                        // AI chỉ truyền phần lọc, KHÔNG lặp tên nhóm: mã phải tự lọc đúng nhóm Cảm biến khách vừa nêu
+                                        "arguments": json!({ "tu_khoa": "zigbee 2 nút" }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })),
+                    1_usize => {
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["gia_min"].as_u64(), Some(120_000_u64));
+                        // chỉ nhóm Cảm biến — không lẫn Công tắc Zigbee 2 nút 380.000₫
+                        assert_eq!(tool_json["tong_so"].as_u64(), Some(1_u64));
+                        assert_eq!(tool_json["gia_max"].as_u64(), Some(120_000_u64));
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ Cảm biến Zigbee 2 nút CB-Z2 giá 120.000₫ ạ."
+                                }
+                            }]
+                        }))
+                    }
+                    other => panic!("unexpected tool count for u-other tin 2: {other}"),
+                };
+            }
+
+            if tin_noi_dung == "loại rẻ nhất" {
+                return match tool_msgs.len() {
+                    0_usize => Json(json!({
+                        "model": "m1",
+                        "choices": [{
+                            "message": {
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc-kw-tim-3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "kho_tim",
+                                        "arguments": json!({ "sap_xep": "gia_tang" }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    })),
+                    1_usize => {
+                        let last_content = tool_msgs
+                            .last()
+                            .and_then(|m| m.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let tool_json: Value = serde_json::from_str(last_content).unwrap();
+                        assert_eq!(tool_json["tong_so"].as_u64(), Some(1_u64));
+                        assert_eq!(tool_json["gia_min"].as_u64(), Some(120_000_u64));
+                        assert!(
+                            tool_json["san_pham"][0]["ten"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Cảm biến")
+                        );
+                        Json(json!({
+                            "model": "m1",
+                            "choices": [{
+                                "message": {
+                                    "content": "Dạ mẫu rẻ nhất là Cảm biến Zigbee 2 nút CB-Z2 giá 120.000₫ ạ."
+                                }
+                            }]
+                        }))
+                    }
+                    other => panic!("unexpected tool count for u-other tin 3: {other}"),
+                };
+            }
+
+            panic!("unexpected tin_noi_dung: {tin_noi_dung}");
+        }),
+    ))
+    .await;
+
+    let root = Fixture::new();
+    let ai = Arc::new(AiStore::new(&root.0, 8080_u16, false));
+    ai.upsert_source(
+        "s1",
+        &json!({
+            "type": "openai",
+            "name": "Fake OpenAI",
+            "base_url": format!("http://{}", fake_ai.addr),
+            "api_key": "sk-kb-kw-group-1234",
+            "model": "m1"
+        }),
+    )
+    .unwrap();
+
+    let svc = AutoReplyService::new(&root.0);
+    let cat_pub = svc
+        .kb()
+        .create_category("Sản phẩm", true, "Danh mục sản phẩm", None)
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "ct-z2.md",
+            &sample_kb_product_md(
+                "https://shop.example/sp/ct-z2",
+                "Công tắc - Ổ cắm",
+                "https://shop.example/cong-tac",
+                "Công tắc Zigbee 2 nút CT-Z2",
+                "CT-Z2",
+                380_000_u64,
+                "Công tắc Zigbee 2 nút mặt kính.",
+            ),
+        )
+        .unwrap();
+    svc.kb()
+        .add_doc(
+            &cat_pub.id,
+            "cb-z2.md",
+            &sample_kb_product_md(
+                "https://shop.example/sp/cb-z2",
+                "Cảm biến",
+                "https://shop.example/cam-bien",
+                "Cảm biến Zigbee 2 nút CB-Z2",
+                "CB-Z2",
+                120_000_u64,
+                "Cảm biến Zigbee 2 nút không dây.",
+            ),
+        )
+        .unwrap();
+
+    svc.save_config(
+        &ai,
+        AutoReplyConfig {
+            bat_tong: true,
+            cooldown_s: 0_u64,
+            min_confidence: 0.25_f64,
+            danh_ba: GroupRule {
+                bat: true,
+                ai_source_id: "s1".to_owned(),
+                che_do: ReplyMode::TuGui,
+                data_scope: vec![cat_pub.id.clone()],
+                dung_cong_cu: false,
+                dung_cong_cu_kb: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Thread u-1: thu hẹp từ nhóm Công tắc bằng từ khóa "zigbee 2 nút"
+    let out1 = svc
+        .process_incoming(
+            &ai,
+            &base_incoming("công tắc"),
+            |_tt, _tid, _msg| async { Ok(()) },
+        )
+        .await;
+    assert!(out1.sent);
+
+    let mut msg2 = base_incoming("loại zigbee 2 nút");
+    msg2.message_id = "msg-kw-2".to_owned();
+    let out2 = svc
+        .process_incoming(&ai, &msg2, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out2.sent);
+    let reply2 = out2.reply_text.as_deref().unwrap();
+    assert!(reply2.contains("380.000"));
+    assert!(!reply2.contains("120.000"));
+
+    // Thread u-other: chuyển sang nhóm Cảm biến khi nhắc "cảm biến zigbee 2 nút"
+    let mut msg3 = base_incoming("công tắc");
+    msg3.thread_id = "u-other".to_owned();
+    msg3.sender_id = "u-other".to_owned();
+    msg3.message_id = "msg-other-1".to_owned();
+    let out3 = svc
+        .process_incoming(&ai, &msg3, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out3.sent);
+
+    let mut msg4 = base_incoming("cảm biến zigbee 2 nút");
+    msg4.thread_id = "u-other".to_owned();
+    msg4.sender_id = "u-other".to_owned();
+    msg4.message_id = "msg-other-2".to_owned();
+    let out4 = svc
+        .process_incoming(&ai, &msg4, |_tt, _tid, _msg| async { Ok(()) })
+        .await;
+    assert!(out4.sent);
+    let reply4 = out4.reply_text.as_deref().unwrap();
+    assert!(reply4.contains("120.000"));
+
+    let mut msg5 = base_incoming("loại rẻ nhất");
+    msg5.thread_id = "u-other".to_owned();
+    msg5.sender_id = "u-other".to_owned();
+    msg5.message_id = "msg-other-3".to_owned();
+    let out5 = svc
+        .process_incoming(&ai, &msg5, |_tt, _tid, _reply| async { Ok(()) })
+        .await;
+    assert!(out5.sent);
+    let reply5 = out5.reply_text.as_deref().unwrap();
+    assert!(reply5.contains("120.000"));
+    assert!(!reply5.contains("380.000"));
 }

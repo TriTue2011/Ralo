@@ -58,6 +58,8 @@ pub(super) struct Entry {
     pub(super) native: bool,
     #[serde(default)]
     pub(super) multistep: bool,
+    #[serde(default)]
+    pub(super) mobile_only: bool,
 }
 
 pub(super) static ENTRIES: LazyLock<BTreeMap<String, Entry>> = LazyLock::new(|| {

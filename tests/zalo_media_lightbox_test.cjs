@@ -463,12 +463,10 @@ test("2. Click ảnh trong albumBody / bubbleBody: mở #lightbox đúng vị tr
   assert.ok(lb);
   assert.equal(lb.querySelector("span.lb-count").textContent, "3 / 3");
 
-  // openThread reset tab/all và đóng lightbox
+  // Chuyển hội thoại đặt lại tab kho ảnh và đóng lightbox.
   hook.S.infoMediaTab = "links";
-  hook.S.infoMediaAll = true;
   hook.openThread({ id: "g2", type: "group", name: "Khác" });
   assert.equal(hook.S.infoMediaTab, "media");
-  assert.equal(hook.S.infoMediaAll, false);
   assert.equal(document.getElementById("lightbox"), null);
 });
 
@@ -544,7 +542,7 @@ test("3. openLightbox: điều hướng ›/‹, zoom + / - / 0, caption chống
   assert.equal((docListeners.get("keydown") || []).length, baseKeyListeners);
 });
 
-test("4. renderInfo(): 3 tab Ảnh/Video · Tệp · Link, nút Xem tất cả > 8 ảnh, mở lightbox từ tab Ảnh/Video", () => {
+test("4. renderInfo(): mở kho có 3 tab Ảnh/Video · Tệp · Link > 8 ảnh, mở lightbox từ tab Ảnh/Video", () => {
   const { hook, document, getEl } = createSandbox();
   hook.S.uid = "u1";
   const row = { id: "t-info", type: "user", name: "Minh" };
@@ -564,18 +562,13 @@ test("4. renderInfo(): 3 tab Ảnh/Video · Tệp · Link, nút Xem tất cả >
 
   hook.renderInfo();
   const infoBox = getEl("info");
+  assert.equal(infoBox.querySelectorAll(".info-archive-preview a").length, 4);
+  infoBox.querySelector(".apk-arch-go").click();
   const tabs = infoBox.querySelectorAll("button.info-mtab");
   assert.equal(tabs.length, 3);
   assert.equal(tabs[0].textContent, "Ảnh/Video (10)");
   assert.equal(tabs[1].textContent, "Tệp (1)");
   assert.equal(tabs[2].textContent, "Link (1)");
-
-  // Mặc định chỉ hiện 8 ảnh đầu (mới nhất)
-  assert.equal(infoBox.querySelectorAll("div.igrid a").length, 8);
-  const moreBtn = infoBox.querySelector("button.info-more-btn");
-  assert.ok(moreBtn);
-  assert.equal(moreBtn.textContent, "Xem tất cả (10)");
-  moreBtn.click();
   assert.equal(infoBox.querySelectorAll("div.igrid a").length, 10);
 
   // Bấm ảnh đầu tiên trong igrid (là img-10, mới nhất) -> mở lightbox ở vị trí 10 / 10 trong collectThreadPhotos

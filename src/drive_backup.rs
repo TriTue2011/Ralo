@@ -123,7 +123,19 @@ pub fn unseal(mut input: impl Read, mut out: impl Write, password: &str) -> Resu
 #[derive(Clone)]
 pub struct Drive { http:reqwest::Client, api:String, upload:String, token:String }
 impl Drive {
-    pub fn google() -> Self { Self { http:reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(600)).build().unwrap(),api:"https://www.googleapis.com/drive/v3".into(),upload:"https://www.googleapis.com/upload/drive/v3".into(),token:"https://oauth2.googleapis.com/token".into() } }
+    pub fn google() -> Self {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let http = CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(600))
+                    .build()
+                    .unwrap()
+            })
+            .clone();
+        Self { http,api:"https://www.googleapis.com/drive/v3".into(),upload:"https://www.googleapis.com/upload/drive/v3".into(),token:"https://oauth2.googleapis.com/token".into() }
+    }
     async fn send(&self,request:reqwest::RequestBuilder)->Result<reqwest::Response> {
         for attempt in 0..3 {
             let req=request.try_clone().ok_or("drive_request")?;
@@ -443,11 +455,17 @@ async fn sync_media(store:&crate::store::Store,cfg:&mut Config,drive:&Drive,toke
 fn valid_cache_key(name:&str)->bool { !name.is_empty() && name.len()<=128 && name.bytes().all(|b|b.is_ascii_hexdigit()) }
 /// Rehydrate an evicted media file into the existing private cache on demand.
 pub async fn hydrate(dir:&Path,uid:&str,keys:&[String])->Result<()> {
+    if tokio::fs::metadata(dir.join("drive.json")).await.is_err() {
+        return Ok(());
+    }
     let _guard=LOCK.lock().await;
     hydrate_with(dir,uid,keys,&Drive::google()).await
 }
 async fn hydrate_with(dir:&Path,uid:&str,keys:&[String],d:&Drive)->Result<()> {
-    let mut cfg=Config::load(dir);
+    let dir_owned = dir.to_owned();
+    let mut cfg = tokio::task::spawn_blocking(move || Config::load(&dir_owned))
+        .await
+        .map_err(|_| "drive_worker")?;
     let Some((key,entry))=keys.iter().find_map(|key|cfg.media.get(key).map(|v|(key,v))) else{return Ok(());};
     if !valid_cache_key(key){return Err("drive_media_path");}
     let root=dir.join(format!("m7-downloads-{}",crate::auth::digest(uid)));
@@ -524,6 +542,19 @@ mod tests {
         let public=c.public().to_string();assert!(!public.contains(&c.client_id));assert!(c.public().get("key_hint").is_some());for key in ["refresh_token","client_secret","password","client_id"]{assert!(c.public().get(key).is_none());}for secret in ["secret","token","clientsecret"]{assert!(!public.contains(secret));}
         #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;assert_eq!(fs::metadata(root.0.join("drive.json")).unwrap().permissions().mode()&0o777,0o600);}
         assert!(c.patch(&json!({"interval_minutes":0})).is_err());assert!(c.patch(&json!({"keep":31})).is_err());
+    }
+    #[tokio::test]
+    async fn hydrate_skips_when_drive_json_absent_and_reuses_client() {
+        let root = crate::test_support::Fixture::new();
+        let _guard = LOCK.lock().await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            hydrate(&root.0, "u1", &["abc".into()]),
+        )
+        .await;
+        assert_eq!(res.expect("hydrate should return without waiting on LOCK"), Ok(()));
+        let _first = Drive::google();
+        let _second = Drive::google();
     }
 }
 

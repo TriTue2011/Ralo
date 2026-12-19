@@ -299,6 +299,19 @@ pub(super) async fn audio_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
         trace_rest_call(&app.zalo.trace, None, caller, &path, StatusCode::UNAUTHORIZED, Some("chua_dang_nhap_app"), &req_extra);
         return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
     }
+    let mic_client: Option<String> = request
+        .headers()
+        .get("x-ralo-mic-client")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
+    let mic_takeover = request
+        .headers()
+        .get("x-ralo-mic-takeover")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("1");
     let bytes = match super::read_body(request.into_body(), 64000).await {
         Ok(b) => b,
         Err(e) => {
@@ -317,14 +330,18 @@ pub(super) async fn audio_in(State(app): State<Arc<App>>, Path(id): Path<u32>, r
     };
     let log_id = existing_call_id_calls(&calls, Some(id));
     let extra = if log_id.is_none() { req_extra.as_str() } else { "" };
-    match calls.send_pcm(id, &bytes) {
+    match calls.send_pcm_from(id, &bytes, mic_client.as_deref(), mic_takeover) {
         Ok(frames) => {
             if app.zalo.trace.should_log_audio_in(id) {
                 trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::OK, None, extra);
             }
             Json(json!({"ok":true,"call_id":id,"bytes":bytes.len(),"frames":frames,"errors":0,"last_error":""})).into_response()
         }
-        Err(_) => {
+        Err(crate::calls::service::SendPcmError::MicInUse) => {
+            trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::CONFLICT, Some("mic_in_use"), extra);
+            error(StatusCode::CONFLICT, "mic_in_use")
+        }
+        Err(crate::calls::service::SendPcmError::NoMedia) => {
             trace_rest_call(&app.zalo.trace, log_id, caller, &path, StatusCode::CONFLICT, Some("chua_co_media"), extra);
             error(StatusCode::CONFLICT, "chua_co_media")
         }
@@ -414,6 +431,78 @@ pub(super) async fn client_trace(State(app): State<Arc<App>>, request: Request) 
         .call_service()
         .and_then(|calls| existing_call_id_calls(&calls, parsed_call_id))
         .unwrap_or(0);
+    if body.get("kind").and_then(Value::as_str) == Some("audio") || body.get("audio_stage").is_some() {
+        let audio_stage = match body
+            .get("audio_stage")
+            .or_else(|| body.get("stage"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some(
+                s @ ("periodic"
+                | "final"
+                | "mic_track_ended"
+                | "mic_track_muted"
+                | "mic_track_unmuted"
+                | "mic_recovered"
+                | "mic_recover_err"
+                | "mic_chunk_switch"
+                | "spk_underrun"
+                | "spk_reconnected"
+                | "other"),
+            ) => s,
+            _ => "other",
+        };
+        let num = |k: &str| body.get(k).and_then(Value::as_u64);
+        let metrics = crate::calls::service::ClientAudioMetrics {
+            spk_buf_ms: num("spk_buf_ms").filter(|&n| n <= 10000),
+            spk_target_ms: num("spk_target_ms").filter(|&n| n <= 2000),
+            spk_underruns: num("spk_underruns"),
+            spk_silence_ms: num("spk_silence_ms"),
+            spk_plc_ms: num("spk_plc_ms"),
+            spk_dropped_late: num("spk_dropped_late"),
+            spk_rate_milli: num("spk_rate_milli").filter(|&n| (500..=2000).contains(&n)),
+            mic_chunk_ms: num("mic_chunk_ms").filter(|&n| (10..=200).contains(&n)),
+            mic_chunks_sent: num("mic_chunks_sent"),
+            mic_dropped_local: num("mic_dropped_local"),
+            mic_recoveries: num("mic_recoveries"),
+            mic_rtt_ms: num("mic_rtt_ms").filter(|&n| n <= 10000),
+        };
+        if target_id > 0 {
+            if let Some(calls) = app.zalo.call_service() {
+                calls.record_client_audio_metrics_stage(target_id, metrics.clone(), audio_stage == "final");
+            }
+        }
+        let mut parts = vec![
+            format!("caller={caller}"),
+            format!("audio_stage={audio_stage}"),
+        ];
+        for (k, v) in [
+            ("spk_buf_ms", metrics.spk_buf_ms),
+            ("spk_target_ms", metrics.spk_target_ms),
+            ("spk_underruns", metrics.spk_underruns),
+            ("spk_silence_ms", metrics.spk_silence_ms),
+            ("spk_plc_ms", metrics.spk_plc_ms),
+            ("spk_dropped_late", metrics.spk_dropped_late),
+            ("spk_rate_milli", metrics.spk_rate_milli),
+            ("mic_chunk_ms", metrics.mic_chunk_ms),
+            ("mic_chunks_sent", metrics.mic_chunks_sent),
+            ("mic_dropped_local", metrics.mic_dropped_local),
+            ("mic_recoveries", metrics.mic_recoveries),
+            ("mic_rtt_ms", metrics.mic_rtt_ms),
+        ] {
+            if let Some(val) = v {
+                parts.push(format!("{k}={val}"));
+            }
+        }
+        let audio_detail = safe_trace_token(body["detail"].as_str(), 40);
+        if audio_detail != "-" {
+            parts.push(format!("audio_detail={audio_detail}"));
+        }
+        let detail = parts.join(" ");
+        app.zalo.trace.note(target_id, "client_audio", &detail);
+        return Json(json!({"ok": true})).into_response();
+    }
     let cam_stage = match body
         .get("stage")
         .or_else(|| body.get("cam_stage"))

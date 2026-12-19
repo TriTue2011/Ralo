@@ -164,6 +164,7 @@ pub(super) struct CapturedSocketCall {
 
 pub(super) enum FakeSocketReply {
     Json(Value),
+    DelayedJson(Duration, Value),
     RawAck { ret_code: i32, msg_type: i8, body: Vec<u8> },
 }
 
@@ -318,6 +319,10 @@ pub(super) async fn spawn_fake_mobile_socket(
                 .expect("unexpected extra socket command");
             let (resp_msg_type, resp_ret, body_bytes) = match reply {
                 FakeSocketReply::Json(val) => (3_i8, 0_i32, serde_json::to_vec(&val).unwrap()),
+                FakeSocketReply::DelayedJson(delay, val) => {
+                    tokio::time::sleep(delay).await;
+                    (3_i8, 0_i32, serde_json::to_vec(&val).unwrap())
+                }
                 FakeSocketReply::RawAck {
                     ret_code,
                     msg_type,

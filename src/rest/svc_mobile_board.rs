@@ -260,11 +260,7 @@ async fn execute(
             let topic_id = parse_positive_i64(b, &["topic_id", "topicId"])?;
             let title = parse_required_str(b, &["title"])?;
             let extra = parse_optional_str(b, &["extra", "content"])?.unwrap_or_default();
-            let pin_flag = if action == "edit_note" {
-                parse_edit_pin_action(b)?
-            } else {
-                None
-            };
+            let pin_flag = parse_edit_pin_action(b)?;
             let params = build_mobile_params(
                 app,
                 session_gen,

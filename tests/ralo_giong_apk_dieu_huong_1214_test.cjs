@@ -818,7 +818,7 @@ test("1a. Thông tin nhóm (APK V2 y34.java): header, menu sửa, avatar mosaic,
   const editPop = env.doc.querySelector(".pop");
   assert.ok(editPop);
   const editLabels = editPop.querySelectorAll("button").map((b) => b.textContent);
-  assert.deepEqual(editLabels, ["Đổi tên nhóm", "Đổi ảnh nhóm", "Mô tả nhóm", "Đổi hình nền"]);
+  assert.deepEqual(editLabels, ["Đổi tên nhóm", "Đổi ảnh nhóm", "Mô tả nhóm", "Đổi hình nền", "Chép ID"]);
   findButtonByText(editPop, "Mô tả nhóm").click();
   assert.equal(env.byId.get("toast").hidden, false);
   assert.match(env.byId.get("toast").textContent, /chưa hỗ trợ/i);
@@ -843,22 +843,19 @@ test("1a. Thông tin nhóm (APK V2 y34.java): header, menu sửa, avatar mosaic,
   assert.equal(muteCall.body.duration, -1);
   assert.equal(infoBox.querySelectorAll(".info-acts.apk-strip.cols-4 .iact")[3].textContent, "Bật thông báo");
 
-  // renderInfoArchive: Ảnh, file, link + 3 tab + nút mũi tên
   const archSec = infoBox.querySelector(".info-arch");
-  assert.ok(archSec);
-  assert.equal(archSec.querySelector(".apk-arch-title").textContent, "Ảnh, file, link");
-  const mtabs = archSec.querySelectorAll(".info-mtab");
+  assert.equal(archSec.querySelector(".apk-row-lbl").textContent, "Ảnh, file, link");
+  assert.equal(archSec.querySelectorAll(".info-mtab").length, 0);
+  archSec.querySelector(".apk-arch-go").click();
+  assert.equal(env.hooks.S.infoSub, "archive");
+  const mtabs = infoBox.querySelectorAll(".info-mtab");
   assert.deepEqual(mtabs.map((b) => b.textContent), ["Ảnh/Video (1)", "Tệp (1)", "Link (1)"]);
   mtabs[1].click();
   assert.equal(env.hooks.S.infoMediaTab, "files");
   assert.ok(infoBox.querySelector(".info-arch").textContent.includes("doc.pdf"));
-  mtabs[2].click();
+  infoBox.querySelectorAll(".info-mtab")[2].click();
   assert.equal(env.hooks.S.infoMediaTab, "links");
   assert.ok(infoBox.querySelector(".info-arch").textContent.includes("https://zalo.me"));
-  const goBtn = infoBox.querySelector(".info-arch .apk-arch-go");
-  assert.ok(goBtn);
-  goBtn.click();
-  assert.equal(env.hooks.S.infoSub, "archive");
   const archSubHead = infoBox.querySelector(".info-h.sub");
   assert.ok(archSubHead && archSubHead.textContent.includes("Ảnh, file, link"));
   archSubHead.querySelector("button.back").click();
@@ -988,7 +985,7 @@ test("1b. Thông tin nhóm (APK V2 y34.java): buildExtras đầy đủ mục nh�
   assert.equal(memberInfoText.includes("Giải tán nhóm"), false);
 });
 
-test("2. Thông tin người (APK V2 r24.java): menu sửa 2 mục, dải 3 nút, đầy đủ mục cá nhân & Tiện ích Ralo", async () => {
+test("2. Thông tin người (APK V2 r24.java): menu sửa có Chép ID, dải 3 nút, đầy đủ mục cá nhân & Tiện ích Ralo", async () => {
   const peerRow = { type: "user", id: "201", name: "Minh Anh" };
   const env = createVm({
     fetchHandler: async (cleanUrl) => {
@@ -1018,7 +1015,7 @@ test("2. Thông tin người (APK V2 r24.java): menu sửa 2 mục, dải 3 nút
   editBtn.click();
   const editPop = env.doc.querySelector(".pop");
   assert.ok(editPop);
-  assert.deepEqual(editPop.querySelectorAll("button").map((b) => b.textContent), ["Đổi tên gợi nhớ", "Đổi hình nền"]);
+  assert.deepEqual(editPop.querySelectorAll("button").map((b) => b.textContent), ["Đổi tên gợi nhớ", "Đổi hình nền", "Chép ID"]);
 
   // Dải nút trên cùng: 3 nút (không có cols-4)
   const strip = infoBox.querySelector(".info-acts.apk-strip");
@@ -1373,7 +1370,11 @@ test("5. Thanh trên khung chat & Nút + trên máy tính", async () => {
   );
 
   findButtonByText(pop, "Quét mã QR").click();
-  assert.match(env.byId.get("toast").textContent, /chưa hỗ trợ/i);
+  const qrDlg = env.doc.getElementById("qr-scan-dlg");
+  assert.ok(qrDlg);
+  assert.equal(typeof qrDlg._close, "function");
+  qrDlg._close(false);
+  assert.equal(env.doc.getElementById("qr-scan-dlg"), null);
 
   plusBtn.click();
   pop = env.doc.querySelector(".pop");

@@ -554,8 +554,8 @@ describe("2.3 Req 2: Zalo Conversation Auto-Delete (0/1/7/14 days) in #info", ()
     const x = hook.infoExtras({ id: "u42", type: "user", name: "Lan" });
     await flush(30);
 
-    const sel = findNode(x.rest, (n) => n.id === "info-zalo-ttl");
-    assert.ok(sel, "expected #info-zalo-ttl select in info panel");
+    const sel = findNode(x.serverTtl, (n) => n.id === "info-zalo-ttl");
+    assert.ok(sel, "expected #info-zalo-ttl select in the expiry settings page");
     assert.equal(sel.value, "7");
     assert.equal(findNode(x.rest, (n) => n.tagName === "PRE"), null, "must not render raw <pre> JSON");
     assert.ok(collectText(x.rest).includes("Tự xoá của Ralo (lịch hẹn & quy tắc)"));
@@ -595,7 +595,7 @@ describe("2.3 Req 2: Zalo Conversation Auto-Delete (0/1/7/14 days) in #info", ()
     hook.S.uid = "me1";
     const x = hook.infoExtras({ id: "u42", type: "user", name: "Lan" });
     await flush(30);
-    const sel = findNode(x.rest, (n) => n.id === "info-zalo-ttl");
+    const sel = findNode(x.serverTtl, (n) => n.id === "info-zalo-ttl");
     assert.ok(sel);
 
     sel.value = "14";
@@ -622,7 +622,7 @@ describe("2.3 Req 2: Zalo Conversation Auto-Delete (0/1/7/14 days) in #info", ()
     const x = hook.infoExtras({ id: "u42", type: "user", name: "Lan" });
     await flush(30);
 
-    const errEl = findNode(x.rest, (n) => n.id === "info-zalo-ttl-err");
+    const errEl = findNode(x.serverTtl, (n) => n.id === "info-zalo-ttl-err");
     assert.ok(errEl, "expected inline error hint #info-zalo-ttl-err");
     assert.equal(errEl.hidden, false);
     assert.match(errEl.textContent, /Không tải được trạng thái hiện tại/);

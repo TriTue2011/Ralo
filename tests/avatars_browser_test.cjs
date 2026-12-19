@@ -353,3 +353,58 @@ test("message list matches the phone layout and keeps the 1280px desktop layout"
     assert.deepEqual(b.errors, []);
   } finally { await b.close(); }
 });
+
+test("Trang Thông tin ở 348 px và cỡ chữ 18,8 px không tràn hoặc tách chữ theo chiều dọc", async () => {
+  const b = await browserFixture();
+  try {
+    await b.cdp("Emulation.setDeviceMetricsOverride", { width: 348, height: 800, deviceScaleFactor: 1, mobile: true });
+    await b.until("innerWidth === 348 && document.documentElement.dataset.bp === 'phone'");
+    await b.evaluate("document.documentElement.style.fontSize = '18.8px'");
+    for (const type of ["user", "group"]) {
+      await b.evaluate(`testApp.openThread(${type === "group" ? "testApp.S.groups[0]" : "{ type: 'user', id: 'fake-peer', name: 'Người dùng tên dài để thử xuống dòng' }"});`);
+      await b.until("testApp.S.msgs.length > 0");
+      await b.evaluate(`testApp.S.msgs.push(...Array.from({ length: 5 }, (_, i) => testApp.normMsg({
+        id: 'photo-' + i, kind: 'photo', file_name: 'ảnh ' + i,
+        file_url: '/test-avatar/' + i + '.svg',
+      }))); document.getElementById('btn-info').click();`);
+      await b.until("document.querySelector('#info #info-server-ttl')");
+      const layout = await b.evaluate(`(() => {
+        const pane = document.getElementById('info');
+        const labels = [...pane.querySelectorAll('.apk-row-lbl, .apk-row-val, .iact-label')].filter(el => el.textContent);
+        const splitWords = [];
+        for (const el of labels) {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            for (const word of node.textContent.matchAll(/\\p{L}+/gu)) {
+              const range = document.createRange();
+              range.setStart(node, word.index);
+              range.setEnd(node, word.index + word[0].length);
+              if (range.getClientRects().length > 1) splitWords.push(word[0]);
+            }
+          }
+        }
+        return {
+          fontSize: getComputedStyle(document.documentElement).fontSize,
+          overflow: Math.max(pane.scrollWidth - pane.clientWidth, document.documentElement.scrollWidth - innerWidth),
+          splitWords,
+          verticalLabels: labels.filter(el => getComputedStyle(el).writingMode !== 'horizontal-tb').length,
+          tooManyLines: [...pane.querySelectorAll('.iact-label')].filter(el =>
+            el.clientHeight > 2 * parseFloat(getComputedStyle(el).lineHeight) + 1).length,
+          tiles: [...pane.querySelectorAll('.info-archive-preview > *')].map(el => {
+            const rect = el.getBoundingClientRect();
+            return [rect.y, Math.abs(rect.width - rect.height)];
+          }),
+        };
+      })()`);
+      assert.equal(layout.fontSize, "18.8px");
+      assert.equal(layout.overflow, 0, type);
+      assert.deepEqual(layout.splitWords, [], type);
+      assert.equal(layout.verticalLabels, 0, type);
+      assert.equal(layout.tooManyLines, 0, type);
+      assert.equal(layout.tiles.length, 5, type);
+      assert.ok(layout.tiles.every(([y, skew]) => y === layout.tiles[0][0] && skew < 1), type);
+      await b.evaluate("document.querySelector('#info .info-h .back').click()");
+    }
+    assert.deepEqual(b.errors, []);
+  } finally { await b.close(); }
+});

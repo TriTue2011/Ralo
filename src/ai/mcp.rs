@@ -237,6 +237,10 @@ pub async fn call_tool(
     )
     .await?;
 
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(McpError::new("mcp_loi_cong_cu"));
+    }
+
     let mut out = String::new();
     if let Some(content) = result.get("content").and_then(Value::as_array) {
         for item in content {

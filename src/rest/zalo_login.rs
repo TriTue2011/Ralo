@@ -312,6 +312,7 @@ impl AccountRuntime {
             ) {
                 Ok(receive) => {
                     let receive = Arc::new(receive);
+                    receive.calls.set_devices(self.devices.clone(), state.client.name());
                     let valid = receive.valid.clone();
                     let revoked = receive.revoked_notifier();
                     state.receive = Some(receive.clone());
@@ -452,6 +453,8 @@ impl AccountRuntime {
         );
         calls.set_contacts(self.mobile.contact_book());
         calls.set_id_map(self.mobile.id_map());
+        let client_key = self.state.lock().unwrap().client.name();
+        calls.set_devices(self.devices.clone(), client_key);
         self.mobile.set_call_service(calls.clone());
         Some(calls)
     }

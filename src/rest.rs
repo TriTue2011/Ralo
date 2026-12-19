@@ -58,6 +58,8 @@ mod mobile_groups_tests;
 #[cfg(test)]
 mod mobile_conv_tests;
 #[cfg(test)]
+mod mobile_qr_login_tests;
+#[cfg(test)]
 mod mobile_board_tests;
 #[cfg(test)]
 mod mobile_msg_tests;
@@ -75,6 +77,8 @@ mod mobile_cloud_history_tests;
 mod unified_identity_tests;
 #[cfg(test)]
 mod mobile_autoreply_tests;
+#[cfg(test)]
+mod mobile_voice_location_tests;
 use zalo_login::AccountRuntime;
 use account_registry::AccountRegistry;
 use tower::ServiceExt;
@@ -256,6 +260,7 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
         .route("/api/thread/{id}/send",post(send::send))
         .route("/api/thread/{id}/sendlink",post(send::sendlink))
         .route("/api/thread/{id}/sendcontact",post(send::sendcontact))
+        .route("/api/thread/{id}/sendlocation",post(send::sendlocation))
         .route("/api/thread/{id}/sendfile",post(send::sendfile))
         .route("/api/thread/{id}/sendvoice",post(send::sendvoice))
         .route("/api/auto-delete",get(auto_delete::list))
@@ -294,6 +299,8 @@ fn build_router_with_app(config:Config,endpoints:ZaloEndpoints,media:Option<Arc<
         .route("/api/mobile/secure/complete", post(mobile_api::secure_complete))
         .route("/api/mobile/secure/qr", post(mobile_api::secure_qr))
         .route("/api/mobile/secure/qr/status", get(mobile_api::secure_qr_status))
+        .route("/api/mobile/qr_login/decode", post(mobile_api::qr_login_decode))
+        .route("/api/mobile/qr_login/confirm", post(mobile_api::qr_login_confirm))
         .route("/api/mobile/secure/question", post(mobile_api::secure_question))
         .route("/api/mobile/secure/answer", post(mobile_api::secure_answer))
         .route("/api/mobile/otp/request", post(mobile_api::otp_request))

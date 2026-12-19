@@ -307,6 +307,36 @@ async fn b4_5_markdown_rich_text_emoji_style_emphasis_and_ai_markup_wire_contrac
         );
     }
 
+    let ai_heading = json!({
+        "message": "# Giá",
+        "ai_markup": "#{tim}{/tim} **Giá**"
+    });
+    let (code_h, _, res_h) = send(&app, "POST", "/api/thread/fake-peer/send", &cookie, ai_heading.to_string()).await;
+    assert_eq!(code_h, 200);
+    assert_eq!(res_h["ai_style"], true);
+    {
+        let calls = state.calls.lock().unwrap();
+        let wire = &calls.last().unwrap().2;
+        assert_eq!(wire["message"], "# Giá");
+        let tp: Value = serde_json::from_str(wire["textProperties"].as_str().unwrap()).unwrap();
+        assert_eq!(tp, json!({"styles":[{"start":2,"len":3,"st":"b"}],"ver":0}));
+    }
+
+    let ai_json = json!({
+        "message": r##"Cấu hình {"mau":"{canh bao}"}"##,
+        "ai_markup": r##"{canh bao}**Cấu hình** {"mau":"{canh bao}"}"##
+    });
+    let (code_j, _, res_j) = send(&app, "POST", "/api/thread/fake-peer/send", &cookie, ai_json.to_string()).await;
+    assert_eq!(code_j, 200);
+    assert_eq!(res_j["ai_style"], true);
+    {
+        let calls = state.calls.lock().unwrap();
+        let wire = &calls.last().unwrap().2;
+        assert_eq!(wire["message"], r##"Cấu hình {"mau":"{canh bao}"}"##);
+        let tp: Value = serde_json::from_str(wire["textProperties"].as_str().unwrap()).unwrap();
+        assert_eq!(tp, json!({"styles":[{"start":0,"len":8,"st":"b"}],"ver":0}));
+    }
+
     let ai_bad = json!({
         "message": "Nhiệt độ 29°C",
         "ai_markup": "Nhiệt độ 30°C",
@@ -2703,6 +2733,10 @@ async fn mobile_stop_disappearing_resets_ttl_and_next_send_has_no_ttl() {
                 .expect("unexpected extra socket command");
             let (resp_msg_type, resp_ret, body_bytes) = match reply {
                 FakeSocketReply::Json(val) => (3_i8, 0_i32, serde_json::to_vec(&val).unwrap()),
+                FakeSocketReply::DelayedJson(delay, val) => {
+                    tokio::time::sleep(delay).await;
+                    (3_i8, 0_i32, serde_json::to_vec(&val).unwrap())
+                }
                 FakeSocketReply::RawAck {
                     ret_code,
                     msg_type,

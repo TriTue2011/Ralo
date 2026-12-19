@@ -1018,3 +1018,99 @@ async fn mobile_board_pin_message_direct_group_1752_and_1to1_1705() {
     drop(got);
     fake_sock.peer.abort();
 }
+
+#[tokio::test]
+async fn mobile_board_edit_note_group_respects_pin_act() {
+    let replies = vec![
+        // edit_note_group with pin_act=true -> 1753/1 + 246/3
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {"topicId": 301}})),
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {"pinned": true}})),
+        // edit_note_group with pin_act=false -> 1753/1 + 241/3
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {"topicId": 301}})),
+        FakeSocketReply::Json(json!({"error_code": 0, "data": {"unpinned": true}})),
+    ];
+    let (sock_port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, sock_port, None, &[]);
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code1, _, resp1) = send(
+        &app,
+        "POST",
+        "/api/svc/edit_note_group",
+        &cookie,
+        r#"{"thread_id":"555","type":"group","topic_id":"301","title":"Rules pin","pin_act":true}"#,
+    )
+    .await;
+    assert_eq!(code1, 200, "edit_note_group pin failed: {resp1}");
+    assert_eq!(resp1["ok"], true, "edit_note_group pin ok!=true: {resp1}");
+
+    let (code2, _, resp2) = send(
+        &app,
+        "POST",
+        "/api/svc/edit_note_group",
+        &cookie,
+        r#"{"thread_id":"555","type":"group","topic_id":"301","title":"Rules unpin","pin_act":false}"#,
+    )
+    .await;
+    assert_eq!(code2, 200, "edit_note_group unpin failed: {resp2}");
+    assert_eq!(resp2["ok"], true, "edit_note_group unpin ok!=true: {resp2}");
+
+    let (logout_code, _, logout_body) = send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+    assert_eq!(logout_code, 200, "{logout_body}");
+    tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected: Vec<(i16, i8, Vec<u8>)> = vec![
+        (
+            CMD_GROUP_TOPIC_EDIT,
+            SUBCMD_GROUP_TOPIC_EDIT,
+            build_edit_group_note_params(&GroupNoteEditInput {
+                gid: 555,
+                topic_id: 301,
+                title: "Rules pin",
+                extra: "",
+                own_uid: 100,
+            })
+            .unwrap(),
+        ),
+        (
+            CMD_BOARD_TOPIC_PIN,
+            SUBCMD_BOARD_TOPIC_PIN,
+            build_pin_board_topic_params(555, TOPIC_TYPE_NOTE, 301).unwrap(),
+        ),
+        (
+            CMD_GROUP_TOPIC_EDIT,
+            SUBCMD_GROUP_TOPIC_EDIT,
+            build_edit_group_note_params(&GroupNoteEditInput {
+                gid: 555,
+                topic_id: 301,
+                title: "Rules unpin",
+                extra: "",
+                own_uid: 100,
+            })
+            .unwrap(),
+        ),
+        (
+            CMD_BOARD_TOPIC_UNPIN,
+            SUBCMD_BOARD_TOPIC_UNPIN,
+            build_unpin_board_topic_params(555, 301, TOPIC_TYPE_NOTE).unwrap(),
+        ),
+    ];
+
+    let got = fake_sock.recorded.lock().unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (idx, (g, (e_cmd, e_sub, e_body))) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            (g.cmd, g.sub_cmd, g.body.as_slice()),
+            (*e_cmd, *e_sub, e_body.as_slice()),
+            "mismatch at command index {idx}"
+        );
+    }
+}

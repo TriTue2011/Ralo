@@ -737,7 +737,7 @@ test("2. Trang Thông tin nhóm & Quản lý nhóm: Trưởng/Phó/Thành viên 
   // Ralo-specific features preserved
   assert.ok(infoEl.querySelector('[data-svc-shortcut="info"]'), "Phải giữ lối tắt Dịch vụ khác…");
   assert.ok(ownerCtx.vmEnv.byId.get("btn-info-export"), "Phải giữ nút Xuất hội thoại");
-  assert.ok(ownerCtx.vmEnv.byId.get("info-zalo-ttl"), "Phải giữ Tin nhắn tự xoá (Zalo)");
+  assert.ok(ownerCtx.vmEnv.byId.get("info-server-ttl"), "Phải giữ hàng Tin nhắn tự xoá (máy chủ)");
   assert.ok(ownerCtx.vmEnv.byId.get("info-show-expired"), "Phải giữ Hiện tin đã tự huỷ");
   const infoText = ownerCtx.vmEnv.textOf(infoEl);
   assert.ok(infoText.includes("Tự xoá của Ralo"), "Phải giữ Tự xoá của Ralo");
@@ -778,10 +778,15 @@ test("2. Trang Thông tin nhóm & Quản lý nhóm: Trưởng/Phó/Thành viên 
   regCtx.vmEnv.hooks.S.info = true;
   regCtx.vmEnv.hooks.renderInfo(regCtx.groupRow);
   await flush();
-  assert.equal(regCtx.vmEnv.byId.get("btn-manage-group"), undefined, "Thành viên thường KHÔNG thấy nút Quản lý nhóm");
-  const regStrip = regCtx.vmEnv.byId.get("info").querySelector(".info-acts.apk-strip.cols-3");
-  assert.ok(regStrip, "Thành viên thường có 3 nút chính dùng lớp .info-acts.apk-strip.cols-3");
-  assert.equal(regStrip.querySelectorAll(".iact").length, 3, "Thành viên thường có đúng 3 nút hành động trên dải đầu");
+  const regStrip = regCtx.vmEnv.byId.get("info").querySelector(".info-acts.apk-strip.cols-4");
+  assert.ok(regStrip);
+  assert.equal(regStrip.querySelectorAll(".iact").length, 4);
+  regCtx.vmEnv.byId.get("btn-manage-group").click();
+  await flush();
+  const regSettings = regCtx.vmEnv.byId.get("info");
+  assert.ok(!regCtx.vmEnv.textOf(regSettings).includes("Chuyển quyền trưởng nhóm"));
+  assert.ok(!regCtx.vmEnv.textOf(regSettings).includes("Giải tán nhóm"));
+  regSettings.querySelector(".info-h.sub .back").click();
   assert.equal(regCtx.vmEnv.byId.get("btn-rename-group"), undefined, "blockName=1 => thành viên thường KHÔNG thấy nút sửa tên");
   assert.equal(regCtx.vmEnv.byId.get("btn-add-group-member").disabled, true, "addMemberOnly=1 => vô hiệu nút Thêm thành viên cho thành viên thường");
 
@@ -1243,9 +1248,9 @@ test("8. lockViewMember=1: ẩn danh sách thành viên ở cả Thông tin và 
 
   const infoEl = reg.vmEnv.byId.get("info");
   assert.equal(infoEl.querySelectorAll(".imember-row").length, 0, "Thông tin không được dựng 4 hàng thành viên khi lockViewMember=1");
-  assert.ok(reg.vmEnv.textOf(infoEl).includes("Trưởng nhóm đã giới hạn xem danh sách thành viên."), "Thông tin phải hiện thông báo giới hạn");
-
-  reg.vmEnv.hooks.openMembersPage(reg.groupRow, null, "all");
+  const membersRow = infoEl.querySelectorAll("button.apk-row").find((button) => reg.vmEnv.textOf(button).startsWith("Thành viên ("));
+  assert.ok(membersRow);
+  membersRow.click();
   await flush();
   assert.equal(infoEl.querySelectorAll(".imember-row").length, 0, "Trang Thành viên không được dựng 4 hàng thành viên khi lockViewMember=1");
   assert.ok(reg.vmEnv.textOf(infoEl).includes("Trưởng nhóm đã giới hạn xem danh sách thành viên."), "Trang Thành viên phải hiện thông báo giới hạn");
@@ -1265,7 +1270,7 @@ test("8. lockViewMember=1: ẩn danh sách thành viên ở cả Thông tin và 
   admin.vmEnv.hooks.S.info = true;
   admin.vmEnv.hooks.renderInfo(admin.groupRow);
   await flush();
-  assert.equal(admin.vmEnv.byId.get("info").querySelectorAll(".imember-row").length, 4, "Phó nhóm vẫn thấy đủ 4 thành viên ở Thông tin");
+  assert.equal(admin.vmEnv.byId.get("info").querySelectorAll(".imember-row").length, 0, "Danh sách chỉ xuất hiện ở trang Thành viên");
 
   admin.vmEnv.hooks.openMembersPage(admin.groupRow, null, "all");
   await flush();

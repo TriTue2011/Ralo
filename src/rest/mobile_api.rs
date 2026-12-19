@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use super::{App, authenticated, error};
 use crate::mobile::{
     id_map::IdKind,
-    login::{LoginOutcome, MobileError, VerifyAnswerResult, VerifyQuestionResult},
+    login::{
+        LoginOutcome, MobileError, QrLoginError, VerifyAnswerResult, VerifyQuestionResult,
+        confirm_pcweb_qr, decode_pcweb_qr_input,
+    },
     redact::mask_id,
     session::DeviceProfile,
 };
@@ -246,6 +249,188 @@ pub(super) async fn secure_qr_status(State(app): State<Arc<App>>, headers: Heade
     match app.zalo.mobile.check_secure_qr_status().await {
         Ok(view) => Json(view).into_response(),
         Err(err) => mobile_error_response(err),
+    }
+}
+
+fn qr_login_json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "ok": false,
+            "error": code,
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+fn ensure_live_mobile_session(app: &App) -> Result<(), Response> {
+    let Some((_, session)) = app.zalo.mobile.session_with_gen() else {
+        return Err(qr_login_json_error(
+            StatusCode::BAD_REQUEST,
+            "phien_dien_thoai_chua_san_sang",
+            "Phiên Điện thoại chưa sẵn sàng hoặc chưa đăng nhập.",
+        ));
+    };
+    if session.is_expired() {
+        return Err(qr_login_json_error(
+            StatusCode::BAD_REQUEST,
+            "phien_dien_thoai_chua_san_sang",
+            "Phiên Điện thoại đã hết hạn, vui lòng đăng nhập lại.",
+        ));
+    }
+    Ok(())
+}
+
+/// Giải mã chuỗi QR đăng nhập PC/Web bằng phiên điện thoại hiện tại.
+pub(super) async fn qr_login_decode(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    if app.zalo.mode() != crate::accounts::SessionMode::Mobile {
+        return qr_login_json_error(
+            StatusCode::BAD_REQUEST,
+            "chi_ho_tro_phien_dien_thoai",
+            "Quét mã QR đăng nhập máy tính chỉ áp dụng cho phiên Điện thoại.",
+        );
+    }
+    let body = match super::send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let qr = match body.get("qr") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return qr_login_json_error(
+                StatusCode::BAD_REQUEST,
+                "qr_phai_la_chuoi",
+                "Trường qr phải là chuỗi.",
+            );
+        }
+    };
+    let tk = match body.get("tk") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return qr_login_json_error(
+                StatusCode::BAD_REQUEST,
+                "qr_token_phai_la_chuoi",
+                "Trường tk phải là chuỗi.",
+            );
+        }
+    };
+    let decoded = match decode_pcweb_qr_input(qr, tk) {
+        Ok(v) => Ok(v),
+        Err(QrLoginError::InvalidArgument(code)) => {
+            let message = match code {
+                "qr_khong_duoc_rong" => "Chuỗi mã QR không được để trống.",
+                "qr_qua_dai" => "Chuỗi mã QR vượt quá độ dài cho phép.",
+                "qr_khong_dung_dinh_dang" => {
+                    "Chuỗi mã QR không đúng định dạng QR đăng nhập PC/Web (cần dạng Z<số>@<mã> hoặc URL /qr/l?tk=<mã>)."
+                }
+                "qr_token_khong_duoc_rong" => "qr_token không được để trống.",
+                "qr_token_qua_dai" => "qr_token vượt quá độ dài cho phép.",
+                "qr_token_khong_hop_le" => "qr_token không hợp lệ hoặc không khớp với URL /qr/l.",
+                _ => "Chuỗi mã QR không hợp lệ.",
+            };
+            return qr_login_json_error(StatusCode::BAD_REQUEST, code, message);
+        }
+        Err(QrLoginError::Unsupported(code)) => Err(code),
+    };
+    if let Err(resp) = ensure_live_mobile_session(&app) {
+        return resp;
+    }
+    match decoded {
+        Ok(decoded) => Json(json!({
+            "ok": true,
+            "thiet_bi": decoded.thiet_bi,
+            "qr_token": decoded.qr_token,
+        }))
+        .into_response(),
+        Err(code) => {
+            let message = match code {
+                "chua_ho_tro_tra_cuu_thiet_bi_qr_dang_nhap" => {
+                    "Đã nhận mã QR đăng nhập (/qr/l?tk=), nhưng chưa có giao thức RPC tra cứu thông tin thiết bị đăng nhập (ez8.invokeSuspend trong tài liệu APK không dịch ngược được)."
+                }
+                _ => {
+                    "Chưa hỗ trợ giải mã QR đăng nhập máy tính (thiếu hàm socket gốc c.h và lệnh RPC tra cứu trong tài liệu APK)."
+                }
+            };
+            qr_login_json_error(StatusCode::NOT_IMPLEMENTED, code, message)
+        }
+    }
+}
+
+/// Xác nhận hoặc từ chối yêu cầu đăng nhập PC/Web bằng `qr_token` trên phiên điện thoại.
+pub(super) async fn qr_login_confirm(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(StatusCode::UNAUTHORIZED, "chua_dang_nhap_app");
+    }
+    if app.zalo.mode() != crate::accounts::SessionMode::Mobile {
+        return qr_login_json_error(
+            StatusCode::BAD_REQUEST,
+            "chi_ho_tro_phien_dien_thoai",
+            "Xác nhận mã QR đăng nhập máy tính chỉ áp dụng cho phiên Điện thoại.",
+        );
+    }
+    let body = match super::send::body(request).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let qr_token = match body.get("qr_token") {
+        None | Some(Value::Null) => {
+            return qr_login_json_error(
+                StatusCode::BAD_REQUEST,
+                "qr_token_khong_duoc_rong",
+                "Chưa cung cấp qr_token.",
+            );
+        }
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return qr_login_json_error(
+                StatusCode::BAD_REQUEST,
+                "qr_token_phai_la_chuoi",
+                "Trường qr_token phải là chuỗi.",
+            );
+        }
+    };
+    let Some(dong_y) = body.get("dong_y").and_then(Value::as_bool) else {
+        return qr_login_json_error(
+            StatusCode::BAD_REQUEST,
+            "dong_y_phai_la_bool",
+            "Trường dong_y phải là giá trị boolean (true/false).",
+        );
+    };
+    let confirmed = match confirm_pcweb_qr(qr_token, dong_y) {
+        Ok(v) => Ok(v),
+        Err(QrLoginError::InvalidArgument(code)) => {
+            let message = match code {
+                "qr_token_khong_duoc_rong" => "qr_token không được để trống.",
+                "qr_token_qua_dai" => "qr_token vượt quá độ dài cho phép.",
+                "qr_token_khong_hop_le" => {
+                    "qr_token không hợp lệ (chỉ gồm ký tự ASCII in được, không chứa khoảng trắng)."
+                }
+                _ => "qr_token không hợp lệ.",
+            };
+            return qr_login_json_error(StatusCode::BAD_REQUEST, code, message);
+        }
+        Err(QrLoginError::Unsupported(code)) => Err(code),
+    };
+    if let Err(resp) = ensure_live_mobile_session(&app) {
+        return resp;
+    }
+    match confirmed {
+        Ok(res) => Json(json!({
+            "ok": res.ok,
+            "dong_y": res.dong_y,
+        }))
+        .into_response(),
+        Err(code) => qr_login_json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            code,
+            "Chưa hỗ trợ xác nhận/từ chối QR đăng nhập máy tính (thiếu lệnh RPC xác nhận trong tài liệu APK).",
+        ),
     }
 }
 

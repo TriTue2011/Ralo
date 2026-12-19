@@ -12,7 +12,7 @@ use reqwest::{
     StatusCode, Url,
     header::{HeaderName, HeaderValue},
 };
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::{Duration, Instant, sleep, timeout};
 
 use crate::{
     ai::{
@@ -44,6 +44,10 @@ pub const ONLINE_MAX_CHILD_SITEMAPS: usize = 50;
 pub const ONLINE_MAX_REDIRECTS: usize = 5;
 pub const ONLINE_DEFAULT_REFRESH_TIME: &str = "03:00";
 pub const ONLINE_DEFAULT_TZ_OFFSET_MIN: i32 = 420;
+pub const ONLINE_RETRY_MAX_ROUNDS: usize = 2;
+pub const ONLINE_RETRY_DELAY_S: u64 = 30;
+pub const ONLINE_RETRY_MAX_DELAY_S: u64 = 120;
+pub const ONLINE_RETRY_MAX_TOTAL_S: u64 = 600;
 
 const ONLINE_USER_AGENT: &str = "RaloKB/1.0";
 
@@ -55,6 +59,10 @@ pub struct OnlineSyncOptions {
     pub max_pages: usize,
     pub max_page_bytes: usize,
     pub scheduled_date: Option<String>,
+    pub retry_max_rounds: usize,
+    pub retry_delay_ms: u64,
+    pub retry_max_delay_ms: u64,
+    pub retry_max_total_ms: u64,
 }
 
 impl OnlineSyncOptions {
@@ -66,6 +74,10 @@ impl OnlineSyncOptions {
             max_pages: ONLINE_MAX_PAGES,
             max_page_bytes: ONLINE_MAX_PAGE_BYTES,
             scheduled_date: None,
+            retry_max_rounds: ONLINE_RETRY_MAX_ROUNDS,
+            retry_delay_ms: ONLINE_RETRY_DELAY_S * 1_000_u64,
+            retry_max_delay_ms: ONLINE_RETRY_MAX_DELAY_S * 1_000_u64,
+            retry_max_total_ms: ONLINE_RETRY_MAX_TOTAL_S * 1_000_u64,
         }
     }
 
@@ -78,6 +90,10 @@ impl OnlineSyncOptions {
             max_pages: ONLINE_MAX_PAGES,
             max_page_bytes: ONLINE_MAX_PAGE_BYTES,
             scheduled_date: None,
+            retry_max_rounds: ONLINE_RETRY_MAX_ROUNDS,
+            retry_delay_ms: 0_u64,
+            retry_max_delay_ms: 1_000_u64,
+            retry_max_total_ms: 5_000_u64,
         }
     }
 }
@@ -128,6 +144,8 @@ struct FetchError {
     code: &'static str,
     message: String,
     permanent_not_found: bool,
+    retryable: bool,
+    retry_after_s: Option<u64>,
 }
 
 impl FetchError {
@@ -136,6 +154,32 @@ impl FetchError {
             code,
             message: message.into(),
             permanent_not_found: false,
+            retryable: true,
+            retry_after_s: None,
+        }
+    }
+
+    fn transient_with_retry_after(
+        code: &'static str,
+        message: impl Into<String>,
+        retry_after_s: Option<u64>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            permanent_not_found: false,
+            retryable: true,
+            retry_after_s,
+        }
+    }
+
+    fn permanent(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            permanent_not_found: false,
+            retryable: false,
+            retry_after_s: None,
         }
     }
 
@@ -144,8 +188,112 @@ impl FetchError {
             code: "http_khong_tim_thay",
             message: format!("HTTP {status}"),
             permanent_not_found: true,
+            retryable: false,
+            retry_after_s: None,
         }
     }
+}
+
+pub(crate) fn is_retryable_http_status(status_code: u16) -> bool {
+    matches!(status_code, 408_u16 | 429_u16) || (500_u16..=599_u16).contains(&status_code)
+}
+
+pub(crate) fn parse_retry_after_value(raw: &str, now_epoch_secs: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+
+    let (_, rest) = trimmed.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5_usize {
+        return None;
+    }
+    if !(parts[4].eq_ignore_ascii_case("GMT") || parts[4].eq_ignore_ascii_case("UTC")) {
+        return None;
+    }
+
+    let day = parts[0].parse::<u32>().ok()?;
+    if !(1_u32..=31_u32).contains(&day) {
+        return None;
+    }
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1_u32,
+        "feb" => 2_u32,
+        "mar" => 3_u32,
+        "apr" => 4_u32,
+        "may" => 5_u32,
+        "jun" => 6_u32,
+        "jul" => 7_u32,
+        "aug" => 8_u32,
+        "sep" => 9_u32,
+        "oct" => 10_u32,
+        "nov" => 11_u32,
+        "dec" => 12_u32,
+        _ => return None,
+    };
+    let year = parts[2].parse::<i64>().ok()?;
+    if !(1970_i64..=9999_i64).contains(&year) {
+        return None;
+    }
+
+    let mut hms = parts[3].split(':');
+    let hh = hms.next()?.parse::<u32>().ok()?;
+    let mm = hms.next()?.parse::<u32>().ok()?;
+    let ss = hms.next()?.parse::<u32>().ok()?;
+    if hms.next().is_some() || hh >= 24_u32 || mm >= 60_u32 || ss > 60_u32 {
+        return None;
+    }
+    let ss_clamped = ss.min(59_u32);
+
+    let y = if month <= 2_u32 {
+        year - 1_i64
+    } else {
+        year
+    };
+    let era = if y >= 0_i64 { y } else { y - 399_i64 } / 400_i64;
+    let yoe = (y - era * 400_i64) as u64;
+    let m_adj = if month > 2_u32 {
+        month - 3_u32
+    } else {
+        month + 9_u32
+    } as u64;
+    let doy = (153_u64 * m_adj + 2_u64) / 5_u64 + (day as u64) - 1_u64;
+    let doe = yoe * 365_u64 + yoe / 4_u64 - yoe / 100_u64 + doy;
+    let days = era * 146_097_i64 + (doe as i64) - 719_468_i64;
+
+    let epoch = days * 86_400_i64
+        + (hh as i64) * 3_600_i64
+        + (mm as i64) * 60_i64
+        + (ss_clamped as i64);
+    if epoch <= 0_i64 {
+        Some(0_u64)
+    } else {
+        Some((epoch as u64).saturating_sub(now_epoch_secs))
+    }
+}
+
+fn parse_retry_after_secs(
+    headers: &reqwest::header::HeaderMap,
+    now_epoch_secs: u64,
+) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after_value(raw, now_epoch_secs)
+}
+
+pub(crate) fn compute_round_retry_wait_ms<I: IntoIterator<Item = Option<u64>>>(
+    retry_after_secs: I,
+    default_delay_ms: u64,
+    max_delay_ms: u64,
+) -> u64 {
+    retry_after_secs
+        .into_iter()
+        .map(|ra| {
+            ra.map_or(default_delay_ms, |s| s.saturating_mul(1_000_u64))
+                .min(max_delay_ms)
+        })
+        .max()
+        .unwrap_or(0_u64)
 }
 
 struct FetchAuth<'a> {
@@ -234,7 +382,7 @@ fn decompress_gzip_capped(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, Fetch
         .read_to_end(&mut out)
         .map_err(|_| FetchError::transient("ai_doc_than_loi", "Lỗi giải nén gzip"))?;
     if out.len() > max_bytes {
-        return Err(FetchError::transient(
+        return Err(FetchError::permanent(
             "ai_than_qua_lon",
             "Nội dung giải nén vượt giới hạn",
         ));
@@ -252,7 +400,7 @@ async fn fetch_url_safe(
     max_bytes: usize,
 ) -> Result<FetchOutcome, FetchError> {
     let mut cur_url = net_guard::validate_online_url(url.as_str(), ralo_port, opts.allow_private)
-        .map_err(|code| FetchError::transient(code, code))?;
+        .map_err(|code| FetchError::permanent(code, code))?;
 
     for hop in 0_usize..=ONLINE_MAX_REDIRECTS {
         let client = net_guard::build_online_client(
@@ -261,7 +409,7 @@ async fn fetch_url_safe(
             opts.allow_private,
             opts.page_timeout_s,
         )
-        .map_err(|code| FetchError::transient(code, code))?;
+        .map_err(|code| FetchError::permanent(code, code))?;
 
         let mut req = client
             .get(cur_url.clone())
@@ -285,14 +433,13 @@ async fn fetch_url_safe(
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                let code = if e.is_timeout() {
-                    "ai_het_gio"
+                if e.is_timeout() {
+                    return Err(FetchError::transient("ai_het_gio", "ai_het_gio"));
                 } else if error_contains_blocked(&e) {
-                    "ai_dich_bi_chan"
+                    return Err(FetchError::permanent("ai_dich_bi_chan", "ai_dich_bi_chan"));
                 } else {
-                    "ai_ket_noi_loi"
-                };
-                return Err(FetchError::transient(code, code));
+                    return Err(FetchError::transient("ai_ket_noi_loi", "ai_ket_noi_loi"));
+                }
             }
         };
 
@@ -305,7 +452,7 @@ async fn fetch_url_safe(
 
         if is_redirect_status(status) {
             if hop >= ONLINE_MAX_REDIRECTS {
-                return Err(FetchError::transient(
+                return Err(FetchError::permanent(
                     "ai_chuyen_huong_bi_chan",
                     "Quá nhiều chuyển hướng",
                 ));
@@ -317,13 +464,13 @@ async fn fetch_url_safe(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return Err(FetchError::transient(
+                return Err(FetchError::permanent(
                     "ai_chuyen_huong_bi_chan",
                     "Thiếu đích chuyển hướng",
                 ));
             };
             let next_url = cur_url.join(loc).map_err(|_| {
-                FetchError::transient("ai_chuyen_huong_bi_chan", "URL chuyển hướng không hợp lệ")
+                FetchError::permanent("ai_chuyen_huong_bi_chan", "URL chuyển hướng không hợp lệ")
             })?;
             cur_url = net_guard::validate_online_url(
                 next_url.as_str(),
@@ -336,13 +483,13 @@ async fn fetch_url_safe(
                 } else {
                     "ai_chuyen_huong_bi_chan"
                 };
-                FetchError::transient(mapped, mapped)
+                FetchError::permanent(mapped, mapped)
             })?;
             continue;
         }
 
         if status.is_redirection() {
-            return Err(FetchError::transient(
+            return Err(FetchError::permanent(
                 "ai_chuyen_huong_bi_chan",
                 format!("HTTP {status_code}"),
             ));
@@ -351,16 +498,21 @@ async fn fetch_url_safe(
             return Err(FetchError::not_found(status_code));
         }
         if status_code == 401_u16 || status_code == 403_u16 {
-            return Err(FetchError::transient(
+            return Err(FetchError::permanent(
                 "ai_xac_thuc_that_bai",
                 format!("HTTP {status_code}"),
             ));
         }
         if !status.is_success() {
-            return Err(FetchError::transient(
-                "http_loi",
-                format!("HTTP {status_code}"),
-            ));
+            if is_retryable_http_status(status_code) {
+                let ra = parse_retry_after_secs(resp.headers(), now_secs());
+                return Err(FetchError::transient_with_retry_after(
+                    "http_loi",
+                    format!("HTTP {status_code}"),
+                    ra,
+                ));
+            }
+            return Err(FetchError::permanent("http_loi", format!("HTTP {status_code}")));
         }
 
         let content_type = header_trimmed(resp.headers(), reqwest::header::CONTENT_TYPE);
@@ -370,7 +522,13 @@ async fn fetch_url_safe(
 
         let raw_body = net_guard::read_response_capped(resp, max_bytes)
             .await
-            .map_err(|code| FetchError::transient(code, code))?;
+            .map_err(|code| {
+                if code == "ai_than_qua_lon" {
+                    FetchError::permanent(code, code)
+                } else {
+                    FetchError::transient(code, code)
+                }
+            })?;
         let body = if gzip {
             decompress_gzip_capped(&raw_body, max_bytes)?
         } else {
@@ -386,7 +544,7 @@ async fn fetch_url_safe(
         }));
     }
 
-    Err(FetchError::transient(
+    Err(FetchError::permanent(
         "ai_chuyen_huong_bi_chan",
         "Quá nhiều chuyển hướng",
     ))
@@ -413,6 +571,59 @@ async fn fetch_rate_limited(
         max_bytes,
     )
     .await
+}
+
+enum BoundedFetchOutcome {
+    Completed(Result<FetchOutcome, FetchError>),
+    TimedOutBeforeFetch,
+    TimedOutDuringFetch,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_rate_limited_bounded(
+    limiter: &mut RateLimiter,
+    retry_started: Instant,
+    retry_budget: Duration,
+    url: &Url,
+    ralo_port: u16,
+    opts: &OnlineSyncOptions,
+    auth: &FetchAuth<'_>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
+    max_bytes: usize,
+) -> BoundedFetchOutcome {
+    let Some(wait_remaining) = retry_budget
+        .checked_sub(retry_started.elapsed())
+        .filter(|d| !d.is_zero())
+    else {
+        return BoundedFetchOutcome::TimedOutBeforeFetch;
+    };
+    if timeout(wait_remaining, limiter.wait()).await.is_err() {
+        return BoundedFetchOutcome::TimedOutBeforeFetch;
+    }
+    let Some(fetch_remaining) = retry_budget
+        .checked_sub(retry_started.elapsed())
+        .filter(|d| !d.is_zero())
+    else {
+        return BoundedFetchOutcome::TimedOutBeforeFetch;
+    };
+    match timeout(
+        fetch_remaining,
+        fetch_url_safe(
+            url,
+            ralo_port,
+            opts,
+            auth,
+            if_none_match,
+            if_modified_since,
+            max_bytes,
+        ),
+    )
+    .await
+    {
+        Ok(inner) => BoundedFetchOutcome::Completed(inner),
+        Err(_) => BoundedFetchOutcome::TimedOutDuringFetch,
+    }
 }
 
 fn origin_url(url: &Url) -> Option<Url> {
@@ -675,6 +886,280 @@ async fn discover_sitemap_targets(
     targets
 }
 
+struct PendingRetry {
+    target_url: Url,
+    fetch_url: Url,
+    canonical_url: String,
+    doc_id: String,
+    is_root: bool,
+    attempts: u32,
+    last_error: FetchError,
+    reserved_bytes: usize,
+}
+
+struct SyncAccum<'a> {
+    cat_id: &'a str,
+    other_online_bytes: usize,
+    next_docs: Vec<DocMeta>,
+    updated_texts: HashMap<String, String>,
+    next_pages: BTreeMap<String, OnlinePageCache>,
+    unchanged_count: usize,
+    error_count: usize,
+    recent_errors: Vec<OnlineSyncError>,
+    cat_bytes: usize,
+    reserved_bytes: usize,
+    hit_storage_limit: bool,
+}
+
+impl<'a> SyncAccum<'a> {
+    fn new(cat_id: &'a str, other_online_bytes: usize, cap_docs: usize) -> Self {
+        Self {
+            cat_id,
+            other_online_bytes,
+            next_docs: Vec::with_capacity(cap_docs),
+            updated_texts: HashMap::new(),
+            next_pages: BTreeMap::new(),
+            unchanged_count: 0_usize,
+            error_count: 0_usize,
+            recent_errors: Vec::new(),
+            cat_bytes: 0_usize,
+            reserved_bytes: 0_usize,
+            hit_storage_limit: false,
+        }
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.other_online_bytes
+            .saturating_add(self.cat_bytes)
+            .saturating_add(self.reserved_bytes)
+    }
+
+    fn reserve_prev_doc_bytes(&mut self, prev_doc: Option<&DocMeta>) -> usize {
+        let Some(pd) = prev_doc else {
+            return 0_usize;
+        };
+        if self.used_bytes().saturating_add(pd.size_bytes) <= MAX_ONLINE_TOTAL_BYTES {
+            self.reserved_bytes = self.reserved_bytes.saturating_add(pd.size_bytes);
+            pd.size_bytes
+        } else {
+            0_usize
+        }
+    }
+
+    fn release_reserved_bytes(&mut self, bytes: usize) {
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(bytes);
+    }
+
+    fn record_error(
+        &mut self,
+        url: String,
+        code: String,
+        message: String,
+        attempts: u32,
+        kept_old_at: u64,
+    ) {
+        push_recent_error(
+            &mut self.recent_errors,
+            OnlineSyncError {
+                url,
+                code,
+                message,
+                at: now_secs(),
+                attempts,
+                kept_old_at,
+            },
+        );
+        self.error_count += 1_usize;
+    }
+
+    fn keep_prev_doc_if_fits(
+        &mut self,
+        canonical_url: &str,
+        prev_page: Option<&OnlinePageCache>,
+        prev_doc: Option<&DocMeta>,
+    ) -> u64 {
+        let Some(pd) = prev_doc else {
+            return 0_u64;
+        };
+        if self.used_bytes().saturating_add(pd.size_bytes) > MAX_ONLINE_TOTAL_BYTES {
+            return 0_u64;
+        }
+        self.cat_bytes += pd.size_bytes;
+        self.next_docs.push(pd.clone());
+        if let Some(pp) = prev_page {
+            self.next_pages
+                .insert(canonical_url.to_owned(), pp.clone());
+        }
+        prev_page
+            .map(|pp| pp.updated_at)
+            .filter(|&ts| ts > 0_u64)
+            .unwrap_or(pd.uploaded_at)
+    }
+
+    fn record_fetch_error(
+        &mut self,
+        canonical_url: String,
+        fetch_err: FetchError,
+        attempts: u32,
+        prev_page: Option<&OnlinePageCache>,
+        prev_doc: Option<&DocMeta>,
+    ) {
+        let kept_old_at = if !fetch_err.permanent_not_found {
+            self.keep_prev_doc_if_fits(&canonical_url, prev_page, prev_doc)
+        } else {
+            0_u64
+        };
+        self.record_error(
+            canonical_url,
+            fetch_err.code.to_owned(),
+            fetch_err.message,
+            attempts,
+            kept_old_at,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_success(
+        &mut self,
+        target_url: &Url,
+        canonical_url: String,
+        doc_id: String,
+        is_root: bool,
+        outcome: FetchOutcome,
+        pre_converted: Option<(ConvertOutcome, String)>,
+        prev_page: Option<&OnlinePageCache>,
+        prev_doc: Option<&DocMeta>,
+        attempts: u32,
+    ) {
+        match outcome {
+            FetchOutcome::NotModified => {
+                if let Some(pd) = prev_doc {
+                    if self.used_bytes().saturating_add(pd.size_bytes) > MAX_ONLINE_TOTAL_BYTES {
+                        self.record_error(
+                            canonical_url,
+                            "kho_du_lieu_day".to_owned(),
+                            "Vượt giới hạn dung lượng kho online (32 MB)".to_owned(),
+                            attempts,
+                            0_u64,
+                        );
+                        self.hit_storage_limit = true;
+                    } else {
+                        self.cat_bytes += pd.size_bytes;
+                        self.next_docs.push(pd.clone());
+                        if let Some(pp) = prev_page {
+                            self.next_pages.insert(canonical_url, pp.clone());
+                        }
+                        self.unchanged_count += 1_usize;
+                    }
+                }
+            }
+            FetchOutcome::Ok(fetched) => {
+                let (convert_outcome, page_title) = if let Some(pre_conv) = pre_converted {
+                    pre_conv
+                } else {
+                    let (conv, _, title) = convert_by_content_type_with_title(
+                        fetched.content_type.as_deref(),
+                        &fetched.body,
+                        &fetched.final_url,
+                    );
+                    (conv, title)
+                };
+
+                match convert_outcome {
+                    ConvertOutcome::Markdown(md) => {
+                        let raw_doc_text = format!("Nguồn: {canonical_url}\n\n{md}");
+                        let doc_text = truncate_utf8_bytes(&raw_doc_text, MAX_ONLINE_DOC_BYTES);
+                        let doc_bytes = doc_text.len();
+                        if self.used_bytes().saturating_add(doc_bytes) > MAX_ONLINE_TOTAL_BYTES {
+                            let kept_old_at =
+                                self.keep_prev_doc_if_fits(&canonical_url, prev_page, prev_doc);
+                            self.record_error(
+                                canonical_url,
+                                "kho_du_lieu_day".to_owned(),
+                                "Vượt giới hạn dung lượng kho online (32 MB)".to_owned(),
+                                attempts,
+                                kept_old_at,
+                            );
+                            self.hit_storage_limit = true;
+                        } else {
+                            let filename = url_to_filename(target_url);
+                            let chunk_count = kb::split_chunks_with_context(
+                                &doc_text,
+                                &page_title,
+                                &canonical_url,
+                            )
+                            .len();
+                            let now = now_secs();
+                            self.cat_bytes += doc_bytes;
+                            self.updated_texts.insert(doc_id.clone(), doc_text);
+                            self.next_docs.push(DocMeta {
+                                id: doc_id.clone(),
+                                category_id: self.cat_id.to_owned(),
+                                filename,
+                                size_bytes: doc_bytes,
+                                chunk_count,
+                                uploaded_at: now,
+                                source_url: canonical_url.clone(),
+                                title: page_title,
+                            });
+                            self.next_pages.insert(
+                                canonical_url.clone(),
+                                OnlinePageCache {
+                                    url: canonical_url,
+                                    doc_id,
+                                    etag: fetched.etag.unwrap_or_default(),
+                                    last_modified: fetched.last_modified.unwrap_or_default(),
+                                    updated_at: now,
+                                },
+                            );
+                        }
+                    }
+                    ConvertOutcome::NeedsJs { .. } => {
+                        self.record_error(
+                            canonical_url,
+                            "can_javascript".to_owned(),
+                            "trang cần JavaScript, chưa đọc được".to_owned(),
+                            attempts,
+                            0_u64,
+                        );
+                    }
+                    ConvertOutcome::UnsupportedPdf => {
+                        self.record_error(
+                            canonical_url,
+                            "chua_ho_tro_pdf".to_owned(),
+                            "chưa hỗ trợ PDF".to_owned(),
+                            attempts,
+                            0_u64,
+                        );
+                    }
+                    ConvertOutcome::UnsupportedContentType(ct) => {
+                        if is_root {
+                            self.record_error(
+                                canonical_url,
+                                "dinh_dang_khong_ho_tro".to_owned(),
+                                format!("Không hỗ trợ định dạng: {ct}"),
+                                attempts,
+                                0_u64,
+                            );
+                        }
+                    }
+                    ConvertOutcome::Empty => {
+                        if is_root {
+                            self.record_error(
+                                canonical_url,
+                                "tai_lieu_rong".to_owned(),
+                                "Trang không có nội dung văn bản".to_owned(),
+                                attempts,
+                                0_u64,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn sync_online_category(
     kb: Arc<KbStore>,
     cat_id: &str,
@@ -722,9 +1207,13 @@ pub async fn sync_online_category(
     let mut prefetched_root: Option<Result<FetchOutcome, FetchError>> = None;
     let mut prefetched_root_converted: Option<(ConvertOutcome, String)> = None;
     let mut root_robots_blocked = false;
+    let mut root_export_url: Option<Url> = None;
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut root_needs_discovery = false;
 
     if let Some(export_url) = rewrite_public_doc_url(&root_url) {
         discovery_mode = "direct".to_owned();
+        root_export_url = Some(export_url.clone());
         if max_pages > 0_usize {
             let (inm, ims) = match (root_prev_page, root_prev_doc) {
                 (Some(pp), Some(_)) => (non_empty_opt(&pp.etag), non_empty_opt(&pp.last_modified)),
@@ -818,7 +1307,6 @@ pub async fn sync_online_category(
                 targets = sitemap_urls;
             } else {
                 discovery_mode = "single_and_links".to_owned();
-                let mut seen_targets: HashSet<String> = HashSet::new();
                 if max_pages > 0_usize && !root_robots_blocked {
                     seen_targets.insert(canonical_root_url.clone());
                     targets.push(root_url.clone());
@@ -877,34 +1365,30 @@ pub async fn sync_online_category(
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if !root_robots_blocked {
+                            root_needs_discovery = true;
+                        }
+                    }
                 }
             }
         }
     }
 
-    let mut next_docs: Vec<DocMeta> = Vec::with_capacity(targets.len());
-    let mut updated_texts: HashMap<String, String> = HashMap::new();
-    let mut next_pages: BTreeMap<String, OnlinePageCache> = BTreeMap::new();
+    let mut accum = SyncAccum::new(cat_id, other_online_bytes, targets.len());
     let mut seen_doc_ids: HashSet<String> = HashSet::new();
-    let mut unchanged_count: usize = 0_usize;
-    let mut error_count: usize = 0_usize;
-    let mut recent_errors: Vec<OnlineSyncError> = Vec::new();
-    let mut cat_bytes: usize = 0_usize;
 
     if root_robots_blocked && targets.is_empty() {
-        push_recent_error(
-            &mut recent_errors,
-            OnlineSyncError {
-                url: canonical_root_url.clone(),
-                code: "robots_chan".to_owned(),
-                message: "Bị chặn bởi robots.txt".to_owned(),
-                at: now_secs(),
-            },
+        accum.record_error(
+            canonical_root_url.clone(),
+            "robots_chan".to_owned(),
+            "Bị chặn bởi robots.txt".to_owned(),
+            1_u32,
+            0_u64,
         );
-        error_count += 1_usize;
     }
 
+    let mut pending_retries: Vec<PendingRetry> = Vec::new();
     let total_targets = targets.len();
     for (idx, target_url) in targets.iter().enumerate() {
         if !robots.is_allowed(&url_path_and_query(target_url)) {
@@ -922,6 +1406,12 @@ pub async fn sync_online_category(
             .and_then(|p| prev_docs_by_id.get(&p.doc_id))
             .or_else(|| prev_docs_by_id.get(&doc_id));
 
+        let fetch_url = if is_root {
+            root_export_url.as_ref().unwrap_or(target_url).clone()
+        } else {
+            target_url.clone()
+        };
+
         let outcome = if is_root && let Some(pre) = prefetched_root.take() {
             pre
         } else {
@@ -931,7 +1421,7 @@ pub async fn sync_online_category(
             };
             fetch_rate_limited(
                 &mut limiter,
-                target_url,
+                &fetch_url,
                 ralo_port,
                 &opts,
                 &auth,
@@ -942,196 +1432,395 @@ pub async fn sync_online_category(
             .await
         };
 
-        let mut hit_storage_limit = false;
-
         match outcome {
-            Ok(FetchOutcome::NotModified) => {
-                if let Some(pd) = prev_doc {
-                    if other_online_bytes
-                        .saturating_add(cat_bytes)
-                        .saturating_add(pd.size_bytes)
-                        > MAX_ONLINE_TOTAL_BYTES
-                    {
-                        push_recent_error(
-                            &mut recent_errors,
-                            OnlineSyncError {
-                                url: canonical_url.clone(),
-                                code: "kho_du_lieu_day".to_owned(),
-                                message: "Vượt giới hạn dung lượng kho online (32 MB)".to_owned(),
-                                at: now_secs(),
-                            },
-                        );
-                        error_count += 1_usize;
-                        hit_storage_limit = true;
-                    } else {
-                        cat_bytes += pd.size_bytes;
-                        next_docs.push(pd.clone());
-                        if let Some(pp) = prev_page {
-                            next_pages.insert(canonical_url.clone(), pp.clone());
-                        }
-                        unchanged_count += 1_usize;
-                    }
-                }
-            }
-            Ok(FetchOutcome::Ok(fetched)) => {
-                let (convert_outcome, page_title) =
-                    if is_root && let Some(pre_conv) = prefetched_root_converted.take() {
-                        pre_conv
-                    } else {
-                        let (conv, _, title) = convert_by_content_type_with_title(
-                            fetched.content_type.as_deref(),
-                            &fetched.body,
-                            &fetched.final_url,
-                        );
-                        (conv, title)
-                    };
-
-                match convert_outcome {
-                    ConvertOutcome::Markdown(md) => {
-                        let raw_doc_text = format!("Nguồn: {canonical_url}\n\n{md}");
-                        let doc_text = truncate_utf8_bytes(&raw_doc_text, MAX_ONLINE_DOC_BYTES);
-                        let doc_bytes = doc_text.len();
-                        if other_online_bytes
-                            .saturating_add(cat_bytes)
-                            .saturating_add(doc_bytes)
-                            > MAX_ONLINE_TOTAL_BYTES
-                        {
-                            push_recent_error(
-                                &mut recent_errors,
-                                OnlineSyncError {
-                                    url: canonical_url.clone(),
-                                    code: "kho_du_lieu_day".to_owned(),
-                                    message: "Vượt giới hạn dung lượng kho online (32 MB)"
-                                        .to_owned(),
-                                    at: now_secs(),
-                                },
-                            );
-                            error_count += 1_usize;
-                            hit_storage_limit = true;
-                        } else {
-                            let filename = url_to_filename(target_url);
-                            let chunk_count = kb::split_chunks_with_context(
-                                &doc_text,
-                                &page_title,
-                                &canonical_url,
-                            )
-                            .len();
-                            let now = now_secs();
-                            cat_bytes += doc_bytes;
-                            updated_texts.insert(doc_id.clone(), doc_text);
-                            next_docs.push(DocMeta {
-                                id: doc_id.clone(),
-                                category_id: cat_id.to_owned(),
-                                filename,
-                                size_bytes: doc_bytes,
-                                chunk_count,
-                                uploaded_at: now,
-                                source_url: canonical_url.clone(),
-                                title: page_title,
-                            });
-                            next_pages.insert(
-                                canonical_url.clone(),
-                                OnlinePageCache {
-                                    url: canonical_url,
-                                    doc_id,
-                                    etag: fetched.etag.unwrap_or_default(),
-                                    last_modified: fetched.last_modified.unwrap_or_default(),
-                                    updated_at: now,
-                                },
-                            );
-                        }
-                    }
-                    ConvertOutcome::NeedsJs { .. } => {
-                        push_recent_error(
-                            &mut recent_errors,
-                            OnlineSyncError {
-                                url: canonical_url,
-                                code: "can_javascript".to_owned(),
-                                message: "trang cần JavaScript, chưa đọc được".to_owned(),
-                                at: now_secs(),
-                            },
-                        );
-                        error_count += 1_usize;
-                    }
-                    ConvertOutcome::UnsupportedPdf => {
-                        push_recent_error(
-                            &mut recent_errors,
-                            OnlineSyncError {
-                                url: canonical_url,
-                                code: "chua_ho_tro_pdf".to_owned(),
-                                message: "chưa hỗ trợ PDF".to_owned(),
-                                at: now_secs(),
-                            },
-                        );
-                        error_count += 1_usize;
-                    }
-                    ConvertOutcome::UnsupportedContentType(ct) => {
-                        if is_root {
-                            push_recent_error(
-                                &mut recent_errors,
-                                OnlineSyncError {
-                                    url: canonical_url,
-                                    code: "dinh_dang_khong_ho_tro".to_owned(),
-                                    message: format!("Không hỗ trợ định dạng: {ct}"),
-                                    at: now_secs(),
-                                },
-                            );
-                            error_count += 1_usize;
-                        }
-                    }
-                    ConvertOutcome::Empty => {
-                        if is_root {
-                            push_recent_error(
-                                &mut recent_errors,
-                                OnlineSyncError {
-                                    url: canonical_url,
-                                    code: "tai_lieu_rong".to_owned(),
-                                    message: "Trang không có nội dung văn bản".to_owned(),
-                                    at: now_secs(),
-                                },
-                            );
-                            error_count += 1_usize;
-                        }
-                    }
-                }
+            Ok(ok_outcome) => {
+                let pre_conv = if is_root {
+                    prefetched_root_converted.take()
+                } else {
+                    None
+                };
+                accum.apply_success(
+                    target_url,
+                    canonical_url,
+                    doc_id,
+                    is_root,
+                    ok_outcome,
+                    pre_conv,
+                    prev_page,
+                    prev_doc,
+                    1_u32,
+                );
             }
             Err(fetch_err) => {
-                push_recent_error(
-                    &mut recent_errors,
-                    OnlineSyncError {
-                        url: canonical_url.clone(),
-                        code: fetch_err.code.to_owned(),
-                        message: fetch_err.message,
-                        at: now_secs(),
-                    },
-                );
-                error_count += 1_usize;
-
-                if !fetch_err.permanent_not_found
-                    && let Some(pd) = prev_doc
-                    && other_online_bytes
-                        .saturating_add(cat_bytes)
-                        .saturating_add(pd.size_bytes)
-                        <= MAX_ONLINE_TOTAL_BYTES
+                if fetch_err.retryable
+                    && opts.retry_max_rounds > 0_usize
+                    && opts.retry_max_total_ms > 0_u64
                 {
-                    cat_bytes += pd.size_bytes;
-                    next_docs.push(pd.clone());
-                    if let Some(pp) = prev_page {
-                        next_pages.insert(canonical_url, pp.clone());
-                    }
+                    let reserved_bytes = accum.reserve_prev_doc_bytes(prev_doc);
+                    pending_retries.push(PendingRetry {
+                        target_url: target_url.clone(),
+                        fetch_url,
+                        canonical_url,
+                        doc_id,
+                        is_root,
+                        attempts: 1_u32,
+                        last_error: fetch_err,
+                        reserved_bytes,
+                    });
+                } else {
+                    accum.record_fetch_error(
+                        canonical_url,
+                        fetch_err,
+                        1_u32,
+                        prev_page,
+                        prev_doc,
+                    );
                 }
             }
         }
 
         if (idx + 1_usize) % 5_usize == 0_usize || idx + 1_usize == total_targets {
-            kb.update_online_progress(cat_id, next_docs.len(), error_count);
+            kb.update_online_progress(cat_id, accum.next_docs.len(), accum.error_count);
         }
-        if hit_storage_limit {
+        if accum.hit_storage_limit {
             break;
         }
     }
 
-    let next_ids: HashSet<&str> = next_docs.iter().map(|d| d.id.as_str()).collect();
+    let mut finalized_retries: Vec<PendingRetry> = Vec::new();
+    let max_attempts_per_page: u32 = u32::try_from(opts.retry_max_rounds)
+        .unwrap_or(u32::MAX)
+        .saturating_add(1_u32);
+    if opts.retry_max_rounds > 0_usize
+        && opts.retry_max_total_ms > 0_u64
+        && pending_retries.iter().any(|p| {
+            (!accum.hit_storage_limit || p.reserved_bytes > 0_usize)
+                && p.attempts < max_attempts_per_page
+        })
+    {
+        let retry_started = Instant::now();
+        let retry_budget = Duration::from_millis(opts.retry_max_total_ms);
+        loop {
+            let batch = std::mem::take(&mut pending_retries);
+            let mut eligible: Vec<PendingRetry> = Vec::new();
+            for item in batch {
+                if (!accum.hit_storage_limit || item.reserved_bytes > 0_usize)
+                    && item.attempts < max_attempts_per_page
+                {
+                    eligible.push(item);
+                } else {
+                    finalized_retries.push(item);
+                }
+            }
+            if eligible.is_empty() {
+                break;
+            }
+            let elapsed = retry_started.elapsed();
+            if elapsed >= retry_budget {
+                finalized_retries.extend(eligible);
+                break;
+            }
+            let remaining = retry_budget - elapsed;
+            let wait_ms = compute_round_retry_wait_ms(
+                eligible.iter().map(|p| p.last_error.retry_after_s),
+                opts.retry_delay_ms,
+                opts.retry_max_delay_ms,
+            );
+            let wait_dur = Duration::from_millis(wait_ms);
+            if wait_dur >= remaining {
+                finalized_retries.extend(eligible);
+                break;
+            }
+            if !wait_dur.is_zero() {
+                sleep(wait_dur).await;
+            }
+
+            let mut next_pending: Vec<PendingRetry> = Vec::new();
+            let mut budget_exhausted = false;
+            let mut discovered_targets: Vec<Url> = Vec::new();
+
+            for item in eligible {
+                if budget_exhausted || (accum.hit_storage_limit && item.reserved_bytes == 0_usize) {
+                    finalized_retries.push(item);
+                    continue;
+                }
+
+                let prev_page = prev_state.pages.get(&item.canonical_url);
+                let prev_doc = prev_page
+                    .and_then(|p| prev_docs_by_id.get(&p.doc_id))
+                    .or_else(|| prev_docs_by_id.get(&item.doc_id));
+                let (inm, ims) = match (prev_page, prev_doc) {
+                    (Some(pp), Some(_)) => {
+                        (non_empty_opt(&pp.etag), non_empty_opt(&pp.last_modified))
+                    }
+                    _ => (None, None),
+                };
+
+                let res = match fetch_rate_limited_bounded(
+                    &mut limiter,
+                    retry_started,
+                    retry_budget,
+                    &item.fetch_url,
+                    ralo_port,
+                    &opts,
+                    &auth,
+                    inm,
+                    ims,
+                    opts.max_page_bytes,
+                )
+                .await
+                {
+                    BoundedFetchOutcome::Completed(inner) => inner,
+                    BoundedFetchOutcome::TimedOutBeforeFetch => {
+                        budget_exhausted = true;
+                        finalized_retries.push(item);
+                        continue;
+                    }
+                    BoundedFetchOutcome::TimedOutDuringFetch => {
+                        budget_exhausted = true;
+                        Err(FetchError::transient("ai_het_gio", "Hết thời gian thử lại"))
+                    }
+                };
+                let attempts = item.attempts.saturating_add(1_u32);
+
+                match res {
+                    Ok(outcome) => {
+                        accum.release_reserved_bytes(item.reserved_bytes);
+                        let mut pre_conv: Option<(ConvertOutcome, String)> = None;
+                        if item.is_root && root_needs_discovery {
+                            root_needs_discovery = false;
+                            match &outcome {
+                                FetchOutcome::Ok(root_resp) => {
+                                    let mime =
+                                        normalize_content_type(root_resp.content_type.as_deref());
+                                    if is_direct_non_html_mime(&mime) {
+                                        discovery_mode = "direct".to_owned();
+                                    } else {
+                                        let (conv, links, title) =
+                                            convert_by_content_type_with_title(
+                                                root_resp.content_type.as_deref(),
+                                                &root_resp.body,
+                                                &root_resp.final_url,
+                                            );
+                                        pre_conv = Some((conv, title));
+                                        let remaining_pages =
+                                            max_pages.saturating_sub(seen_targets.len());
+                                        collect_sitemap_urls(
+                                            links,
+                                            &root_url,
+                                            &robots,
+                                            ralo_port,
+                                            opts.allow_private,
+                                            remaining_pages,
+                                            &mut seen_targets,
+                                            &mut discovered_targets,
+                                        );
+                                    }
+                                }
+                                FetchOutcome::NotModified => {
+                                    if prev_state.status.discovery_mode == "direct"
+                                        && prev_state.pages.len() <= 1_usize
+                                    {
+                                        discovery_mode = "direct".to_owned();
+                                    } else {
+                                        let prev_urls: Vec<String> =
+                                            prev_state.pages.keys().cloned().collect();
+                                        let remaining_pages =
+                                            max_pages.saturating_sub(seen_targets.len());
+                                        collect_sitemap_urls(
+                                            prev_urls,
+                                            &root_url,
+                                            &robots,
+                                            ralo_port,
+                                            opts.allow_private,
+                                            remaining_pages,
+                                            &mut seen_targets,
+                                            &mut discovered_targets,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        accum.apply_success(
+                            &item.target_url,
+                            item.canonical_url,
+                            item.doc_id,
+                            item.is_root,
+                            outcome,
+                            pre_conv,
+                            prev_page,
+                            prev_doc,
+                            attempts,
+                        );
+                    }
+                    Err(fetch_err) => {
+                        if fetch_err.retryable {
+                            let pending_item = PendingRetry {
+                                target_url: item.target_url,
+                                fetch_url: item.fetch_url,
+                                canonical_url: item.canonical_url,
+                                doc_id: item.doc_id,
+                                is_root: item.is_root,
+                                attempts,
+                                last_error: fetch_err,
+                                reserved_bytes: item.reserved_bytes,
+                            };
+                            if attempts < max_attempts_per_page && !budget_exhausted {
+                                next_pending.push(pending_item);
+                            } else {
+                                finalized_retries.push(pending_item);
+                            }
+                        } else {
+                            accum.release_reserved_bytes(item.reserved_bytes);
+                            accum.record_fetch_error(
+                                item.canonical_url,
+                                fetch_err,
+                                attempts,
+                                prev_page,
+                                prev_doc,
+                            );
+                        }
+                    }
+                }
+            }
+
+            for child_url in discovered_targets {
+                if accum.hit_storage_limit {
+                    break;
+                }
+                if !robots.is_allowed(&url_path_and_query(&child_url)) {
+                    continue;
+                }
+                let canonical_url = canonicalize_crawl_url(&child_url);
+                let doc_id = url_to_doc_id(&canonical_url);
+                if !seen_doc_ids.insert(doc_id.clone()) {
+                    continue;
+                }
+
+                let prev_page = prev_state.pages.get(&canonical_url);
+                let prev_doc = prev_page
+                    .and_then(|p| prev_docs_by_id.get(&p.doc_id))
+                    .or_else(|| prev_docs_by_id.get(&doc_id));
+
+                let bounded_outcome = if budget_exhausted {
+                    BoundedFetchOutcome::TimedOutBeforeFetch
+                } else {
+                    let (inm, ims) = match (prev_page, prev_doc) {
+                        (Some(pp), Some(_)) => {
+                            (non_empty_opt(&pp.etag), non_empty_opt(&pp.last_modified))
+                        }
+                        _ => (None, None),
+                    };
+                    fetch_rate_limited_bounded(
+                        &mut limiter,
+                        retry_started,
+                        retry_budget,
+                        &child_url,
+                        ralo_port,
+                        &opts,
+                        &auth,
+                        inm,
+                        ims,
+                        opts.max_page_bytes,
+                    )
+                    .await
+                };
+
+                let res = match bounded_outcome {
+                    BoundedFetchOutcome::Completed(inner) => inner,
+                    BoundedFetchOutcome::TimedOutBeforeFetch => {
+                        budget_exhausted = true;
+                        let reserved_bytes = accum.reserve_prev_doc_bytes(prev_doc);
+                        finalized_retries.push(PendingRetry {
+                            target_url: child_url.clone(),
+                            fetch_url: child_url,
+                            canonical_url,
+                            doc_id,
+                            is_root: false,
+                            attempts: 0_u32,
+                            last_error: FetchError::transient(
+                                "ai_het_gio",
+                                "Hết thời gian thử lại",
+                            ),
+                            reserved_bytes,
+                        });
+                        continue;
+                    }
+                    BoundedFetchOutcome::TimedOutDuringFetch => {
+                        budget_exhausted = true;
+                        Err(FetchError::transient("ai_het_gio", "Hết thời gian thử lại"))
+                    }
+                };
+
+                match res {
+                    Ok(child_outcome) => {
+                        accum.apply_success(
+                            &child_url,
+                            canonical_url,
+                            doc_id,
+                            false,
+                            child_outcome,
+                            None,
+                            prev_page,
+                            prev_doc,
+                            1_u32,
+                        );
+                    }
+                    Err(fetch_err) => {
+                        if fetch_err.retryable {
+                            let reserved_bytes = accum.reserve_prev_doc_bytes(prev_doc);
+                            let pending_item = PendingRetry {
+                                target_url: child_url.clone(),
+                                fetch_url: child_url,
+                                canonical_url,
+                                doc_id,
+                                is_root: false,
+                                attempts: 1_u32,
+                                last_error: fetch_err,
+                                reserved_bytes,
+                            };
+                            if 1_u32 < max_attempts_per_page && !budget_exhausted {
+                                next_pending.push(pending_item);
+                            } else {
+                                finalized_retries.push(pending_item);
+                            }
+                        } else {
+                            accum.record_fetch_error(
+                                canonical_url,
+                                fetch_err,
+                                1_u32,
+                                prev_page,
+                                prev_doc,
+                            );
+                        }
+                    }
+                }
+            }
+
+            pending_retries = next_pending;
+            kb.update_online_progress(cat_id, accum.next_docs.len(), accum.error_count);
+            if budget_exhausted || pending_retries.is_empty() {
+                break;
+            }
+        }
+    }
+
+    for item in finalized_retries.into_iter().chain(pending_retries) {
+        let prev_page = prev_state.pages.get(&item.canonical_url);
+        let prev_doc = prev_page
+            .and_then(|p| prev_docs_by_id.get(&p.doc_id))
+            .or_else(|| prev_docs_by_id.get(&item.doc_id));
+        accum.release_reserved_bytes(item.reserved_bytes);
+        accum.record_fetch_error(
+            item.canonical_url,
+            item.last_error,
+            item.attempts,
+            prev_page,
+            prev_doc,
+        );
+    }
+
+    let next_ids: HashSet<&str> = accum.next_docs.iter().map(|d| d.id.as_str()).collect();
     let removed_doc_ids: Vec<String> = prev_docs
         .iter()
         .filter(|d| !next_ids.contains(d.id.as_str()))
@@ -1148,18 +1837,20 @@ pub async fn sync_online_category(
             syncing: false,
             last_sync_at: now_secs(),
             last_scheduled_date,
-            page_count: next_docs.len(),
-            unchanged_count,
+            page_count: accum.next_docs.len(),
+            unchanged_count: accum.unchanged_count,
             removed_count,
-            error_count,
-            recent_errors,
+            error_count: accum.error_count,
+            recent_errors: accum.recent_errors,
             discovery_mode,
         },
-        pages: next_pages,
+        pages: accum.next_pages,
     };
 
     let kb_commit = Arc::clone(&kb);
     let cat_id_commit = cat_id.to_owned();
+    let next_docs = accum.next_docs;
+    let updated_texts = accum.updated_texts;
     let commit_res = tokio::task::spawn_blocking(move || {
         kb_commit.commit_online_sync(
             &cat_id_commit,
@@ -1180,6 +1871,8 @@ pub async fn sync_online_category(
                 code: code.to_owned(),
                 message: "Không lưu được dữ liệu đồng bộ".to_owned(),
                 at: now_secs(),
+                attempts: 1_u32,
+                kept_old_at: 0_u64,
             };
             let _ = tokio::task::spawn_blocking(move || {
                 kb_fail.fail_online_sync(&cat_id_fail, err_entry)

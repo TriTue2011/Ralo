@@ -182,6 +182,8 @@ where F: Future<Output = ()> + Send + 'static {
             accepted = listener.accept() => match accepted { Ok(v) => v, Err(e) => { eprintln!("zalo-rs: accept lỗi: {e}"); continue; } },
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else { drop(stream); continue; };
+        // Tắt Nagle: phản hồi nhỏ (API, 304) không phải chờ ACK trễ ~40 ms của phía khách.
+        let _ = stream.set_nodelay(true);
         let app = app.clone();
         let acceptor = acceptor.clone();
         let mut stop = stop_rx.clone();

@@ -1334,6 +1334,7 @@ pub fn normalize_alias_list(raw: &Value) -> Value {
         .get("hasMore")
         .or_else(|| raw.get("has_more"))
         .or_else(|| raw.get("isMore"))
+        .or_else(|| raw.get("loadMore"))
         .is_some_and(|v| val_bool(Some(v)));
 
     let mut items = Vec::new();
@@ -1626,6 +1627,68 @@ pub fn normalize_last_online(raw: &Value) -> Value {
 /// Normalizes `cmd = 613/2` / `api/friend/profile/get` phone lookup responses.
 pub fn normalize_phone_lookup(raw: &Value) -> Value {
     normalize_profile_obj(raw, 0)
+}
+
+/// Extracts `(uid, raw_profile_value)` entries from a `cmd = 394/1` batch profile response.
+fn batch_entry_uid(obj: &Map<String, Value>, fallback: i64) -> i64 {
+    let parse_pos = |s: String| s.parse::<i64>().ok().filter(|&n| n > 0);
+    obj.get("profile")
+        .and_then(Value::as_object)
+        .and_then(|nested| parse_pos(first_uid_string(nested, 0)))
+        .or_else(|| parse_pos(first_uid_string(obj, fallback)))
+        .unwrap_or(0)
+}
+
+pub fn extract_batch_profile_entries(raw: &Value, requested_uids: &[i64]) -> Vec<(i64, Value)> {
+    let mut out = Vec::new();
+    let arr_opt = raw.as_array().or_else(|| {
+        ["data", "profiles", "members", "items", "list", "users"]
+            .iter()
+            .find_map(|k| raw.get(*k).and_then(Value::as_array))
+    });
+    if let Some(arr) = arr_opt {
+        let use_positional_fallback = arr.len() == requested_uids.len();
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let fallback = if use_positional_fallback {
+                requested_uids.get(idx).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let uid_i64 = batch_entry_uid(obj, fallback);
+            if uid_i64 > 0 {
+                out.push((uid_i64, item.clone()));
+            }
+        }
+        return out;
+    }
+    let map_opt = ["changed_profiles", "profiles", "data"]
+        .iter()
+        .find_map(|k| raw.get(*k).and_then(Value::as_object))
+        .or_else(|| raw.as_object());
+    if let Some(map) = map_opt {
+        for (k, v) in map {
+            let Some(obj) = v.as_object() else {
+                continue;
+            };
+            let clean_k = k.trim().strip_suffix("_0").unwrap_or(k.trim());
+            let Some(fallback) = clean_k.parse::<i64>().ok().filter(|&n| n > 0) else {
+                continue;
+            };
+            let parsed_uid = batch_entry_uid(obj, fallback);
+            let uid_i64 = if parsed_uid > 0 { parsed_uid } else { fallback };
+            out.push((uid_i64, v.clone()));
+        }
+        if out.is_empty() {
+            let uid_i64 = batch_entry_uid(map, 0);
+            if uid_i64 > 0 {
+                out.push((uid_i64, Value::Object(map.clone())));
+            }
+        }
+    }
+    out
 }
 
 /// Normalizes `get_user_info` batches into `{"changed_profiles": {...}, "unchanged_profiles": {}, "phonebook_version": 0}`.
@@ -2314,6 +2377,87 @@ mod tests {
         assert_eq!(aliases["items"][0]["userId"], "202");
         assert_eq!(aliases["items"][0]["alias"], "Biet Danh A");
         assert_eq!(aliases["hasMore"], false);
+        let aliases_load_more_true = normalize_alias_list(&json!({
+            "items": [{ "uid": 202, "alias": "Biet Danh A" }],
+            "loadMore": true
+        }));
+        assert_eq!(aliases_load_more_true["hasMore"], true);
+        let aliases_load_more_one = normalize_alias_list(&json!({
+            "items": [{ "uid": 202, "alias": "Biet Danh A" }],
+            "loadMore": 1
+        }));
+        assert_eq!(aliases_load_more_one["hasMore"], true);
+        let aliases_load_more_false = normalize_alias_list(&json!({
+            "items": [{ "uid": 202, "alias": "Biet Danh A" }],
+            "loadMore": false
+        }));
+        assert_eq!(aliases_load_more_false["hasMore"], false);
+
+        // extract_batch_profile_entries
+        let batch_arr = extract_batch_profile_entries(
+            &json!([{ "uid": 101, "dpn": "User 101" }]),
+            &[101],
+        );
+        assert_eq!(batch_arr.len(), 1);
+        assert_eq!(batch_arr[0].0, 101);
+        assert_eq!(batch_arr[0].1["dpn"], "User 101");
+
+        let batch_reordered_nested = extract_batch_profile_entries(
+            &json!([
+                { "profile": { "uid": 203, "dpn": "B" } },
+                { "profile": { "uid": 202, "dpn": "A" } }
+            ]),
+            &[202, 203],
+        );
+        assert_eq!(batch_reordered_nested.len(), 2);
+        assert_eq!(batch_reordered_nested[0].0, 203);
+        assert_eq!(batch_reordered_nested[0].1["profile"]["dpn"], "B");
+        assert_eq!(batch_reordered_nested[1].0, 202);
+        assert_eq!(batch_reordered_nested[1].1["profile"]["dpn"], "A");
+
+        let batch_members = extract_batch_profile_entries(
+            &json!({ "members": [{ "uid": 202, "dpn": "Member 202" }] }),
+            &[202],
+        );
+        assert_eq!(batch_members.len(), 1);
+        assert_eq!(batch_members[0].0, 202);
+        assert_eq!(batch_members[0].1["dpn"], "Member 202");
+
+        let batch_outer_fallback = extract_batch_profile_entries(
+            &json!([{ "uid": 204, "profile": { "dpn": "D" } }]),
+            &[999],
+        );
+        assert_eq!(batch_outer_fallback.len(), 1);
+        assert_eq!(batch_outer_fallback[0].0, 204);
+
+        let batch_changed = extract_batch_profile_entries(
+            &json!({
+                "changed_profiles": {
+                    "202_0": { "dpn": "User 202" }
+                }
+            }),
+            &[202],
+        );
+        assert_eq!(batch_changed.len(), 1);
+        assert_eq!(batch_changed[0].0, 202);
+        assert_eq!(batch_changed[0].1["dpn"], "User 202");
+
+        let batch_flat = extract_batch_profile_entries(
+            &json!({ "uid": 303, "dpn": "User 303", "business_account": { "id": 999 } }),
+            &[303],
+        );
+        assert_eq!(batch_flat.len(), 1);
+        assert_eq!(batch_flat[0].0, 303);
+        assert_eq!(batch_flat[0].1["dpn"], "User 303");
+
+        assert!(extract_batch_profile_entries(&json!({}), &[]).is_empty());
+        assert!(
+            extract_batch_profile_entries(
+                &json!({ "error_code": 0, "error_message": "ok" }),
+                &[]
+            )
+            .is_empty()
+        );
 
         // normalize_friend_recommends (cmd 1584 requestList.list + suggestList.list)
         let recomms = normalize_friend_recommends(&json!({

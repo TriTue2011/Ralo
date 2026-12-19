@@ -118,6 +118,84 @@ fn parse_mfetch_entries_array(arr: &[Value], default_load: i64) -> Result<Vec<Mf
     Ok(entries)
 }
 
+fn build_offline_group_payload(
+    preload: bool,
+    entries: &[MfetchGroupRange],
+) -> Result<Value, Response> {
+    let res = if preload {
+        let gids: Vec<i64> = entries.iter().map(|e| e.gid).collect();
+        build_preload_groups_payload(&gids)
+    } else {
+        build_mfetch_payload(entries)
+    };
+    res.map_err(|e| bad(&e.to_string()))
+}
+
+fn normalize_offline_json_value(
+    val: &Value,
+    raw_passthrough: Option<&str>,
+    preload: bool,
+    load: i64,
+) -> Result<Value, Response> {
+    let passthrough = || -> Result<Value, Response> {
+        let s = raw_passthrough
+            .map(|raw| raw.to_owned())
+            .unwrap_or_else(|| val.to_string());
+        Ok(json!({ "data": s }))
+    };
+    match val {
+        Value::Array(arr) => {
+            let entries = parse_mfetch_entries_array(arr, load)?;
+            build_offline_group_payload(preload, &entries)
+        }
+        Value::Object(obj) => {
+            if preload && obj.contains_key("gIds") {
+                let arr = obj
+                    .get("gIds")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("gIds khong hop le"))?;
+                let entries = parse_mfetch_entries_array(arr, load)?;
+                build_offline_group_payload(true, &entries)
+            } else if obj.contains_key("gIds") {
+                passthrough()
+            } else if obj.contains_key("gId") || obj.contains_key("groupId") {
+                let entry = parse_mfetch_entry(val, load)?;
+                build_offline_group_payload(preload, &[entry])
+            } else {
+                passthrough()
+            }
+        }
+        _ => passthrough(),
+    }
+}
+
+fn normalize_offline_payload_input(
+    raw: &Value,
+    preload: bool,
+    load: i64,
+    empty_err: &str,
+    invalid_err: &str,
+) -> Result<Value, Response> {
+    match raw {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(bad(empty_err));
+            }
+            match serde_json::from_str::<Value>(t) {
+                Ok(parsed) if parsed.is_object() || parsed.is_array() => {
+                    normalize_offline_json_value(&parsed, Some(t), preload, load)
+                }
+                _ => Ok(json!({ "data": t })),
+            }
+        }
+        Value::Object(_) | Value::Array(_) => {
+            normalize_offline_json_value(raw, None, preload, load)
+        }
+        _ => Err(bad(invalid_err)),
+    }
+}
+
 fn parse_media_json_param(body: &Value) -> Result<String, Response> {
     let Some(val) = ["media_json", "mediaJson", "media"]
         .iter()
@@ -384,18 +462,7 @@ fn send_to_me_tid(session: &MobileSession) -> i64 {
     }
 }
 
-async fn query_local_media_history(
-    app: &App,
-    kind: &str,
-    tid: i64,
-    limit: usize,
-) -> Result<Vec<Value>, Response> {
-    let ingress = app
-        .zalo
-        .local_ingress()
-        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"))?;
-    let store = ingress.store.clone();
-    let k = kind.to_owned();
+fn resolve_media_aliases(app: &App, kind: &str, tid: i64) -> Vec<String> {
     let id_kind = if kind == "group" {
         IdKind::Group
     } else {
@@ -406,30 +473,172 @@ async fn query_local_media_history(
     if aliases.is_empty() {
         aliases.push(t);
     }
-    let scan_limit = limit.saturating_mul(10).clamp(200, 2000);
-    let (history, _) =
-        tokio::task::spawn_blocking(move || store.history_many(&k, &aliases, scan_limit, 0, None))
-            .await
-            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))?
-            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))?;
-    Ok(history)
+    aliases
 }
 
-fn build_media_preview_response(history: &[Value], limit: usize) -> Result<Value, Response> {
-    let medias = filter_conversation_media(history, Some("media"), limit)
-        .map_err(|e| bad(&e.to_string()))?;
-    let files = filter_conversation_media(history, Some("file"), limit)
-        .map_err(|e| bad(&e.to_string()))?;
-    let links = filter_conversation_media(history, Some("link"), limit)
-        .map_err(|e| bad(&e.to_string()))?;
-    let items = filter_conversation_media(history, Some("all"), limit)
-        .map_err(|e| bad(&e.to_string()))?;
+fn json_id_matches(val: Option<&Value>, cursor: &str) -> bool {
+    match val {
+        Some(Value::String(s)) => s.trim() == cursor,
+        Some(Value::Number(n)) => n.to_string() == cursor,
+        _ => false,
+    }
+}
+
+fn message_matches_cursor(m: &Value, cursor: &str) -> bool {
+    json_id_matches(m.get("id"), cursor)
+}
+
+fn parse_optional_media_cursor(body: &Value) -> Result<Option<String>, Response> {
+    for key in ["lastId", "last_id", "lastFetchId", "last_fetch_id"] {
+        if let Some(val) = parse_optional_str(body, &[key])? {
+            if val != "0" {
+                return Ok(Some(val));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn query_local_media_items(
+    app: &App,
+    kind: &str,
+    tid: i64,
+    media_type: Option<&str>,
+    limit: usize,
+    cursor: Option<String>,
+) -> Result<(Vec<Value>, bool), Response> {
+    filter_conversation_media(&[], media_type, 0).map_err(|e| bad(&e.to_string()))?;
+    let ingress = app
+        .zalo
+        .local_ingress()
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"))?;
+    let store = ingress.store.clone();
+    let k = kind.to_owned();
+    let aliases = resolve_media_aliases(app, kind, tid);
+    let mt = media_type.map(str::to_owned);
+    tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, bool), ()> {
+        let target = limit.saturating_add(1);
+        let mut before: Option<(f64, i64)> = None;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut passed_cursor = cursor.is_none();
+        let mut page_size: usize = 500;
+        let mut collected: Vec<Value> = Vec::new();
+        loop {
+            let (page, next_before) = store
+                .history_many_before(&k, &aliases, page_size, before, &mut seen_ids)
+                .map_err(|_| ())?;
+            let slice_end = if passed_cursor {
+                page.len()
+            } else if let Some(pos) = cursor
+                .as_deref()
+                .and_then(|id| page.iter().rposition(|m| message_matches_cursor(m, id)))
+            {
+                passed_cursor = true;
+                pos
+            } else {
+                0
+            };
+            if slice_end > 0 {
+                let need = target.saturating_sub(collected.len());
+                if let Ok(matched) =
+                    filter_conversation_media(&page[..slice_end], mt.as_deref(), need)
+                {
+                    collected.extend(matched);
+                }
+            }
+            if collected.len() >= target {
+                break;
+            }
+            let Some(nb) = next_before else {
+                break;
+            };
+            before = Some(nb);
+            page_size = page_size.saturating_mul(2).min(8_000);
+        }
+        let has_more = collected.len() > limit;
+        collected.truncate(limit);
+        Ok((collected, has_more))
+    })
+    .await
+    .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))?
+    .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))
+}
+
+async fn query_local_media_preview(
+    app: &App,
+    kind: &str,
+    tid: i64,
+    limit: usize,
+) -> Result<Value, Response> {
+    let ingress = app
+        .zalo
+        .local_ingress()
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "chua_dang_nhap"))?;
+    let store = ingress.store.clone();
+    let k = kind.to_owned();
+    let aliases = resolve_media_aliases(app, kind, tid);
+    let (medias, files, links, items, has_more) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, bool), ()> {
+            let target = limit.saturating_add(1);
+            let mut before: Option<(f64, i64)> = None;
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut page_size: usize = 500;
+            let mut medias: Vec<Value> = Vec::new();
+            let mut files: Vec<Value> = Vec::new();
+            let mut links: Vec<Value> = Vec::new();
+            let mut items: Vec<Value> = Vec::new();
+            loop {
+                let (page, next_before) = store
+                    .history_many_before(&k, &aliases, page_size, before, &mut seen_ids)
+                    .map_err(|_| ())?;
+                if !page.is_empty() {
+                    for (bucket, mt) in [
+                        (&mut medias, "media"),
+                        (&mut files, "file"),
+                        (&mut links, "link"),
+                        (&mut items, "all"),
+                    ] {
+                        if bucket.len() < target {
+                            let need = target.saturating_sub(bucket.len());
+                            if let Ok(matched) = filter_conversation_media(&page, Some(mt), need) {
+                                bucket.extend(matched);
+                            }
+                        }
+                    }
+                }
+                if medias.len() >= target
+                    && files.len() >= target
+                    && links.len() >= target
+                    && items.len() >= target
+                {
+                    break;
+                }
+                let Some(nb) = next_before else {
+                    break;
+                };
+                before = Some(nb);
+                page_size = page_size.saturating_mul(2).min(8_000);
+            }
+            let has_more = medias.len() > limit
+                || files.len() > limit
+                || links.len() > limit
+                || items.len() > limit;
+            medias.truncate(limit);
+            files.truncate(limit);
+            links.truncate(limit);
+            items.truncate(limit);
+            Ok((medias, files, links, items, has_more))
+        },
+    )
+    .await
+    .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))?
+    .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "loi_kho_tin"))?;
     Ok(json!({
         "medias": medias,
         "files": files,
         "links": links,
         "items": items,
-        "hasMore": false,
+        "hasMore": has_more,
     }))
 }
 
@@ -985,70 +1194,48 @@ async fn execute(
                 .filter(|a| a.iter().any(Value::is_object))
             {
                 let entries = parse_mfetch_entries_array(arr, load)?;
-                build_mfetch_payload(&entries).map_err(|e| bad(&e.to_string()))?
+                build_offline_group_payload(preload, &entries)?
             } else if let Some(qi) = body.get("queueInfo").filter(|v| !v.is_null()) {
-                let data_str = match qi {
-                    Value::String(s) => {
-                        let t = s.trim();
-                        if t.is_empty() {
-                            return Err(bad("thieu queueInfo"));
-                        }
-                        t.to_owned()
-                    }
-                    Value::Array(arr) => {
-                        let entries = parse_mfetch_entries_array(arr, load)?;
-                        let payload = build_mfetch_payload(&entries)
-                            .map_err(|e| bad(&e.to_string()))?;
-                        payload["data"].as_str().unwrap_or("{}").to_owned()
-                    }
-                    Value::Object(obj) => {
-                        if obj.contains_key("gIds") {
-                            qi.to_string()
-                        } else if obj.contains_key("gId") || obj.contains_key("groupId") {
-                            let entry = parse_mfetch_entry(qi, load)?;
-                            let payload = build_mfetch_payload(&[entry])
-                                .map_err(|e| bad(&e.to_string()))?;
-                            payload["data"].as_str().unwrap_or("{}").to_owned()
-                        } else {
-                            qi.to_string()
-                        }
-                    }
-                    _ => return Err(bad("queueInfo khong hop le")),
-                };
-                json!({ "data": data_str })
+                normalize_offline_payload_input(
+                    qi,
+                    preload,
+                    load,
+                    "thieu queueInfo",
+                    "queueInfo khong hop le",
+                )?
             } else if let Some(raw_data) = body.get("data").filter(|v| !v.is_null()) {
-                match raw_data {
-                    Value::String(s) => {
-                        let t = s.trim();
-                        if t.is_empty() {
-                            return Err(bad("thieu data"));
-                        }
-                        json!({ "data": t })
-                    }
-                    Value::Object(_) => json!({ "data": raw_data.to_string() }),
-                    _ => return Err(bad("data khong hop le")),
-                }
+                normalize_offline_payload_input(
+                    raw_data,
+                    preload,
+                    load,
+                    "thieu data",
+                    "data khong hop le",
+                )?
             } else {
                 let gids = parse_ids_i64(
                     body,
                     &["group_ids", "groupIds", "thread_id", "group_id", "groupId", "grid", "gid"],
                 )?;
-                let from_gmi = parse_i64_default(body, &["from_gmi", "fGmi", "f_gmi"], 0)?;
-                let from_cmi = parse_i64_default(body, &["from_cmi", "fCmi", "f_cmi"], 0)?;
-                let to_gmi = parse_i64_default(body, &["to_gmi", "tGmi", "t_gmi"], 0)?;
-                let to_cmi = parse_i64_default(body, &["to_cmi", "tCmi", "t_cmi"], 0)?;
-                let entries: Vec<MfetchGroupRange> = gids
-                    .into_iter()
-                    .map(|gid| MfetchGroupRange {
-                        gid,
-                        from_gmi,
-                        from_cmi,
-                        to_gmi,
-                        to_cmi,
-                        load,
-                    })
-                    .collect();
-                build_mfetch_payload(&entries).map_err(|e| bad(&e.to_string()))?
+                if preload {
+                    build_preload_groups_payload(&gids).map_err(|e| bad(&e.to_string()))?
+                } else {
+                    let from_gmi = parse_i64_default(body, &["from_gmi", "fGmi", "f_gmi"], 0)?;
+                    let from_cmi = parse_i64_default(body, &["from_cmi", "fCmi", "f_cmi"], 0)?;
+                    let to_gmi = parse_i64_default(body, &["to_gmi", "tGmi", "t_gmi"], 0)?;
+                    let to_cmi = parse_i64_default(body, &["to_cmi", "tCmi", "t_cmi"], 0)?;
+                    let entries: Vec<MfetchGroupRange> = gids
+                        .into_iter()
+                        .map(|gid| MfetchGroupRange {
+                            gid,
+                            from_gmi,
+                            from_cmi,
+                            to_gmi,
+                            to_cmi,
+                            load,
+                        })
+                        .collect();
+                    build_mfetch_payload(&entries).map_err(|e| bad(&e.to_string()))?
+                }
             };
 
             if let Some(last_msg_id) = parse_optional_str(body, &["lastMsgId", "last_msg_id"])? {
@@ -1190,10 +1377,11 @@ async fn execute(
             };
             let limit = parse_page_param(body, "limit", 50, 500)?;
             let media_type = parse_optional_str(body, &["media_type", "mediaType"])?;
-            let history = query_local_media_history(app, kind, tid, limit).await?;
-            let items = filter_conversation_media(&history, media_type.as_deref(), limit)
-                .map_err(|e| bad(&e.to_string()))?;
-            Ok(json!({ "items": items, "hasMore": false }))
+            let cursor = parse_optional_media_cursor(body)?;
+            let (items, has_more) =
+                query_local_media_items(app, kind, tid, media_type.as_deref(), limit, cursor)
+                    .await?;
+            Ok(json!({ "items": items, "hasMore": has_more }))
         }
         "get_media_store_preview" => {
             let gid = parse_positive_i64(
@@ -1201,24 +1389,29 @@ async fn execute(
                 &["group_id", "groupId", "grid", "thread_id", "threadId"],
             )?;
             let limit = parse_page_param(body, "limit", 50, 500)?;
-            let history = query_local_media_history(app, "group", gid, limit).await?;
-            build_media_preview_response(&history, limit)
+            query_local_media_preview(app, "group", gid, limit).await
         }
         "get_personal_media" => {
             let tid = send_to_me_tid(&session);
             let limit = parse_page_param(body, "limit", 20, 500)?;
             let media_type = parse_optional_str(body, &["media_type", "mediaType"])?
                 .unwrap_or_else(|| "media".to_owned());
-            let history = query_local_media_history(app, "user", tid, limit).await?;
-            let items = filter_conversation_media(&history, Some(media_type.as_str()), limit)
-                .map_err(|e| bad(&e.to_string()))?;
-            Ok(json!({ "items": items, "hasMore": false }))
+            let cursor = parse_optional_media_cursor(body)?;
+            let (items, has_more) = query_local_media_items(
+                app,
+                "user",
+                tid,
+                Some(media_type.as_str()),
+                limit,
+                cursor,
+            )
+            .await?;
+            Ok(json!({ "items": items, "hasMore": has_more }))
         }
         "get_personal_media_preview" => {
             let tid = send_to_me_tid(&session);
             let limit = parse_page_param(body, "limit", 50, 500)?;
-            let history = query_local_media_history(app, "user", tid, limit).await?;
-            build_media_preview_response(&history, limit)
+            query_local_media_preview(app, "user", tid, limit).await
         }
         "get_quick_message" => {
             let version = parse_i64_default(body, &["version"], 0)?;
@@ -1405,8 +1598,6 @@ async fn execute(
                 qt
             } else if has_tu_xoa_sau {
                 explicit_raw_ttl.unwrap_or(0)
-            } else if ttl_arg.1 {
-                reply_ttl_ms
             } else {
                 0_i64
             };

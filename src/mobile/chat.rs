@@ -594,6 +594,173 @@ fn build_link_bubble_body(
     )
 }
 
+/// Native location bubble body (`subCmd=43`, `action="chat.location.new"`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_location_bubble_body(
+    with_prefix: bool,
+    cid: i64,
+    tracking: &str,
+    lat: f64,
+    lon: f64,
+    title: &str,
+    desc: &str,
+    thumb: &str,
+    ttl_ms: u64,
+) -> Result<Vec<u8>, MobileError> {
+    if !lat.is_finite()
+        || !(-90.0_f64..=90.0_f64).contains(&lat)
+        || !lon.is_finite()
+        || !(-180.0_f64..=180.0_f64).contains(&lon)
+    {
+        return Err(invalid());
+    }
+    let clean_title = std::str::from_utf8(clamp_utf8(title.trim(), 2_048)).unwrap_or("");
+    let clean_desc = std::str::from_utf8(clamp_utf8(desc.trim(), 4_096)).unwrap_or("");
+    let clean_thumb = thumb.trim();
+    let fallback_title = format!("{lat:.6}, {lon:.6}");
+    let resolved_title = if !clean_title.is_empty() {
+        clean_title
+    } else {
+        fallback_title.as_str()
+    };
+    let mut param_obj = json!({
+        "lat": lat,
+        "lon": lon,
+    });
+    if !clean_title.is_empty() {
+        param_obj["locationName"] = json!(clean_title);
+    }
+    if !clean_desc.is_empty() {
+        param_obj["address"] = json!(clean_desc);
+    }
+    let param_json = serde_json::to_string(&param_obj).map_err(|_| invalid())?;
+    if param_json.len() > 16_384 {
+        return Err(invalid());
+    }
+    build_media_bubble_body(
+        43,
+        with_prefix,
+        cid,
+        tracking,
+        resolved_title,
+        clean_desc,
+        "",
+        clean_thumb,
+        "chat.location.new",
+        &param_json,
+        ttl_ms,
+        None,
+    )
+}
+
+pub(crate) fn parse_location_bubble_body(body: &[u8]) -> Result<Value, MobileError> {
+    fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, MobileError> {
+        let b = *buf.get(*pos).ok_or_else(invalid)?;
+        *pos += 1;
+        Ok(b)
+    }
+    fn read_i16(buf: &[u8], pos: &mut usize) -> Result<i16, MobileError> {
+        let end = pos.checked_add(2).filter(|&e| e <= buf.len()).ok_or_else(invalid)?;
+        let arr: [u8; 2] = buf[*pos..end].try_into().map_err(|_| invalid())?;
+        *pos = end;
+        Ok(i16::from_le_bytes(arr))
+    }
+    fn read_i32(buf: &[u8], pos: &mut usize) -> Result<i32, MobileError> {
+        let end = pos.checked_add(4).filter(|&e| e <= buf.len()).ok_or_else(invalid)?;
+        let arr: [u8; 4] = buf[*pos..end].try_into().map_err(|_| invalid())?;
+        *pos = end;
+        Ok(i32::from_le_bytes(arr))
+    }
+    fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64, MobileError> {
+        let end = pos.checked_add(8).filter(|&e| e <= buf.len()).ok_or_else(invalid)?;
+        let arr: [u8; 8] = buf[*pos..end].try_into().map_err(|_| invalid())?;
+        *pos = end;
+        Ok(i64::from_le_bytes(arr))
+    }
+    fn skip_len(pos: &mut usize, len: i32, total: usize) -> Result<(), MobileError> {
+        let n = usize::try_from(len).map_err(|_| invalid())?;
+        let end = pos.checked_add(n).filter(|&e| e <= total).ok_or_else(invalid)?;
+        *pos = end;
+        Ok(())
+    }
+    fn read_str_i16<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, MobileError> {
+        let len = read_i16(buf, pos)?;
+        let n = usize::try_from(len).map_err(|_| invalid())?;
+        let end = pos.checked_add(n).filter(|&e| e <= buf.len()).ok_or_else(invalid)?;
+        let s = std::str::from_utf8(&buf[*pos..end]).map_err(|_| invalid())?;
+        *pos = end;
+        Ok(s)
+    }
+
+    let mut pos = 0_usize;
+    let sub_cmd = read_i16(body, &mut pos)?;
+    if sub_cmd != 43 {
+        return Err(invalid());
+    }
+    let prop_count = read_u8(body, &mut pos)?;
+    let mut ttl_ms: i64 = 0;
+    for _ in 0..prop_count {
+        let tag = read_u8(body, &mut pos)?;
+        match tag {
+            5 => {
+                let _kind = read_i32(body, &mut pos)?;
+                let len = read_i32(body, &mut pos)?;
+                skip_len(&mut pos, len, body.len())?;
+            }
+            8 => {
+                let val = read_i64(body, &mut pos)?;
+                if val < 0 {
+                    return Err(invalid());
+                }
+                ttl_ms = val;
+            }
+            16 => {
+                let len = read_i32(body, &mut pos)?;
+                skip_len(&mut pos, len, body.len())?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+
+    let title = read_str_i16(body, &mut pos)?;
+    let desc = read_str_i16(body, &mut pos)?;
+    let href = read_str_i16(body, &mut pos)?;
+    let thumb = read_str_i16(body, &mut pos)?;
+    let reserved = read_str_i16(body, &mut pos)?;
+    if !reserved.is_empty() {
+        return Err(invalid());
+    }
+    let action = read_str_i16(body, &mut pos)?;
+    let param_json = read_str_i16(body, &mut pos)?;
+    if pos != body.len() {
+        return Err(invalid());
+    }
+
+    let params: Value = serde_json::from_str(param_json).map_err(|_| invalid())?;
+    let lat_ok = params
+        .get("lat")
+        .and_then(Value::as_f64)
+        .is_some_and(f64::is_finite);
+    let lon_ok = params
+        .get("lon")
+        .and_then(Value::as_f64)
+        .is_some_and(f64::is_finite);
+    if !lat_ok || !lon_ok {
+        return Err(invalid());
+    }
+
+    Ok(json!({
+        "sub_cmd": sub_cmd,
+        "ttl_ms": ttl_ms,
+        "title": title,
+        "desc": desc,
+        "href": href,
+        "thumb": thumb,
+        "action": action,
+        "params": params,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_contact_bubble_body(
     with_prefix: bool,
@@ -2631,6 +2798,26 @@ pub async fn ingest_frame_with_id_map(
             built
         };
 
+        if msg.get("layoutType").is_none_or(Value::is_null)
+            && let Some(lt) = v.get("layoutType").filter(|x| !x.is_null())
+        {
+            msg["layoutType"] = lt.clone();
+        }
+        for extra_key in [
+            "paramsExt",
+            "extraData",
+            "propertyExt",
+            "cliMsgType",
+            "mt",
+            "action",
+        ] {
+            if msg.get(extra_key).is_none_or(Value::is_null)
+                && let Some(val) = v.get(extra_key).filter(|val| !val.is_null())
+            {
+                msg[extra_key] = val.clone();
+            }
+        }
+
         if v["mentions"].is_array() {
             msg["mentions"] = v["mentions"].clone();
         }
@@ -4522,6 +4709,65 @@ impl MobileRuntime {
                 cid,
                 &body,
                 "Gửi liên kết bị từ chối",
+            )
+            .await?;
+        Ok((cid, ack))
+    }
+
+    /// Sends a native location bubble (`subCmd=43`, `action="chat.location.new"`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_location(
+        &self,
+        is_group: bool,
+        thread_id: i64,
+        lat: f64,
+        lon: f64,
+        title: &str,
+        desc: &str,
+        thumb: &str,
+        ttl_ms: u64,
+    ) -> Result<(i64, ChatElementFrame), MobileError> {
+        if thread_id <= 0
+            || !lat.is_finite()
+            || !(-90.0_f64..=90.0_f64).contains(&lat)
+            || !lon.is_finite()
+            || !(-180.0_f64..=180.0_f64).contains(&lon)
+        {
+            return Err(invalid());
+        }
+        self.ensure_connected().await?;
+        let session = self
+            .session_snapshot()
+            .filter(|s| !s.is_expired())
+            .ok_or_else(invalid)?;
+        let (destination, destination_type) = dest_for_thread(is_group, thread_id, &session)?;
+        let cid = crate::zalo::chat::new_client_id() as i64;
+        let tracking = if !session.crypt_key.is_empty() {
+            random_tracking()?
+        } else {
+            String::new()
+        };
+        let cmd = if is_group { 207 } else { 113 };
+        let body = build_location_bubble_body(
+            true,
+            cid,
+            &tracking,
+            lat,
+            lon,
+            title,
+            desc,
+            thumb,
+            ttl_ms,
+        )?;
+        let ack = self
+            .send_checked_frame(
+                cmd,
+                43,
+                destination,
+                destination_type,
+                cid,
+                &body,
+                "Gửi vị trí bị từ chối",
             )
             .await?;
         Ok((cid, ack))
@@ -7117,5 +7363,234 @@ mod tests {
         assert!(guard.get_cloned("990001:1").is_none());
         assert!(guard.get_cloned("990002:1").is_some());
         guard.remove("990002:1");
+    }
+
+    #[tokio::test]
+    async fn ingest_frame_preserves_text_extra_fields_for_1to1_and_group() {
+        let root = crate::test_support::Fixture::new();
+        let events = Arc::new(crate::events::EventHub::default());
+        let hooks = crate::webhooks::Webhooks::open(&root.0, &json!({}));
+        let store = Arc::new(crate::store::Store::open(&root.0, "100").unwrap());
+        let ingress = crate::ingress::Ingress::new(store.clone(), events, hooks, "100".into());
+        let session: MobileSession = serde_json::from_value(json!({
+            "uid": 100,
+            "session_key": "fake",
+            "send_to_me_id": 23683521,
+            "crypt_key": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]
+        }))
+        .unwrap();
+
+        let property_ext = json!({"styles": [{"start": 0, "len": 4, "st": "b"}], "ver": 0});
+        let params_ext = json!({"count": 1});
+        let extra_data = json!({"k": "v"});
+
+        // 1. 1-1 webchat frame
+        let dm_payload = json!({
+            "id": 9202,
+            "cliMsgId": 922,
+            "fromU": 42,
+            "to": 100,
+            "ts": 1_730_538_920_000_i64,
+            "msgType": "webchat",
+            "msg": "Chao ban",
+            "propertyExt": property_ext,
+            "paramsExt": params_ext,
+            "extraData": extra_data,
+            "cliMsgType": 1,
+            "mt": 1,
+            "action": "chat.text"
+        });
+        let dm_bytes = serde_json::to_vec(&dm_payload).unwrap();
+        let dm_wire = crypto::pack_chat_element_frame(
+            &dm_bytes,
+            42,
+            3,
+            2,
+            101,
+            0,
+            1,
+            1,
+            100,
+            3,
+            0,
+            0,
+            constants::CHAT_ELEMENT_VERSION,
+            constants::SOCKET_KEY_DATA,
+        );
+        let dm_frame =
+            crypto::unpack_chat_element_frame(&dm_wire, constants::SOCKET_KEY_DATA).unwrap();
+        let dm_out = ingest_frame(&ingress, &session, &dm_frame).await.unwrap();
+        assert_eq!(dm_out.saved_count, 1);
+
+        let (dm_hist, _) = store.history("user", "42", 10, 0, None).unwrap();
+        let dm_saved = dm_hist.iter().find(|m| m["id"] == "9202").unwrap();
+        assert_eq!(dm_saved["raw"]["propertyExt"], property_ext);
+        assert_eq!(dm_saved["raw"]["paramsExt"], params_ext);
+        assert_eq!(dm_saved["raw"]["extraData"], extra_data);
+        assert_eq!(dm_saved["raw"]["cliMsgType"], json!(1));
+        assert_eq!(dm_saved["raw"]["mt"], json!(1));
+        assert_eq!(dm_saved["raw"]["action"], json!("chat.text"));
+
+        // 2. Group webchat frame
+        let grp_payload = json!({
+            "id": 9203,
+            "cliMsgId": 923,
+            "fromU": 42,
+            "to": 9001,
+            "gId": 9001,
+            "ts": 1_730_538_930_000_i64,
+            "msgType": "webchat",
+            "msg": "Chao nhom",
+            "propertyExt": property_ext,
+            "paramsExt": params_ext,
+            "extraData": extra_data,
+            "cliMsgType": 1,
+            "mt": 1,
+            "action": "chat.text"
+        });
+        let grp_bytes = serde_json::to_vec(&grp_payload).unwrap();
+        let grp_wire = crypto::pack_chat_element_frame(
+            &grp_bytes,
+            42,
+            3,
+            2,
+            201,
+            0,
+            2,
+            1,
+            9001,
+            4,
+            0,
+            0,
+            constants::CHAT_ELEMENT_VERSION,
+            constants::SOCKET_KEY_DATA,
+        );
+        let grp_frame =
+            crypto::unpack_chat_element_frame(&grp_wire, constants::SOCKET_KEY_DATA).unwrap();
+        let grp_out = ingest_frame(&ingress, &session, &grp_frame).await.unwrap();
+        assert_eq!(grp_out.saved_count, 1);
+
+        let (grp_hist, _) = store.history("group", "9001", 10, 0, None).unwrap();
+        let grp_saved = grp_hist.iter().find(|m| m["id"] == "9203").unwrap();
+        assert_eq!(grp_saved["raw"]["propertyExt"], property_ext);
+        assert_eq!(grp_saved["raw"]["paramsExt"], params_ext);
+        assert_eq!(grp_saved["raw"]["extraData"], extra_data);
+        assert_eq!(grp_saved["raw"]["cliMsgType"], json!(1));
+        assert_eq!(grp_saved["raw"]["mt"], json!(1));
+        assert_eq!(grp_saved["raw"]["action"], json!("chat.text"));
+    }
+
+    #[tokio::test]
+    async fn location_bubble_round_trip_and_ingest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ralo-loc-rt-{}",
+            crate::zalo::chat::new_client_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventHub::default());
+        let hooks = crate::webhooks::Webhooks::open(&dir, &json!({}));
+        let store = Arc::new(crate::store::Store::open(&dir, "100").unwrap());
+        let ingress = crate::ingress::Ingress::new(store.clone(), events, hooks, "100".into());
+        let session: MobileSession = serde_json::from_value(json!({
+            "uid": 100,
+            "session_key": "fake",
+            "crypt_key": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]
+        }))
+        .unwrap();
+
+        let body = build_location_bubble_body(
+            true,
+            123_456,
+            "0123456789abcdef0123456789abcdef",
+            10.772,
+            106.698,
+            "Ben Thanh",
+            "Quan 1, TP HCM",
+            "",
+            86_400_000_u64,
+        )
+        .unwrap();
+        let decoded = parse_location_bubble_body(&body).unwrap();
+        assert_eq!(decoded["sub_cmd"], 43);
+        assert_eq!(decoded["ttl_ms"], 86_400_000);
+        assert_eq!(decoded["title"], "Ben Thanh");
+        assert_eq!(decoded["desc"], "Quan 1, TP HCM");
+        assert_eq!(decoded["action"], "chat.location.new");
+        assert_eq!(decoded["params"]["lat"], 10.772);
+        assert_eq!(decoded["params"]["lon"], 106.698);
+        assert_eq!(decoded["params"]["locationName"], "Ben Thanh");
+        assert_eq!(decoded["params"]["address"], "Quan 1, TP HCM");
+
+        let payload = json!({
+            "id": 9301,
+            "cliMsgId": 931,
+            "fromU": 42,
+            "to": 100,
+            "ts": 1_730_538_920_000_i64,
+            "msgType": "chat.location.new",
+            "params": decoded["params"].clone(),
+        });
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
+        let wire = crypto::pack_chat_element_frame(
+            &raw_bytes,
+            42,
+            3,
+            2,
+            101,
+            0,
+            1,
+            1,
+            100,
+            3,
+            0,
+            0,
+            constants::CHAT_ELEMENT_VERSION,
+            constants::SOCKET_KEY_DATA,
+        );
+        let frame = crypto::unpack_chat_element_frame(&wire, constants::SOCKET_KEY_DATA).unwrap();
+        let out = ingest_frame(&ingress, &session, &frame).await.unwrap();
+        assert_eq!(out.saved_count, 1);
+
+        let (hist, _) = store.history("user", "42", 10, 0, None).unwrap();
+        let saved = hist.iter().find(|m| m["id"] == "9301").unwrap();
+        assert_eq!(saved["raw"]["content"]["params"]["lat"], 10.772);
+        assert_eq!(saved["raw"]["content"]["params"]["lon"], 106.698);
+        assert_eq!(saved["raw"]["content"]["params"]["locationName"], "Ben Thanh");
+
+        drop(ingress);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn location_bubble_rejects_invalid_coords() {
+        for (lat, lon) in [
+            (f64::NAN, 106.0),
+            (10.0, f64::NAN),
+            (f64::INFINITY, 106.0),
+            (10.0, f64::INFINITY),
+            (90.1, 106.0),
+            (-90.1, 106.0),
+            (10.0, 180.1),
+            (10.0, -180.1),
+        ] {
+            assert!(build_location_bubble_body(true, 1, "", lat, lon, "", "", "", 0).is_err());
+        }
+    }
+
+    #[test]
+    fn location_bubble_rejects_escaped_params_exceeding_16384_bytes() {
+        let overflow_desc = format!("a{}b", "\u{0001}".repeat(4_094));
+        assert_eq!(overflow_desc.len(), 4_096);
+        assert!(
+            build_location_bubble_body(true, 1, "", 10.772, 106.698, "T", &overflow_desc, "", 0)
+                .is_err()
+        );
+        let ok_desc = format!("a{}b", "\u{0001}".repeat(2_000));
+        let body =
+            build_location_bubble_body(true, 1, "", 10.772, 106.698, "T", &ok_desc, "", 0)
+                .unwrap();
+        let decoded = parse_location_bubble_body(&body).unwrap();
+        assert_eq!(decoded["params"]["address"], ok_desc);
     }
 }

@@ -34,6 +34,11 @@ pub const SUBCMD_REMOVE_QUICK_MESSAGE: i8 = 0; // g1v.java:2296-2330
 pub const CMD_GET_GROUP_MSG_STATUS: i16 = 2131; // java-bad-dex3/sources/defpackage/vmo.java:1074-1150, kdk.java:6-34, sak.java:59-64
 pub const SUBCMD_GET_GROUP_MSG_STATUS: i8 = 0;
 
+pub const CMD_VOICE2TEXT: i16 = 760; // sus.java:34
+pub const SUBCMD_VOICE2TEXT: i8 = 0; // td1.h() default
+pub const VOICE2TEXT_TIMEOUT_MS: u64 = 30_000; // sus.java:35
+pub const VOICE2TEXT_HTTP_FALLBACK_PATH: &str = "/api/v1/recognize/url";
+
 pub const CMD_GET_DIRECT_MSG_STATUS: i16 = 2132; // java-bad-dex3/sources/defpackage/vmo.java:1003-1071, td1.java:24-45, sak.java:54-58
 pub const SUBCMD_GET_DIRECT_MSG_STATUS: i8 = 0;
 
@@ -122,6 +127,89 @@ pub fn build_parse_link_params(url: &str, retry_count: i16) -> Result<Vec<u8>, M
     buf.write_str_u16(&normalized)?;
     buf.write_i16(1);
     Ok(buf.into_vec())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Voice2TextReply {
+    pub file_id: i64,
+    pub text: String,
+    pub asr: Option<Value>,
+}
+
+/// Builds `cmd = 760, sub_cmd = 0` binary params (`sus.java:16-30`, `at10.java:61-74`).
+pub fn build_voice2text_params(url: &str, file_id: i64, lang: u8) -> Result<Vec<u8>, MobileError> {
+    let trimmed = url.trim();
+    let valid = (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && reqwest::Url::parse(trimmed).is_ok_and(|u| u.host_str().is_some());
+    if !valid {
+        return Err(MobileError::InvalidArgument(
+            "can url tep ghi am (http/https)".into(),
+        ));
+    }
+    if file_id <= 0 {
+        return Err(MobileError::InvalidArgument(
+            "file_id phai la so nguyen duong".into(),
+        ));
+    }
+    if lang > 2 {
+        return Err(MobileError::InvalidArgument(
+            "lang khong hop le (vi/en/my)".into(),
+        ));
+    }
+    let mut buf = PacketBuf::new();
+    buf.write_u8(CLIENT_TYPE_IOS)
+        .write_i32(CLIENT_VERSION_IOS)
+        .write_i32(0)
+        .write_u8(lang)
+        .write_u8(0);
+    let payload = serde_json::to_string(&json!({
+        "url": trimmed,
+        "fileId": file_id,
+    }))
+    .map_err(|_| MobileError::InvalidArgument("khong dong goi duoc payload voice2text".into()))?;
+    buf.write_str_i32(&payload)?;
+    Ok(buf.into_vec())
+}
+
+/// Parses cmd = 760, sub_cmd = 0 response JSON, verifying cliFileId is present and matches expected_file_id.
+pub fn parse_voice2text_response(
+    data: &Value,
+    expected_file_id: i64,
+) -> Result<Voice2TextReply, MobileError> {
+    let obj = data.as_object().ok_or_else(|| MobileError::Server {
+        code: 0,
+        message: "may chu tra du lieu voice2text khong hop le".into(),
+    })?;
+    let file_id = match obj.get("cliFileId").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let id = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            match id {
+                Some(id) if id >= 0 && id == expected_file_id => id,
+                _ => {
+                    return Err(MobileError::Server {
+                        code: 0,
+                        message: "cliFileId khong khop".into(),
+                    });
+                }
+            }
+        }
+        None => {
+            return Err(MobileError::Server {
+                code: 0,
+                message: "thieu cliFileId".into(),
+            });
+        }
+    };
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let asr = obj.get("asr").filter(|v| !v.is_null()).cloned();
+    Ok(Voice2TextReply { file_id, text, asr })
 }
 
 // ---------------------------------------------------------------------------
@@ -783,10 +871,10 @@ pub fn build_quote_group_body(
 
     let mut buf = PacketBuf::new();
     buf.write_i16(1).write_u8(prop_count);
-    write_quote_tag2(&mut buf, quote, wire_mt)?;
     if !mentions.is_empty() {
         write_mentions_tag11(&mut buf, text, mentions)?;
     }
+    write_quote_tag2(&mut buf, quote, wire_mt)?;
     if reply_ttl_ms > 0 {
         buf.write_u8(8).write_i64(reply_ttl_ms);
     }
@@ -1412,5 +1500,90 @@ mod tests {
         assert_eq!(page.last_global_msg_id, 222);
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.msg_ids, vec!["333"]);
+    }
+
+    #[test]
+    fn build_voice2text_params_formats_15_byte_header_and_json_for_langs() {
+        for lang in [0_u8, 1_u8, 2_u8] {
+            let bytes = build_voice2text_params(
+                "  https://example.invalid/voice.aac  ",
+                12345_i64,
+                lang,
+            )
+            .unwrap();
+            assert_eq!(bytes[0], CLIENT_TYPE_IOS);
+            assert_eq!(&bytes[1..5], &CLIENT_VERSION_IOS.to_le_bytes());
+            assert_eq!(&bytes[5..9], &0_i32.to_le_bytes());
+            assert_eq!(bytes[9], lang);
+            assert_eq!(bytes[10], 0);
+            let json_len = i32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+            assert_eq!(bytes.len(), 15 + json_len);
+            let payload: Value = serde_json::from_slice(&bytes[15..]).unwrap();
+            assert_eq!(
+                payload,
+                json!({
+                    "url": "https://example.invalid/voice.aac",
+                    "fileId": 12345_i64,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn build_voice2text_params_rejects_invalid_inputs() {
+        assert!(build_voice2text_params("file:///tmp/a.aac", 1_i64, 0).is_err());
+        assert!(build_voice2text_params("", 1_i64, 0).is_err());
+        assert!(build_voice2text_params("https://", 1_i64, 0).is_err());
+        assert!(build_voice2text_params("https://example.invalid/a.aac", 0_i64, 0).is_err());
+        assert!(build_voice2text_params("https://example.invalid/a.aac", -5_i64, 0).is_err());
+        assert!(build_voice2text_params("https://example.invalid/a.aac", 1_i64, 3).is_err());
+    }
+
+    #[test]
+    fn parse_voice2text_response_validates_file_id_and_extracts_fields() {
+        let matched = parse_voice2text_response(
+            &json!({
+                "cliFileId": "42",
+                "text": "  xin chao  ",
+                "asr": { "lang": "vi", "confidence": 0.95 }
+            }),
+            42_i64,
+        )
+        .unwrap();
+        assert_eq!(
+            matched,
+            Voice2TextReply {
+                file_id: 42_i64,
+                text: "xin chao".to_owned(),
+                asr: Some(json!({ "lang": "vi", "confidence": 0.95 })),
+            }
+        );
+
+        assert!(
+            parse_voice2text_response(
+                &json!({
+                    "cliFileId": null,
+                    "text": "  noi dung\n",
+                    "asr": null
+                }),
+                77_i64,
+            )
+            .is_err()
+        );
+
+        assert!(parse_voice2text_response(&json!({ "text": "ok" }), 88_i64).is_err());
+        assert!(parse_voice2text_response(&json!({}), 88_i64).is_err());
+
+        assert!(
+            parse_voice2text_response(&json!({ "cliFileId": 99, "text": "ok" }), 42_i64).is_err()
+        );
+        assert!(
+            parse_voice2text_response(&json!({ "cliFileId": -1, "text": "ok" }), -1_i64).is_err()
+        );
+        assert!(
+            parse_voice2text_response(&json!({ "cliFileId": "abc", "text": "ok" }), 42_i64)
+                .is_err()
+        );
+        assert!(parse_voice2text_response(&json!("not-an-object"), 42_i64).is_err());
     }
 }

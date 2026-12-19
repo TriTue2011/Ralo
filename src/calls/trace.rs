@@ -560,6 +560,8 @@ fn safe_stage(stage: &str) -> &'static str {
         "outgoing_result" => "outgoing_result",
         "rest_call" => "rest_call",
         "client_cam" => "client_cam",
+        "client_audio" => "client_audio",
+        "audio_stats" => "audio_stats",
         "http_status" => "http_status",
         "ws_deaf" => "ws_deaf",
         "error" => "error",
@@ -595,6 +597,7 @@ pub fn safe_reason(reason: &str) -> String {
         | "media_transport_chua_san_sang"
         | "chua_nghe_may"
         | "chua_co_media"
+        | "mic_in_use"
         | "chua_dang_nhap"
         | "chua_dang_nhap_app"
         | "url_zalo_bi_chan"
@@ -661,6 +664,22 @@ pub fn safe_reason(reason: &str) -> String {
         | "resync_pending"
         | "zalo_cancelled"
         | "zalo_cancelled_in_batch"
+        | "init"
+        | "fallback_transcode"
+        | "bwe_down"
+        | "bwe_up"
+        | "bwe_loss"
+        | "bwe_rtt"
+        | "bwe_overuse"
+        | "bwe_suspend"
+        | "bwe_resume"
+        | "adapt_down"
+        | "adapt_up"
+        | "disabled"
+        | "not_in_contacts"
+        | "not_in_allowlist"
+        | "call_ended_before_delay"
+        | "invalid_scope"
         | "error" => reason,
         "thieu callee_id" => "thieu_callee_id",
         _ => "loi_tin_hieu",
@@ -1209,14 +1228,14 @@ pub fn sanitize_detail(detail: &str) -> String {
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
             } else if matches!(
                 low.as_str(),
-                "cam_stage" | "secure_ctx" | "desktop" | "encode_mode" | "platform_type"
+                "cam_stage" | "audio_stage" | "scope" | "secure_ctx" | "desktop" | "encode_mode" | "platform_type"
             ) {
                 let valid = !v.is_empty()
                     && v.len() <= 40
                     && v.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
                 out.push(format!("{k}={}", if valid { v } else { "<an>" }));
-            } else if matches!(low.as_str(), "err_name" | "cam_detail") {
+            } else if matches!(low.as_str(), "err_name" | "cam_detail" | "audio_detail") {
                 let clean = sanitize_bare_value(v);
                 let valid = !clean.is_empty()
                     && clean.len() <= 40
@@ -1230,7 +1249,11 @@ pub fn sanitize_detail(detail: &str) -> String {
                 // NHÃN loại người gọi API (không phải bí mật): chỉ nhận đúng các nhãn đã biết, còn lại che.
                 out.push(format!("{k}={}", if matches!(v, "none" | "bearer" | "cookie" | "ingress" | "ha" | "unknown") { v } else { "<an>" }));
             } else if matches!(low.as_str(), "reason" | "err" | "warning" | "start_error") {
-                out.push(format!("{k}={}", safe_reason(v)));
+                if low == "reason" && v == "-" {
+                    out.push(format!("{k}=-"));
+                } else {
+                    out.push(format!("{k}={}", safe_reason(v)));
+                }
             } else if low == "local_bind" {
                 let clean_bind = if v == "-" {
                     "-".into()
@@ -1373,6 +1396,24 @@ pub fn sanitize_detail(detail: &str) -> String {
                     | "jitter_target_ms"
                     | "jitter_dropped_late"
                     | "jitter_reordered"
+                    | "mic_chunks_rx"
+                    | "mic_late_60ms"
+                    | "mic_gap_samples"
+                    | "mic_queue_depth"
+                    | "mic_dropped"
+                    | "mic_skipped"
+                    | "mic_recoveries"
+                    | "mic_chunk_ms"
+                    | "mic_chunks_sent"
+                    | "mic_dropped_local"
+                    | "mic_rtt_ms"
+                    | "spk_buf_ms"
+                    | "spk_target_ms"
+                    | "spk_underruns"
+                    | "spk_silence_ms"
+                    | "spk_plc_ms"
+                    | "spk_dropped_late"
+                    | "spk_rate_milli"
                     | "video_decoded"
                     | "decode_fps_milli"
                     | "decode_errors"
@@ -2031,6 +2072,24 @@ mod tests {
         for secret in ["rtsp://", "user:pass", "10.0.0.1", "/cam"] {
             assert!(!body.contains(secret), "leaked `{secret}` in:\n{body}");
         }
+        for video_reason in [
+            "init",
+            "fallback_transcode",
+            "bwe_down",
+            "bwe_up",
+            "bwe_loss",
+            "bwe_rtt",
+            "bwe_overuse",
+            "bwe_suspend",
+            "bwe_resume",
+            "adapt_down",
+            "adapt_up",
+        ] {
+            assert_eq!(safe_reason(video_reason), video_reason);
+        }
+        assert_eq!(sanitize_detail("reason=-"), "reason=-");
+        let target_line = "tier=720p reason=bwe_down target_tier=540p target_kbps=800 target_fps=24 target_level=9";
+        assert_eq!(sanitize_detail(target_line), target_line);
     }
 
     #[test]
@@ -2535,6 +2594,39 @@ mod tests {
             "aec_erle_db=18.5",
         ] {
             assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
+    }
+
+    #[test]
+    fn bidirectional_audio_stats_client_audio_and_auto_answer_reasons_survive_trace() {
+        let root = Fixture::new();
+        let trace = CallTrace::with_limits(&root.0, 2, 10, 8192);
+        let audio_detail = "mic_chunks_rx=250 mic_late_60ms=3 mic_gap_samples=640 mic_queue_depth=2 mic_dropped=1 mic_skipped=1 mic_recoveries=1 mic_chunk_ms=20 mic_chunks_sent=249 mic_dropped_local=2 mic_rtt_ms=18 spk_buf_ms=80 spk_target_ms=60 spk_underruns=1 spk_silence_ms=40 spk_plc_ms=20 spk_dropped_late=3 spk_rate_milli=1005 rtp_rx=240 rtp_tx=250 audio_plc_frames=4 audio_fec_frames=2 jitter_target_ms=40 jitter_dropped_late=1 jitter_reordered=5";
+        trace.note(910, "audio_stats", audio_detail);
+        trace.note(
+            910,
+            "client_audio",
+            "caller=cookie audio_stage=periodic spk_buf_ms=80 spk_underruns=1 audio_detail=ok_stream",
+        );
+        trace.note(
+            910,
+            "auto_answer_decision",
+            "rule=auto_answer action=skip accept=false scope=selected reason=not_in_allowlist",
+        );
+        let body = trace.read("910").unwrap();
+        assert!(!body.contains("stage=update"), "unexpected fallback stage:\n{body}");
+        assert!(!body.contains("<an>"), "unexpected redaction:\n{body}");
+        assert!(body.contains(&format!("stage=audio_stats {audio_detail}")), "{body}");
+        assert!(body.contains("stage=client_audio caller=cookie audio_stage=periodic spk_buf_ms=80 spk_underruns=1 audio_detail=ok_stream"), "{body}");
+        assert!(body.contains("scope=selected reason=not_in_allowlist"), "{body}");
+        for reason in [
+            "disabled",
+            "not_in_contacts",
+            "not_in_allowlist",
+            "call_ended_before_delay",
+            "invalid_scope",
+        ] {
+            assert_eq!(safe_reason(reason), reason);
         }
     }
 }

@@ -42,6 +42,22 @@ pub(super) fn query(uri:&Uri)->HashMap<String,String>{
 pub(super) fn include_expired_param(params: &HashMap<String, String>) -> bool {
     params.get("include_expired").is_some_and(|s| matches!(s.trim(), "1" | "true"))
 }
+fn parse_after_param(params: &HashMap<String, String>) -> Result<Option<f64>, Response> {
+    match params
+        .get("after")
+        .or_else(|| params.get("since"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0_f64 => {
+                Ok(Some(if v > 1e12_f64 { v / 1000.0_f64 } else { v }))
+            }
+            _ => Err(error(StatusCode::BAD_REQUEST, "after_khong_hop_le")),
+        },
+        None => Ok(None),
+    }
+}
 async fn body(request:Request)->Result<Value,Response>{
     let raw=super::read_body(request.into_body(),MAX_JSON).await.map_err(|e|e.response("json_qua_lon"))?;
     let value:Value=serde_json::from_slice(&raw).map_err(|_|error(StatusCode::BAD_REQUEST,"json_khong_hop_le"))?;
@@ -527,6 +543,10 @@ fn mark_read_many_and_publish(
     }
     Ok(())
 }
+fn should_check_local_count_for_sync(sync: bool, offset: usize, after_absent: bool) -> bool {
+    !sync && offset == 0_usize && after_absent
+}
+
 pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id):Path<String>,uri:Uri)->Response {
     if app.zalo.mode()==crate::accounts::SessionMode::Mobile {return mobile_history(&app,&headers,id,&uri,false).await;}
     let receive=match receiving(&app,&headers){Ok(r)=>r,Err(e)=>return e};let params=query(&uri);
@@ -538,6 +558,7 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let mark_read = params.get("mark_read").map_or(offset == 0, |s| s.as_str() != "0" && s.as_str() != "false");
     let sync = params.get("sync").is_some_and(|s| s == "1" || s == "true");
     let include_expired = include_expired_param(&params);
+    let after = match parse_after_param(&params) { Ok(v) => v, Err(e) => return e };
     let before = params
         .get("before_global_msg_id")
         .map(|s| s.trim().to_owned())
@@ -546,29 +567,39 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
     let mut is_cloud_or_oa = kind == "user" && (book.is_send2me(&id) || book.is_oa_or_bot(&id));
     let mut cloud_summary = None;
     if kind == "user" {
-        let store_q = receive.ingress.store.clone();
-        let id_q = id.clone();
-        let (local_count, oldest_gmid, db_is_oa) = tokio::task::spawn_blocking(move || {
-            let count = store_q.thread_message_count("user", &id_q).unwrap_or(0);
-            let oldest = if sync && offset > 0 {
-                store_q.oldest_global_msg_id("user", &id_q).ok().flatten()
-            } else {
-                None
-            };
-            let db_oa = if !is_cloud_or_oa {
-                store_q.thread_is_oa_or_bot("user", &id_q).unwrap_or(false)
-            } else {
-                false
-            };
-            (count, oldest, db_oa)
-        })
-        .await
-        .unwrap_or((0, None, false));
+        let need_oldest = sync && offset > 0_usize;
+        let need_local_check = should_check_local_count_for_sync(sync, offset, after.is_none());
+        let (local_count, oldest_gmid, db_is_oa) = if need_oldest || need_local_check || !is_cloud_or_oa {
+            let store_q = receive.ingress.store.clone();
+            let id_q = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let oldest = if need_oldest {
+                    store_q.oldest_global_msg_id("user", &id_q).ok().flatten()
+                } else {
+                    None
+                };
+                let db_oa = if !is_cloud_or_oa {
+                    store_q.thread_is_oa_or_bot("user", &id_q).unwrap_or(false)
+                } else {
+                    false
+                };
+                let count = if need_local_check && (is_cloud_or_oa || db_oa) {
+                    store_q.thread_message_count("user", &id_q).unwrap_or(0_u64)
+                } else {
+                    0_u64
+                };
+                (count, oldest, db_oa)
+            })
+            .await
+            .unwrap_or((0_u64, None, false))
+        } else {
+            (0_u64, None, false)
+        };
         if db_is_oa {
             is_cloud_or_oa = true;
             book.remember_meta(&id, crate::zalo::contacts::ContactMeta::oa());
         }
-        if is_cloud_or_oa && (sync || (offset == 0 && local_count == 0)) {
+        if is_cloud_or_oa && (sync || (need_local_check && local_count == 0_u64)) {
             let cursor = before.or_else(|| if sync && offset > 0 { oldest_gmid } else { None });
             let summary = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -601,7 +632,7 @@ pub(super) async fn history(State(app):State<Arc<App>>,headers:HeaderMap,Path(id
             include_server_ttl: include_expired && policy == crate::store::ZaloTtlExpiredPolicy::Keep,
             include_ralo_deleted: include_expired,
         };
-        let (mut messages,more)=store.history_with_visibility(&kind,&id,count,offset,None,vis)?;
+        let (mut messages,more)=store.history_with_visibility(&kind,&id,count,offset,after,vis)?;
         if !is_cloud_thread && mark_read {
             mark_read_and_publish(store,&events,&own,&kind,&id)?;
         }
@@ -918,6 +949,38 @@ async fn thread_list(app:Arc<App>,headers:HeaderMap,uri:Uri,mode:&'static str)->
                 }
             }
         }
+    }
+    // 19/12 chủ máy (ảnh «Lỗi nhóm»): chế độ điện thoại hiện «Nhóm (chưa có tên)» và «Người lạ» dấu «?» — hội thoại
+    // mã PC cũ (22–28/11) không ghép được sang mã điện thoại. Theo luật «chế độ ĐT chỉ dùng mã điện thoại»: mã PC
+    // CHƯA ghép mà đã im hơn 7 ngày thì không liệt kê (tin vẫn nằm nguyên trong kho, ghép được là hiện lại).
+    if is_mobile {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        rows.retain(|row| {
+            let tid = row["thread_id"].as_str().unwrap_or("");
+            if !is_pc_id(tid) {
+                return true;
+            }
+            let kind = if row["thread_type"].as_str() == Some("group") { IdKind::Group } else { IdKind::User };
+            let mapped = id_map_opt.as_ref().is_some_and(|m| m.to_mobile(kind, tid).is_some());
+            let last = row["last_ts"].as_f64().unwrap_or(0.0);
+            let last = if last > 1e11 { last / 1000.0 } else { last };
+            // chỉ ẩn khi CŨNG không có tên thật (đang mang tên giữ chỗ) — liên hệ cũ có tên vẫn giữ
+            let name = row["name"].as_str().unwrap_or("");
+            let placeholder = !crate::zalo::contacts::is_valid_display_name(name, tid)
+                || [
+                    crate::zalo::contacts::PLACEHOLDER_GROUP,
+                    crate::zalo::contacts::PLACEHOLDER_STRANGER,
+                    crate::zalo::contacts::PLACEHOLDER_OA,
+                    crate::zalo::contacts::PLACEHOLDER_USER,
+                    crate::zalo::contacts::UNNAMED_GROUP_NAME,
+                ]
+                .contains(&name);
+            mapped || !placeholder || now - last < 7.0 * 86400.0
+        });
+        unmapped_pc_group_tids.retain(|t| rows.iter().any(|r| r["thread_id"].as_str() == Some(t.as_str())));
     }
     if is_mobile {
         let sender_lookup_tids = unmapped_pc_group_tids;
@@ -1966,7 +2029,20 @@ async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:b
     let kind=match thread_type(&params){Ok(k)=>k,Err(e)=>return e};
     let count=match params.get("count").filter(|s|!s.is_empty()).map_or(Ok(50),|s|s.parse::<usize>()){Ok(n) if (1..=1000).contains(&n)=>n,_=>return error(StatusCode::BAD_REQUEST,"count_khong_hop_le")};
     let offset=match params.get("offset").map_or(Ok(0),|s|s.parse::<usize>()){Ok(n) if n<=1000000=>n,_=>return error(StatusCode::BAD_REQUEST,"offset_khong_hop_le")};
-    let after=if updates{Some(params.get("after").and_then(|s|s.parse::<f64>().ok()).filter(|n|n.is_finite()).unwrap_or(0.0))}else{None};
+    let after = if updates {
+        Some(
+            params
+                .get("after")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0_f64),
+        )
+    } else {
+        match parse_after_param(&params) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    };
     let mark_read=params.get("mark_read").map_or(if updates{true}else{offset==0},|s|s.as_str()!="0"&&s.as_str()!="false");
     let include_expired = include_expired_param(&params);
     let before_gmid_str = params
@@ -2028,34 +2104,46 @@ async fn mobile_history(app:&App,headers:&HeaderMap,id:String,uri:&Uri,updates:b
 
     let mut cloud_summary: Option<crate::mobile::MobileCloudSyncSummary> = None;
     if !updates && is_cloud_thread {
-        let store_q = ingress.store.clone();
-        let aliases_q = aliases.clone();
-        let before_q = before_gmid_str.clone();
-        let need_resolved_cmi = before_q.is_some() && before_cmi_num.is_none();
-        let need_oldest_cursor = sync && offset > 0_usize && before_gmid_num.is_none();
-        let (local_count, resolved_cmi, oldest_cursor) = tokio::task::spawn_blocking(move || {
-            let count_db = store_q.thread_message_count_many("user", &aliases_q).unwrap_or(0_u64);
-            let cmi = if need_resolved_cmi {
-                before_q
-                    .as_deref()
-                    .and_then(|g| store_q.client_msg_id_for_global_many("user", &aliases_q, g).ok().flatten())
-            } else {
-                None
-            };
-            let oldest = if need_oldest_cursor {
-                store_q.oldest_cloud_cursor_many("user", &aliases_q).ok().flatten()
-            } else {
-                None
-            };
-            (count_db, cmi, oldest)
-        })
-        .await
-        .unwrap_or((0_u64, None, None));
-
         let session_active = mobile
             .as_ref()
             .is_some_and(|m| m.session_snapshot().is_some_and(|s| !s.is_expired()));
-        let should_sync = sync || (offset == 0_usize && local_count == 0_u64 && before_gmid_num.is_none() && session_active);
+        let need_resolved_cmi = before_gmid_str.is_some() && before_cmi_num.is_none();
+        let need_oldest_cursor = sync && offset > 0_usize && before_gmid_num.is_none();
+        let need_local_check = should_check_local_count_for_sync(sync, offset, after.is_none())
+            && before_gmid_num.is_none()
+            && session_active;
+        let (local_count, resolved_cmi, oldest_cursor) =
+            if need_local_check || need_resolved_cmi || need_oldest_cursor {
+                let store_q = ingress.store.clone();
+                let aliases_q = aliases.clone();
+                let before_q = before_gmid_str.clone();
+                tokio::task::spawn_blocking(move || {
+                    let count_db = if need_local_check {
+                        store_q.thread_message_count_many("user", &aliases_q).unwrap_or(0_u64)
+                    } else {
+                        0_u64
+                    };
+                    let cmi = if need_resolved_cmi {
+                        before_q
+                            .as_deref()
+                            .and_then(|g| store_q.client_msg_id_for_global_many("user", &aliases_q, g).ok().flatten())
+                    } else {
+                        None
+                    };
+                    let oldest = if need_oldest_cursor {
+                        store_q.oldest_cloud_cursor_many("user", &aliases_q).ok().flatten()
+                    } else {
+                        None
+                    };
+                    (count_db, cmi, oldest)
+                })
+                .await
+                .unwrap_or((0_u64, None, None))
+            } else {
+                (0_u64, None, None)
+            };
+
+        let should_sync = sync || (need_local_check && local_count == 0_u64);
         if should_sync {
             let Some(mobile_rt) = mobile.as_ref() else {
                 if sync {
@@ -2408,5 +2496,14 @@ mod tests {
         let rows = parsed["groups"]["rows"].as_array().unwrap();
         assert_eq!(rows[0]["name"], crate::zalo::contacts::UNNAMED_GROUP_NAME);
         assert_ne!(rows[0]["name"], "Nguyễn Thử");
+    }
+
+    #[test]
+    fn should_check_local_count_only_when_after_absent_and_sync_depends_on_it() {
+        assert!(should_check_local_count_for_sync(false, 0_usize, true));
+        assert!(!should_check_local_count_for_sync(false, 0_usize, false));
+        assert!(!should_check_local_count_for_sync(false, 50_usize, true));
+        assert!(!should_check_local_count_for_sync(true, 0_usize, true));
+        assert!(!should_check_local_count_for_sync(true, 50_usize, false));
     }
 }

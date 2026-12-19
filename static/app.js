@@ -3667,7 +3667,7 @@ async function loadDevices() {
     $("dev-width").value = v.width || 1280;
     $("dev-height").value = v.height || 720;
     $("dev-fps").value = v.fps || 24;
-    $("dev-bitrate").value = v.bitrate_kbps || 900;
+    $("dev-bitrate").value = v.bitrate_kbps || 2500;
     $("dev-auto-video").checked = !!d.auto_video_on_request;
     $("dev-auto-delay").value = d.auto_video_delay || 0;
     $("devices-note").textContent = "";

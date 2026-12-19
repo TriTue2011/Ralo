@@ -12,6 +12,7 @@
     ai_than_qua_lon: "Trang vượt quá giới hạn dung lượng 5 MB.",
     ai_het_gio: "Tải trang quá thời gian chờ.",
     ai_chuyen_huong_bi_chan: "Chuyển hướng tới địa chỉ không hợp lệ hoặc nội bộ bị chặn.",
+    phai_chon_it_nhat_mot_nguon: "Phải bật ít nhất một nguồn (Kho dữ liệu KB hoặc Công cụ MCP).",
   };
 
   function formatErrorText(v) {
@@ -178,13 +179,20 @@
       ? r.mcp_server_ids
       : (r.mcp_server_id ? [r.mcp_server_id] : []);
     const chiNoiDung = Boolean(r.chi_noi_dung);
+    const rawDungCongCu = Boolean(r.dung_cong_cu);
+    const hasDungKb = hasOwn(r, "dung_kb") && r.dung_kb !== undefined && r.dung_kb !== null;
+    const rawDungKb = hasDungKb ? Boolean(r.dung_kb) : !rawDungCongCu;
+    const dungKb = chiNoiDung ? (rawDungKb || rawDungCongCu) : rawDungKb;
+    const dungCongCu = chiNoiDung ? false : rawDungCongCu;
     return {
       bat: isBat,
       ai_source_id: String(r.ai_source_id || "").trim(),
       che_do: cheDo,
       data_scope: normalizeScopeList(r.data_scope),
       chi_noi_dung: chiNoiDung,
-      dung_cong_cu: chiNoiDung ? false : Boolean(r.dung_cong_cu),
+      dung_kb: dungKb,
+      dung_cong_cu: dungCongCu,
+      dung_cong_cu_kb: r.dung_cong_cu_kb === undefined ? true : Boolean(r.dung_cong_cu_kb),
       mcp_server_ids: normalizeScopeList(mcpIdsRaw),
     };
   }
@@ -202,7 +210,9 @@
       che_do: base.che_do,
       data_scope: base.data_scope,
       chi_noi_dung: base.chi_noi_dung,
+      dung_kb: base.dung_kb,
       dung_cong_cu: base.dung_cong_cu,
+      dung_cong_cu_kb: base.dung_cong_cu_kb,
       mcp_server_ids: base.mcp_server_ids,
     };
   }
@@ -217,7 +227,9 @@
       che_do: norm.che_do,
       data_scope: norm.data_scope,
       chi_noi_dung: norm.chi_noi_dung,
+      dung_kb: norm.dung_kb,
       dung_cong_cu: norm.dung_cong_cu,
+      dung_cong_cu_kb: norm.dung_cong_cu_kb,
       mcp_server_ids: norm.mcp_server_ids,
     };
   }
@@ -412,6 +424,7 @@
 
     return {
       bat_tong: Boolean(src.bat_tong),
+      gui_cau_chua_du_thong_tin: src.gui_cau_chua_du_thong_tin !== false,
       cooldown_s: cooldown_s,
       min_confidence: min_confidence,
       max_tre_giay: max_tre_giay,
@@ -1358,8 +1371,11 @@
     loi_gui: { label: "Lỗi gửi", cls: "bad" },
   };
 
-  function formatLogOutcome(outcome) {
+  function formatLogOutcome(outcome, sentWaitingReply) {
     const key = String(outcome || "").trim();
+    if (key === "bo_qua_khong_du_du_lieu" && sentWaitingReply === true) {
+      return { label: "Đã gửi câu chờ (thiếu dữ liệu)", cls: "ok" };
+    }
     if (key && hasOwn(LOG_OUTCOME_MAP, key)) {
       const hit = LOG_OUTCOME_MAP[key];
       return { label: hit.label, cls: hit.cls };
@@ -1375,6 +1391,7 @@
     mcp_khong_co_cong_cu: "Máy chủ MCP không trả về công cụ khả dụng · mcp_khong_co_cong_cu",
     kiem_can_cu_khong_dat: "Câu trả lời có nội dung ngoài tài liệu gắn — đã hạ sang gợi ý · kiem_can_cu_khong_dat",
     kiem_can_cu_loi: "Không kiểm được căn cứ (AI lỗi hoặc JSON hỏng) — đã hạ sang gợi ý · kiem_can_cu_loi",
+    phai_chon_it_nhat_mot_nguon: "Phải bật ít nhất một nguồn (Kho dữ liệu KB hoặc Công cụ MCP) · phai_chon_it_nhat_mot_nguon",
   };
 
   function formatReasonLabel(reason) {
@@ -1754,6 +1771,16 @@
       " " + pad(d.getDate()) + "/" + pad(d.getMonth() + 1);
   }
 
+  function formatShortDate(ts) {
+    if (ts === null || ts === undefined || ts === "") return "";
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = new Date(n > 1e12 ? n : n * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (x) => (x < 10 ? "0" + x : String(x));
+    return pad(d.getDate()) + "/" + pad(d.getMonth() + 1) + "/" + d.getFullYear();
+  }
+
   function readFileAsText(file) {
     if (file && typeof file.text === "function") {
       return file.text();
@@ -1978,7 +2005,7 @@
 
     // Keep controls mounted when folding a row so unsaved values and rowRefs survive.
     const expandedRows = new Set();
-    function compactRow(root, key, title, subtitle, status, summary) {
+    function compactRow(root, key, title, subtitle, status, summary, watchEls) {
       if (key === "dryrun" || key === "logs") {
         const heading = root.querySelector("h3");
         if (heading) heading.remove();
@@ -2005,6 +2032,14 @@
         statusEl.textContent = status ? status() : "Chi tiết";
       }
       detail.addEventListener("change", refreshSummary);
+      if (Array.isArray(watchEls)) {
+        for (let i = 0; i < watchEls.length; i++) {
+          const el = watchEls[i];
+          if (el && typeof el.addEventListener === "function") {
+            el.addEventListener("change", refreshSummary);
+          }
+        }
+      }
       refreshSummary();
       root.classList.add("ai-src-row-card");
       root.classList.toggle("is-expanded", expandedRows.has(key));
@@ -2020,13 +2055,23 @@
           const src = sources.find((s) => s.id === id);
           let sourceName = "AI mặc định";
           if (id) sourceName = src ? (src.name || id) : "Thiếu nguồn: " + id;
-          const modeLabel = (ref.chiNoiDungCb && ref.chiNoiDungCb.checked)
-            ? "Chỉ nội dung gắn"
-            : (ref.sourceModeSel.value === "tools" ? "Công cụ MCP" : "Kho dữ liệu");
+          const useKb = Boolean(ref.dungKbCb && ref.dungKbCb.checked);
+          const useMcp = Boolean(ref.dungCongCuCb && ref.dungCongCuCb.checked);
+          let modeLabel = "Chưa chọn nguồn";
+          if (ref.chiNoiDungCb && ref.chiNoiDungCb.checked) {
+            modeLabel = "Chỉ nội dung gắn";
+          } else if (useKb && useMcp) {
+            modeLabel = "KB + Công cụ MCP";
+          } else if (useMcp) {
+            modeLabel = "Công cụ MCP";
+          } else if (useKb) {
+            modeLabel = "Kho dữ liệu";
+          }
           return sourceName
             + " · " + modeLabel
             + " · " + (ref.modeSel.value === "goi_y" ? "Gợi ý" : "Tự gửi");
-        });
+        },
+        [ref.batCb, ref.sourceSel, ref.modeSel, ref.chiNoiDungCb, ref.dungKbCb, ref.dungCongCuCb]);
     }
 
     const section1 = makeSection(ctx, "ai-ar-overview", "Công tắc tổng & an toàn",
@@ -2201,13 +2246,58 @@
       return sel;
     }
 
-    function buildSourceModeSelect(dungCongCu) {
-      const val = dungCongCu ? "tools" : "kb";
-      const sel = h("select", { "data-ar-field": "dung_cong_cu", "aria-label": "Chế độ nguồn" },
-        h("option", { value: "kb", selected: val === "kb" }, "Kho dữ liệu (KB nối đất)"),
-        h("option", { value: "tools", selected: val === "tools" }, "Chế độ: Dùng công cụ (MCP)"));
-      sel.value = val;
-      return sel;
+    function buildSourceModeCheckboxes(dungKb, dungCongCu) {
+      const kbCb = h("input", { type: "checkbox", "data-ar-field": "dung_kb" });
+      kbCb.checked = Boolean(dungKb);
+      const mcpCb = h("input", { type: "checkbox", "data-ar-field": "dung_cong_cu" });
+      mcpCb.checked = Boolean(dungCongCu);
+      const errEl = h("p", { class: "inote ai-ar-source-mode-err", role: "alert", hidden: true },
+        "Phải chọn ít nhất một nguồn (Kho dữ liệu KB hoặc Công cụ MCP).");
+      errEl.hidden = true;
+      const el = h("div", { class: "ai-ar-source-mode-wrap" },
+        h("div", { class: "ai-ar-source-mode-list" },
+          h("label", { class: "ai-ar-toggle-row" }, kbCb, h("span", {}, "Kho dữ liệu (KB nối đất)")),
+          h("label", { class: "ai-ar-toggle-row" }, mcpCb, h("span", {}, "Công cụ (MCP)"))),
+        errEl);
+      return { el: el, kbCb: kbCb, mcpCb: mcpCb, errEl: errEl };
+    }
+
+    function wireSourceModeControls(sourceModeUi, sourceModeField, strictUi, scopeWrap, mcpWrap, mcpUi) {
+      function syncModeVisibility() {
+        const strictOnly = Boolean(strictUi.cb.checked);
+        if (strictOnly) {
+          sourceModeUi.kbCb.checked = true;
+          sourceModeUi.mcpCb.checked = false;
+          sourceModeUi.errEl.hidden = true;
+        }
+        sourceModeUi.kbCb.disabled = strictOnly;
+        sourceModeUi.mcpCb.disabled = strictOnly;
+        sourceModeField.classList.toggle("is-disabled", strictOnly);
+        mcpWrap.classList.toggle("is-disabled", strictOnly);
+        for (let i = 0; i < mcpUi.checkboxes.length; i++) {
+          mcpUi.checkboxes[i].disabled = strictOnly;
+        }
+        const useKb = strictOnly || Boolean(sourceModeUi.kbCb.checked);
+        const useTools = !strictOnly && Boolean(sourceModeUi.mcpCb.checked);
+        scopeWrap.hidden = !useKb;
+        mcpWrap.hidden = strictOnly || !useTools;
+      }
+
+      function handleSourceToggle(changedCb) {
+        if (!strictUi.cb.checked && !sourceModeUi.kbCb.checked && !sourceModeUi.mcpCb.checked) {
+          changedCb.checked = true;
+          sourceModeUi.errEl.hidden = false;
+          if (ctx.toast) ctx.toast("Phải bật ít nhất một nguồn (Kho dữ liệu KB hoặc Công cụ MCP).", 3500);
+        } else {
+          sourceModeUi.errEl.hidden = true;
+        }
+        syncModeVisibility();
+      }
+
+      syncModeVisibility();
+      sourceModeUi.kbCb.addEventListener("change", () => handleSourceToggle(sourceModeUi.kbCb));
+      sourceModeUi.mcpCb.addEventListener("change", () => handleSourceToggle(sourceModeUi.mcpCb));
+      strictUi.cb.addEventListener("change", syncModeVisibility);
     }
 
     function buildStrictContentToggle(chiNoiDung) {
@@ -2290,13 +2380,17 @@
         }
       }
       const chiNoiDung = Boolean(ref.chiNoiDungCb && ref.chiNoiDungCb.checked);
+      const rawKb = Boolean(ref.dungKbCb && ref.dungKbCb.checked);
+      const rawMcp = Boolean(ref.dungCongCuCb && ref.dungCongCuCb.checked);
       const base = {
         bat: Boolean(ref.batCb.checked),
         ai_source_id: String(ref.sourceSel.value || "").trim(),
         che_do: ref.modeSel.value === "goi_y" ? "goi_y" : "tu_gui",
         data_scope: normalizeScopeList(dataScope),
         chi_noi_dung: chiNoiDung,
-        dung_cong_cu: chiNoiDung ? false : Boolean(ref.sourceModeSel && ref.sourceModeSel.value === "tools"),
+        dung_kb: chiNoiDung ? (rawKb || rawMcp) : rawKb,
+        dung_cong_cu: chiNoiDung ? false : rawMcp,
+        dung_cong_cu_kb: ref.dung_cong_cu_kb === undefined ? true : Boolean(ref.dung_cong_cu_kb),
         mcp_server_ids: normalizeScopeList(mcpServerIds),
       };
       if (!isSpecific) return base;
@@ -2325,10 +2419,10 @@
       const sourceSel = buildSourceSelect(rule.ai_source_id);
       const missingSrcWarn = attachSourceWarning(sourceSel);
       const modeSel = buildModeSelect(rule.che_do);
-      const sourceModeSel = buildSourceModeSelect(rule.dung_cong_cu);
-      const sourceModeField = h("div", { class: "field ai-ar-source-mode-field" },
-        h("label", {}, "Chế độ nguồn"),
-        sourceModeSel);
+      const sourceModeUi = buildSourceModeCheckboxes(rule.dung_kb, rule.dung_cong_cu);
+      const sourceModeField = h("div", { class: "field ai-ar-source-mode-field", role: "group", "aria-label": "Chế độ nguồn" },
+        h("span", { class: "ai-ar-sub-label" }, "Chế độ nguồn"),
+        sourceModeUi.el);
       const strictUi = buildStrictContentToggle(rule.chi_noi_dung);
       const scopeUi = buildScopeCheckboxes(groupKind, rule.data_scope);
       const mcpUi = buildMcpCheckboxes(rule.mcp_server_ids || []);
@@ -2340,31 +2434,16 @@
         h("span", { class: "ai-ar-sub-label" }, "Máy chủ MCP được phép dùng:"),
         mcpUi.el);
 
-      function syncModeVisibility() {
-        const strictOnly = Boolean(strictUi.cb.checked);
-        if (strictOnly) {
-          sourceModeSel.value = "kb";
-        }
-        sourceModeSel.disabled = strictOnly;
-        sourceModeField.classList.toggle("is-disabled", strictOnly);
-        mcpWrap.classList.toggle("is-disabled", strictOnly);
-        for (let i = 0; i < mcpUi.checkboxes.length; i++) {
-          mcpUi.checkboxes[i].disabled = strictOnly;
-        }
-        const useTools = !strictOnly && sourceModeSel.value === "tools";
-        scopeWrap.hidden = useTools;
-        mcpWrap.hidden = strictOnly || !useTools;
-      }
-      syncModeVisibility();
-      sourceModeSel.addEventListener("change", syncModeVisibility);
-      strictUi.cb.addEventListener("change", syncModeVisibility);
+      wireSourceModeControls(sourceModeUi, sourceModeField, strictUi, scopeWrap, mcpWrap, mcpUi);
 
       rowRefs[groupKind] = {
         batCb: batCb,
         sourceSel: sourceSel,
         modeSel: modeSel,
-        sourceModeSel: sourceModeSel,
+        dungKbCb: sourceModeUi.kbCb,
+        dungCongCuCb: sourceModeUi.mcpCb,
         chiNoiDungCb: strictUi.cb,
+        dung_cong_cu_kb: rule.dung_cong_cu_kb === undefined ? true : Boolean(rule.dung_cong_cu_kb),
         scopeCheckboxes: scopeUi.checkboxes,
         mcpCheckboxes: mcpUi.checkboxes,
       };
@@ -2685,10 +2764,10 @@
       const sourceSel = buildSourceSelect(item.ai_source_id);
       const missingSrcWarn = attachSourceWarning(sourceSel);
       const modeSel = buildModeSelect(item.che_do);
-      const sourceModeSel = buildSourceModeSelect(item.dung_cong_cu);
-      const sourceModeField = h("div", { class: "field ai-ar-source-mode-field" },
-        h("label", {}, "Chế độ nguồn"),
-        sourceModeSel);
+      const sourceModeUi = buildSourceModeCheckboxes(item.dung_kb, item.dung_cong_cu);
+      const sourceModeField = h("div", { class: "field ai-ar-source-mode-field", role: "group", "aria-label": "Chế độ nguồn" },
+        h("span", { class: "ai-ar-sub-label" }, "Chế độ nguồn"),
+        sourceModeUi.el);
       const strictUi = buildStrictContentToggle(item.chi_noi_dung);
       const scopeUi = buildScopeCheckboxes(groupKind, item.data_scope);
       const mcpUi = buildMcpCheckboxes(item.mcp_server_ids || []);
@@ -2700,24 +2779,7 @@
         h("span", { class: "ai-ar-sub-label" }, "Máy chủ MCP được phép dùng:"),
         mcpUi.el);
 
-      function syncModeVisibility() {
-        const strictOnly = Boolean(strictUi.cb.checked);
-        if (strictOnly) {
-          sourceModeSel.value = "kb";
-        }
-        sourceModeSel.disabled = strictOnly;
-        sourceModeField.classList.toggle("is-disabled", strictOnly);
-        mcpWrap.classList.toggle("is-disabled", strictOnly);
-        for (let i = 0; i < mcpUi.checkboxes.length; i++) {
-          mcpUi.checkboxes[i].disabled = strictOnly;
-        }
-        const useTools = !strictOnly && sourceModeSel.value === "tools";
-        scopeWrap.hidden = useTools;
-        mcpWrap.hidden = strictOnly || !useTools;
-      }
-      syncModeVisibility();
-      sourceModeSel.addEventListener("change", syncModeVisibility);
-      strictUi.cb.addEventListener("change", syncModeVisibility);
+      wireSourceModeControls(sourceModeUi, sourceModeField, strictUi, scopeWrap, mcpWrap, mcpUi);
 
       const changeBtn = h("button", {
         type: "button",
@@ -2760,8 +2822,10 @@
         batCb: batCb,
         sourceSel: sourceSel,
         modeSel: modeSel,
-        sourceModeSel: sourceModeSel,
+        dungKbCb: sourceModeUi.kbCb,
+        dungCongCuCb: sourceModeUi.mcpCb,
         chiNoiDungCb: strictUi.cb,
+        dung_cong_cu_kb: item.dung_cong_cu_kb === undefined ? true : Boolean(item.dung_cong_cu_kb),
         scopeCheckboxes: scopeUi.checkboxes,
         mcpCheckboxes: mcpUi.checkboxes,
       };
@@ -2928,6 +2992,7 @@
 
       return {
         bat_tong: Boolean(masterToggle.checked),
+        gui_cau_chua_du_thong_tin: state.config.gui_cau_chua_du_thong_tin,
         cooldown_s: cooldownVal,
         min_confidence: minConfVal,
         mcp_servers: mcpServers,
@@ -3334,6 +3399,14 @@
 
     saveCfgBtn.addEventListener("click", async () => {
       const payload = buildConfigPayload();
+      const allRules = [payload.nguoi_la, payload.danh_ba].concat(payload.nguoi_cu_the || [], payload.nhom || []);
+      for (let i = 0; i < allRules.length; i++) {
+        const r = allRules[i];
+        if (r && !r.dung_kb && !r.dung_cong_cu) {
+          if (ctx.toast) ctx.toast("Lưu cấu hình thất bại: " + formatErrorText("phai_chon_it_nhat_mot_nguon"), 4500);
+          return;
+        }
+      }
 
       saveCfgBtn.disabled = true;
       try {
@@ -3494,6 +3567,8 @@
       return onlinePollActive && targetEl._aiKbOnlinePollStop === stopOnlinePoll && (!onlinePollWasConnected || targetEl.isConnected);
     }
 
+    const ONLINE_POLL_MAX = 400;   // 40 lượt × 3 s + 360 lượt × 10 s ≈ 62 phút
+
     function hasAnySyncingOnline() {
       for (let i = 0; i < state.categories.length; i++) {
         const c = state.categories[i];
@@ -3506,7 +3581,7 @@
 
     function scheduleOnlinePoll() {
       if (onlinePollTimer !== null) return;
-      if (onlinePollIterations >= 120) {
+      if (onlinePollIterations >= ONLINE_POLL_MAX) {
         stopOnlinePoll();
         return;
       }
@@ -3525,20 +3600,21 @@
             stopOnlinePoll();
             return;
           }
-          renderKbList();
-          if (hasAnySyncingOnline() && onlinePollIterations < 120) {
+          // 18/12: dựng lại cả danh sách mỗi 3 giây làm MẤT form «Cấu hình nguồn» đang mở (gõ dở, bấm Lưu không ăn) ⇒ khi form đang mở thì chỉ làm mới dữ liệu, hoãn vẽ lại.
+          if (!targetEl.querySelector(".ai-kb-source-edit:not([hidden])")) renderKbList();
+          if (hasAnySyncingOnline() && onlinePollIterations < ONLINE_POLL_MAX) {
             scheduleOnlinePoll();
           } else {
             stopOnlinePoll();
           }
         } catch (_err) {
-          if (isPollTargetAlive() && onlinePollIterations < 120) {
+          if (isPollTargetAlive() && onlinePollIterations < ONLINE_POLL_MAX) {
             scheduleOnlinePoll();
           } else {
             stopOnlinePoll();
           }
         }
-      }, 3000);
+      }, onlinePollIterations < 40 ? 3000 : 10000);   // 18/12: đồng bộ ~700 trang lâu hơn 6 phút ⇒ trước đây vòng hỏi dừng ở 120 lượt, màn hình kẹt «Đang đồng bộ…» số trang cũ
     }
 
     function buildSourceSummaryNode(cat, sourceType) {
@@ -3592,10 +3668,16 @@
             h("p", { class: "inote" }, "Lỗi gần đây (" + errSlice.length + "):"),
             errSlice.map((err) => {
               const eObj = (err && typeof err === "object") ? err : { message: String(err || "") };
-              const errMsg = formatErrorText(eObj.message || eObj.error || eObj.code || "");
+              const baseMsg = formatErrorText(eObj.message || eObj.error || eObj.code || "") || "Lỗi không rõ";
+              const attempts = Number(eObj.attempts || 0);
+              const keptDate = formatShortDate(eObj.kept_old_at);
+              const details = [];
+              if (Number.isFinite(attempts) && attempts > 1) details.push("đã thử " + Math.round(attempts) + " lần");
+              if (keptDate) details.push("giữ bản cũ ngày " + keptDate);
+              const fullMsg = details.length > 0 ? (baseMsg + " (" + details.join(", ") + ")") : baseMsg;
               return h("div", { class: "ai-kb-online-error-row" },
                 eObj.url ? h("span", { class: "ai-kb-online-error-url" }, String(eObj.url)) : null,
-                h("span", { class: "ai-kb-online-error-msg" }, errMsg || "Lỗi không rõ"));
+                h("span", { class: "ai-kb-online-error-msg" }, fullMsg));
             }));
         }
 
@@ -4137,13 +4219,31 @@
             h("div", {}, typeof sn === "string" ? sn : String((sn && (sn.text || sn.content)) || ""))))
         : [h("p", { class: "inote" }, "Không tìm thấy đoạn trích khớp.")];
 
-      const reasonCode = res.reason || (res.retrieval && res.retrieval.reason) || "";
+      const reasonCode = res.reason || (!res.dung_cong_cu && res.retrieval && res.retrieval.reason) || "";
       const isToolsMode = Boolean(res.dung_cong_cu);
+      const isKbMode = (hasOwn(res, "dung_kb") && res.dung_kb !== undefined && res.dung_kb !== null)
+        ? Boolean(res.dung_kb)
+        : !isToolsMode;
+      const isDualMode = isKbMode && isToolsMode;
       const toolsUsed = Array.isArray(res.tools_used) ? res.tools_used.filter(Boolean) : [];
       const summaryBadges = [
         h("span", { class: "pill " + (isMatched ? "ok" : "muted") }, isMatched ? "Khớp quy tắc" : "Không khớp quy tắc"),
       ];
-      if (isToolsMode) {
+      if (isDualMode) {
+        summaryBadges.push(h("span", { class: "pill ok" }, "Chế độ: KB + Công cụ (MCP)"));
+        if (!isGrounded) {
+          summaryBadges.push(h("span", { class: "pill warn" }, "KB thiếu → dùng MCP"));
+        } else {
+          summaryBadges.push(
+            h("span", { class: "pill ok" }, "ĐẠT nối đất"),
+            h("span", { class: "pill" }, "Độ tin cậy: " + confText),
+            h("span", { class: "pill" }, "Phạm trù: " + catLabel)
+          );
+        }
+        if (res.tool_rounds != null) {
+          summaryBadges.push(h("span", { class: "pill" }, "Số vòng công cụ: " + String(res.tool_rounds)));
+        }
+      } else if (isToolsMode) {
         summaryBadges.push(h("span", { class: "pill ok" }, "Chế độ: Công cụ (MCP)"));
         if (res.tool_rounds != null) {
           summaryBadges.push(h("span", { class: "pill" }, "Số vòng công cụ: " + String(res.tool_rounds)));
@@ -4170,7 +4270,7 @@
         reasonCode ? h("p", { class: "inote" }, "Lý do: " + formatReasonLabel(reasonCode)) : null,
         groundingCheck.warnings,
         res.reply_preview ? h("div", { class: "ai-ar-reply-preview" }, h("strong", {}, "Xem trước trả lời: "), res.reply_preview) : null,
-        !isToolsMode ? h("div", { class: "ai-ar-snippets" }, snippetNodes) : null);
+        (!isToolsMode || isDualMode) ? h("div", { class: "ai-ar-snippets" }, snippetNodes) : null);
     });
 
     const section4 = makeSection(ctx, "ai-ar-dryrun", "Kiểm thử nhanh nối đất",
@@ -4202,35 +4302,48 @@
         return;
       }
       const rows = state.logs.map((entry) => {
-        const outInfo = formatLogOutcome(entry.outcome || entry.status);
+        const outInfo = formatLogOutcome(entry.outcome || entry.status, entry.da_gui_cau_cho);
         const targetText = entry.target_label || entry.thread_name || entry.sender_name || entry.thread_id || entry.sender_id || "—";
         const rawAiId = entry.ai_source_id || entry.source_id || "";
         const aiText = entry.ai_source_name || (rawAiId && sourceNameById[rawAiId]) || rawAiId || "mặc định";
         const catText = entry.routed_category_label || entry.category_label || entry.routed_category_id || entry.category_id || "—";
         const grounded = Boolean(entry.grounded);
         const isToolsEntry = Boolean(entry.dung_cong_cu);
+        const isKbEntry = (hasOwn(entry, "dung_kb") && entry.dung_kb !== undefined && entry.dung_kb !== null)
+          ? Boolean(entry.dung_kb)
+          : !isToolsEntry;
+        const isDualEntry = isKbEntry && isToolsEntry;
         const toolsUsed = Array.isArray(entry.tools_used) ? entry.tools_used.filter(Boolean) : [];
         const msgText = entry.incoming_preview || entry.message || entry.text || "";
         const replyText = entry.reply_text || entry.reply || entry.draft || "";
         const reasonText = entry.reason ? formatReasonLabel(entry.reason) : "";
         const groundingCheck = buildGroundingCheckNodes(entry.kiem_can_cu);
 
+        let modeBadge = null;
+        let modeMeta = null;
+        if (isDualEntry) {
+          modeBadge = h("span", { class: "pill ok" }, "KB + Công cụ MCP");
+          modeMeta = h("span", {}, "Chế độ: KB + Công cụ MCP");
+        } else if (isToolsEntry) {
+          modeBadge = h("span", { class: "pill ok" }, "Công cụ MCP");
+          modeMeta = h("span", {}, "Chế độ: Công cụ MCP");
+        } else {
+          modeBadge = h("span", { class: "pill " + (grounded ? "ok" : "bad") }, grounded ? "Nối đất ĐẠT" : "Nối đất CHƯA ĐẠT");
+          modeMeta = h("span", {}, "Phạm trù: " + catText);
+        }
+
         return h("div", { class: "ai-log-item" },
           h("div", { class: "ai-log-top" },
             h("strong", {}, targetText),
             h("div", { class: "ai-log-badges" },
-              isToolsEntry
-                ? h("span", { class: "pill ok" }, "Công cụ MCP")
-                : h("span", { class: "pill " + (grounded ? "ok" : "bad") }, grounded ? "Nối đất ĐẠT" : "Nối đất CHƯA ĐẠT"),
+              modeBadge,
               entry.chi_noi_dung ? h("span", { class: "pill" }, "Chỉ nội dung gắn") : null,
               groundingCheck.badge,
               h("span", { class: "pill " + outInfo.cls }, outInfo.label))),
           h("div", { class: "ai-log-meta" },
             h("span", {}, formatLogTime(entry.at || entry.timestamp || entry.created_at)),
             h("span", {}, "AI: " + aiText),
-            isToolsEntry
-              ? h("span", {}, "Chế độ: Công cụ MCP")
-              : h("span", {}, "Phạm trù: " + catText)),
+            modeMeta),
           toolsUsed.length > 0 ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Công cụ đã dùng: "), toolsUsed.join(", ")) : null,
           reasonText ? h("div", { class: "ai-log-text" }, h("span", { class: "inote" }, "Lý do: "), reasonText) : null,
           groundingCheck.warnings,

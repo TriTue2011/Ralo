@@ -118,6 +118,10 @@ async fn spawn_msg_fake_socket(
                 .expect("unexpected extra socket command");
             let (resp_msg_type, resp_ret, body_bytes) = match reply {
                 FakeSocketReply::Json(val) => (3_i8, 0_i32, serde_json::to_vec(&val).unwrap()),
+                FakeSocketReply::DelayedJson(delay, val) => {
+                    tokio::time::sleep(delay).await;
+                    (3_i8, 0_i32, serde_json::to_vec(&val).unwrap())
+                }
                 FakeSocketReply::RawAck {
                     ret_code,
                     msg_type,
@@ -334,17 +338,43 @@ fn quote_and_forward_builders_encode_tlv_and_decrypt_1to1() {
     assert_eq!(String::from_utf8(plain).unwrap(), "Tra loi anh");
     assert_eq!(pos + ct_len, dm_quote.len());
 
-    // Group quote with Tag 11 mentions + Tag 8 TTL
+    // Group quote with Tag 11 mentions -> Tag 2 quote -> Tag 8 TTL
     let mentions = vec![json!({"uid": 42, "pos": 0, "len": 3, "type": 0})];
     let grp_quote =
         build_quote_group_body("@An ok", &quote, wire_mt, &mentions, 60_000).unwrap();
     pos = 0;
     assert_eq!(read_i16_le(&grp_quote, &mut pos), 1);
-    assert_eq!(grp_quote[pos], 3); // Tag 2, Tag 11, Tag 8
+    assert_eq!(grp_quote[pos], 3); // Tag 11, Tag 2, Tag 8
     pos += 1;
+    // Tag 11 (mentions)
+    assert_eq!(grp_quote[pos], 11);
+    pos += 1;
+    assert_eq!(read_u16_le(&grp_quote, &mut pos), 1);
+    assert_eq!(grp_quote[pos] as i8, 0);
+    pos += 1;
+    assert_eq!(read_i16_le(&grp_quote, &mut pos), 0);
+    assert_eq!(read_i16_le(&grp_quote, &mut pos), 3);
+    assert_eq!(read_i32_le(&grp_quote, &mut pos), 42);
+    // Tag 2 (quote)
     assert_eq!(grp_quote[pos], 2);
-    // Verify plaintext suffix
-    assert!(grp_quote.ends_with(b"@An ok"));
+    pos += 1;
+    assert_eq!(read_i32_le(&grp_quote, &mut pos), 42);
+    assert_eq!(read_i64_le(&grp_quote, &mut pos), 1001);
+    assert_eq!(read_i64_le(&grp_quote, &mut pos), 2002);
+    assert_eq!(read_i64_le(&grp_quote, &mut pos), 1_700_000_000_000);
+    assert_eq!(read_i16_le(&grp_quote, &mut pos), 32);
+    assert_eq!(read_str_u16(&grp_quote, &mut pos), "");
+    assert_eq!(
+        read_str_u16(&grp_quote, &mut pos),
+        r#"{"href":"https://cdn.example/1.jpg"}"#
+    );
+    assert_eq!(read_i64_le(&grp_quote, &mut pos), 5000);
+    // Tag 8 (reply TTL)
+    assert_eq!(grp_quote[pos], 8);
+    pos += 1;
+    assert_eq!(read_i64_le(&grp_quote, &mut pos), 60_000);
+    // Plaintext suffix
+    assert_eq!(&grp_quote[pos..], b"@An ok");
 
     // Forward 1-1 & group
     let fwd_ref = r#"{"id":"abc","ts":999,"logSrcType":5,"fwLvl":1}"#;
@@ -542,7 +572,129 @@ async fn e2e_mfetch_group_history_offline_jump_path_multi() {
     )
     .await;
     assert_eq!(c, 200, "{b}");
-    assert_eq!(http_calls.lock().unwrap().last().unwrap().path, "/api/preload");
+    {
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/preload");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["loadType"], 0);
+        assert_eq!(
+            inner["group"],
+            json!([{"gid": 9002, "glbMsgId": 0, "tsJoinGroup": 0}])
+        );
+        assert!(inner.get("gIds").is_none());
+    }
+
+    // 2c. get_conv_offline_messages (preload: true with group_id -> /api/preload)
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conv_offline_messages",
+        &cookie,
+        r#"{"preload":true,"group_id":"9006","count":15}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    {
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/preload");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inner,
+            json!({"loadType": 0, "group": [{"gid": 9006, "glbMsgId": 0, "tsJoinGroup": 0}]})
+        );
+    }
+
+    // 2d. get_conv_offline_messages (preload: true with preload-schema queueInfo -> /api/preload)
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conv_offline_messages",
+        &cookie,
+        r#"{"preload":true,"queueInfo":{"loadType":0,"group":[{"gid":9007,"glbMsgId":12,"tsJoinGroup":34}]}}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    {
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/preload");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["loadType"], 0);
+        assert_eq!(inner["group"][0]["glbMsgId"], 12);
+        assert_eq!(inner["group"][0]["tsJoinGroup"], 34);
+    }
+
+    // 2e. get_conv_offline_messages (preload: true with JSON-string queueInfo, object data, JSON-string data -> same preload payload for group 9002)
+    let gids_9002_str = json!({"gIds": [{"gId": "9002"}]}).to_string();
+    for payload_body in [
+        json!({"preload": true, "queueInfo": &gids_9002_str}).to_string(),
+        json!({"preload": true, "data": {"gIds": [{"gId": "9002"}]}}).to_string(),
+        json!({"preload": true, "data": &gids_9002_str}).to_string(),
+    ] {
+        let (c, _, b) = send(
+            &app,
+            "POST",
+            "/api/svc/get_conv_offline_messages",
+            &cookie,
+            payload_body.clone(),
+        )
+        .await;
+        assert_eq!(c, 200, "{b}");
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/preload");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inner,
+            json!({"loadType": 0, "group": [{"gid": 9002, "glbMsgId": 0, "tsJoinGroup": 0}]})
+        );
+        assert!(inner.get("gIds").is_none());
+    }
+
+    // 2f. get_conv_offline_messages (preload-schema JSON-string data preserved; preload=false JSON-string queueInfo keeps gIds)
+    let preload_data_str = json!({"loadType": 0, "group": [{"gid": 9007, "glbMsgId": 12, "tsJoinGroup": 34}]}).to_string();
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conv_offline_messages",
+        &cookie,
+        json!({"preload": true, "data": preload_data_str}).to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    {
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/preload");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["loadType"], 0);
+        assert_eq!(inner["group"][0]["gid"], 9007);
+        assert_eq!(inner["group"][0]["glbMsgId"], 12);
+        assert_eq!(inner["group"][0]["tsJoinGroup"], 34);
+    }
+
+    let mfetch_qi_str = json!({"gIds": [{"gId": "9002", "fGmi": 1, "fCmi": 2, "tGmi": 3, "tCmi": 4, "load": 15}]}).to_string();
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conv_offline_messages",
+        &cookie,
+        json!({"preload": false, "queueInfo": mfetch_qi_str}).to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    {
+        let calls = http_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.path, "/api/cm/mfetch");
+        let inner: Value = serde_json::from_str(last.decrypted_post["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inner["gIds"][0],
+            json!({"gId": "9002", "fGmi": 1, "fCmi": 2, "tGmi": 3, "tCmi": 4, "load": 15})
+        );
+    }
 
     // 3. get_group_cloud_message_jump (centered around global_msg_id)
     let (c, _, b) = send(
@@ -610,6 +762,8 @@ async fn e2e_mfetch_group_history_offline_jump_path_multi() {
     for (act, body) in [
         ("get_group_chat_history", "{}"),
         ("get_conv_offline_messages", "{}"),
+        ("get_conv_offline_messages", r#"{"preload":true,"data":{"gIds":"invalid"}}"#),
+        ("get_conv_offline_messages", r#"{"preload":true,"queueInfo":{"gIds":[]}}"#),
         ("get_group_cloud_message_jump", r#"{"groupId":"9001"}"#),
         ("get_group_cloud_message_path", r#"{"groupId":"9001"}"#),
         ("get_multi_group_cloud_messages", r#"{"groupIds":[]}"#),
@@ -1690,6 +1844,677 @@ async fn ttl_may_chu_dt_nhom_quote_va_forward_ap_han_nhom() {
     let (grp889_hist, _) = store.history("group", "889", 20, 0, None).unwrap();
     assert_eq!(grp889_hist.len(), 1);
     assert!(grp889_hist[0]["ttl"].is_null());
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn mobile_msg_quote_separates_reply_ttl_from_qmsg_ttl_and_orders_tag11_before_tag2() {
+    let root = Fixture::new();
+    let (port, fake_sock) = spawn_msg_fake_socket(
+        100,
+        vec![
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+            FakeSocketReply::RawAck { ret_code: 0, msg_type: 4, body: vec![] },
+        ],
+    )
+    .await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    // 1. Group quote with mentions + ttl=30000 (no qmsg_ttl, no tu_xoa_sau)
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "group",
+            "thread_id": "888",
+            "msg_id": "666",
+            "qmsg_cli_id": "665",
+            "qmsg_owner": "303",
+            "qmsg_ts": 1_700_000_000_100_i64,
+            "qmsg_msg_type": "webchat",
+            "qmsg": "tin goc",
+            "text": "@An tra loi",
+            "mentions": [{"uid": "303", "name": "An"}],
+            "ttl": 30_000
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+
+    // 2. Group quote with explicit qmsg_ttl=5000 + ttl=30000
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "group",
+            "thread_id": "888",
+            "msg_id": "667",
+            "qmsg_cli_id": "664",
+            "qmsg_owner": "303",
+            "qmsg_ts": 1_700_000_000_200_i64,
+            "qmsg_msg_type": "webchat",
+            "qmsg": "tin goc 2",
+            "text": "tra loi co qmsg_ttl",
+            "qmsg_ttl": 5_000,
+            "ttl": 30_000
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+
+    // 3. 1-1 quote with only ttl=30000 (no qmsg_ttl, no tu_xoa_sau)
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "user",
+            "thread_id": "202",
+            "msg_id": "555",
+            "qmsg_cli_id": "554",
+            "qmsg_owner": "202",
+            "qmsg_ts": 1_700_000_000_300_i64,
+            "qmsg_msg_type": "webchat",
+            "qmsg": "tin goc 1-1",
+            "text": "tra loi 1-1 chi ttl",
+            "ttl": 30_000
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+
+    // 4. 1-1 quote with ttl=5000 + tu_xoa_sau="90s" (legacy compatibility)
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/quote_message",
+        &cookie,
+        json!({
+            "type": "user",
+            "thread_id": "202",
+            "msg_id": "556",
+            "qmsg_cli_id": "553",
+            "qmsg_owner": "202",
+            "qmsg_ts": 1_700_000_000_400_i64,
+            "qmsg_msg_type": "webchat",
+            "qmsg": "tin goc cu",
+            "text": "tra loi 1-1 tu_xoa_sau",
+            "ttl": 5_000,
+            "tu_xoa_sau": "90s"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+
+    {
+        let calls = fake_sock.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+
+        // Call 0: Group quote Tag 11 -> Tag 2 (qmsg_ttl=0) -> Tag 8 (30_000)
+        let b0 = &calls[0].body;
+        let mut pos = 0;
+        assert_eq!(read_i16_le(b0, &mut pos), 1);
+        assert_eq!(b0[pos], 3);
+        pos += 1;
+        assert_eq!(b0[pos], 11);
+        pos += 1;
+        assert_eq!(read_u16_le(b0, &mut pos), 1);
+        assert_eq!(b0[pos] as i8, 0);
+        pos += 1;
+        assert_eq!(read_i16_le(b0, &mut pos), 0);
+        assert_eq!(read_i16_le(b0, &mut pos), 3);
+        assert_eq!(read_i32_le(b0, &mut pos), 303);
+        assert_eq!(b0[pos], 2);
+        pos += 1;
+        assert_eq!(read_i32_le(b0, &mut pos), 303);
+        assert_eq!(read_i64_le(b0, &mut pos), 665);
+        assert_eq!(read_i64_le(b0, &mut pos), 666);
+        assert_eq!(read_i64_le(b0, &mut pos), 1_700_000_000_100);
+        assert_eq!(read_i16_le(b0, &mut pos), 1);
+        assert_eq!(read_str_u16(b0, &mut pos), "tin goc");
+        assert_eq!(read_str_u16(b0, &mut pos), "");
+        assert_eq!(read_i64_le(b0, &mut pos), 0);
+        assert_eq!(b0[pos], 8);
+        pos += 1;
+        assert_eq!(read_i64_le(b0, &mut pos), 30_000);
+        assert_eq!(&b0[pos..], b"@An tra loi");
+
+        // Call 1: Group quote Tag 2 (qmsg_ttl=5_000) -> Tag 8 (30_000)
+        let b1 = &calls[1].body;
+        pos = 0;
+        assert_eq!(read_i16_le(b1, &mut pos), 1);
+        assert_eq!(b1[pos], 2);
+        pos += 1;
+        assert_eq!(b1[pos], 2);
+        pos += 1;
+        assert_eq!(read_i32_le(b1, &mut pos), 303);
+        assert_eq!(read_i64_le(b1, &mut pos), 664);
+        assert_eq!(read_i64_le(b1, &mut pos), 667);
+        assert_eq!(read_i64_le(b1, &mut pos), 1_700_000_000_200);
+        assert_eq!(read_i16_le(b1, &mut pos), 1);
+        assert_eq!(read_str_u16(b1, &mut pos), "tin goc 2");
+        assert_eq!(read_str_u16(b1, &mut pos), "");
+        assert_eq!(read_i64_le(b1, &mut pos), 5_000);
+        assert_eq!(b1[pos], 8);
+        pos += 1;
+        assert_eq!(read_i64_le(b1, &mut pos), 30_000);
+        assert_eq!(&b1[pos..], b"tra loi co qmsg_ttl");
+
+        // Call 2: 1-1 quote Tag 7 -> Tag 5 -> Tag 2 (qmsg_ttl=0) -> Tag 8 (30_000) -> Tag 1
+        let b2 = &calls[2].body;
+        pos = 0;
+        assert_eq!(read_i16_le(b2, &mut pos), 41);
+        assert_eq!(b2[pos], 4);
+        pos += 1;
+        assert_eq!(b2[pos], 7);
+        pos += 1 + 1 + 8 + 4;
+        let _ext2 = read_str_i32(b2, &mut pos);
+        assert_eq!(b2[pos], 5);
+        pos += 1;
+        assert_eq!(read_i32_le(b2, &mut pos), 3);
+        let _ref2 = read_str_i32(b2, &mut pos);
+        assert_eq!(b2[pos], 2);
+        pos += 1;
+        assert_eq!(read_i32_le(b2, &mut pos), 202);
+        assert_eq!(read_i64_le(b2, &mut pos), 554);
+        assert_eq!(read_i64_le(b2, &mut pos), 555);
+        assert_eq!(read_i64_le(b2, &mut pos), 1_700_000_000_300);
+        assert_eq!(read_i16_le(b2, &mut pos), 1);
+        assert_eq!(read_str_u16(b2, &mut pos), "tin goc 1-1");
+        assert_eq!(read_str_u16(b2, &mut pos), "");
+        assert_eq!(read_i64_le(b2, &mut pos), 0);
+        assert_eq!(b2[pos], 8);
+        pos += 1;
+        assert_eq!(read_i64_le(b2, &mut pos), 30_000);
+        assert_eq!(b2[pos], 1);
+        pos += 1;
+        let iv2: &[u8; 16] = b2[pos..pos + 16].try_into().unwrap();
+        pos += 16;
+        let ct_len2 = read_u16_le(b2, &mut pos) as usize;
+        let plain2 = aes_cbc_decrypt(&[0x22_u8; 16], iv2, &b2[pos..pos + ct_len2]).unwrap();
+        assert_eq!(String::from_utf8(plain2).unwrap(), "tra loi 1-1 chi ttl");
+        assert_eq!(pos + ct_len2, b2.len());
+
+        // Call 3: 1-1 quote Tag 7 -> Tag 5 -> Tag 2 (qmsg_ttl=5_000) -> Tag 8 (90_000) -> Tag 1
+        let b3 = &calls[3].body;
+        pos = 0;
+        assert_eq!(read_i16_le(b3, &mut pos), 41);
+        assert_eq!(b3[pos], 4);
+        pos += 1;
+        assert_eq!(b3[pos], 7);
+        pos += 1 + 1 + 8 + 4;
+        let _ext3 = read_str_i32(b3, &mut pos);
+        assert_eq!(b3[pos], 5);
+        pos += 1;
+        assert_eq!(read_i32_le(b3, &mut pos), 3);
+        let _ref3 = read_str_i32(b3, &mut pos);
+        assert_eq!(b3[pos], 2);
+        pos += 1;
+        assert_eq!(read_i32_le(b3, &mut pos), 202);
+        assert_eq!(read_i64_le(b3, &mut pos), 553);
+        assert_eq!(read_i64_le(b3, &mut pos), 556);
+        assert_eq!(read_i64_le(b3, &mut pos), 1_700_000_000_400);
+        assert_eq!(read_i16_le(b3, &mut pos), 1);
+        assert_eq!(read_str_u16(b3, &mut pos), "tin goc cu");
+        assert_eq!(read_str_u16(b3, &mut pos), "");
+        assert_eq!(read_i64_le(b3, &mut pos), 5_000);
+        assert_eq!(b3[pos], 8);
+        pos += 1;
+        assert_eq!(read_i64_le(b3, &mut pos), 90_000);
+        assert_eq!(b3[pos], 1);
+        pos += 1;
+        let iv3: &[u8; 16] = b3[pos..pos + 16].try_into().unwrap();
+        pos += 16;
+        let ct_len3 = read_u16_le(b3, &mut pos) as usize;
+        let plain3 = aes_cbc_decrypt(&[0x22_u8; 16], iv3, &b3[pos..pos + ct_len3]).unwrap();
+        assert_eq!(
+            String::from_utf8(plain3).unwrap(),
+            "tra loi 1-1 tu_xoa_sau"
+        );
+        assert_eq!(pos + ct_len3, b3.len());
+    }
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn get_conversation_media_pages_past_500_texts_and_sets_has_more() {
+    let root = Fixture::new();
+    let (port, fake_sock) = spawn_msg_fake_socket(100, vec![]).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+
+    {
+        let store = Store::open(&root.0, "100").unwrap();
+        for (idx, (id, ts_sec)) in [
+            ("9000", 1_700_000_000_i64),
+            ("9001", 1_700_000_001_i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .record(
+                    "group",
+                    "999",
+                    &json!({
+                        "id": id,
+                        "client_id": format!("901{idx}"),
+                        "sender_id": "100",
+                        "text": "",
+                        "time": ts_sec,
+                        "kind": "photo",
+                        "file_url": format!("https://cdn.example/{id}.jpg"),
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": {
+                            "msgId": id,
+                            "cliMsgId": format!("901{idx}"),
+                            "uidFrom": "100",
+                            "idTo": "999",
+                            "ts": ts_sec * 1000_i64,
+                            "msgType": "chat.photo",
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+        for i in 0_i64..500_i64 {
+            let id = format!("91{i:03}");
+            let cli_id = format!("92{i:03}");
+            let ts_sec = 1_700_000_002_i64 + i;
+            store
+                .record(
+                    "group",
+                    "999",
+                    &json!({
+                        "id": id,
+                        "client_id": cli_id,
+                        "sender_id": "100",
+                        "text": format!("msg {i}"),
+                        "time": ts_sec,
+                        "kind": "text",
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": {
+                            "msgId": id,
+                            "cliMsgId": cli_id,
+                            "uidFrom": "100",
+                            "idTo": "999",
+                            "ts": ts_sec * 1000_i64,
+                            "msgType": "webchat",
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+    }
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conversation_media",
+        &cookie,
+        r#"{"groupId":"999","limit":50}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    let items = b["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "9001");
+    assert_eq!(items[1]["id"], "9000");
+    assert_eq!(b["data"]["hasMore"], false);
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conversation_media",
+        &cookie,
+        r#"{"groupId":"999","mediaType":"photo","limit":1}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    let items = b["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "9001");
+    assert_eq!(b["data"]["hasMore"], true);
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_media_store_preview",
+        &cookie,
+        r#"{"groupId":"999","limit":1}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{b}");
+    let medias = b["data"]["medias"].as_array().unwrap();
+    assert_eq!(medias.len(), 1);
+    assert_eq!(medias[0]["id"], "9001");
+    assert_eq!(b["data"]["hasMore"], true);
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conversation_media",
+        &cookie,
+        r#"{}"#,
+    )
+    .await;
+    assert_eq!(c, 400, "{b}");
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conversation_media",
+        &cookie,
+        r#"{"groupId":"999","mediaType":"bogus"}"#,
+    )
+    .await;
+    assert_eq!(c, 400, "{b}");
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn get_conversation_media_and_personal_media_honor_last_id_cursors() {
+    let root = Fixture::new();
+    let (port, fake_sock) = spawn_msg_fake_socket(100, vec![]).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+
+    {
+        let store = Store::open(&root.0, "100").unwrap();
+        for (idx, (id, ts_sec)) in [
+            ("9000", 1_700_000_000_i64),
+            ("9001", 1_700_000_001_i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .record(
+                    "group",
+                    "999",
+                    &json!({
+                        "id": id,
+                        "client_id": format!("901{idx}"),
+                        "sender_id": "100",
+                        "text": "",
+                        "time": ts_sec,
+                        "kind": "photo",
+                        "file_url": format!("https://cdn.example/{id}.jpg"),
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": {
+                            "msgId": id,
+                            "cliMsgId": format!("901{idx}"),
+                            "uidFrom": "100",
+                            "idTo": "999",
+                            "ts": ts_sec * 1000_i64,
+                            "msgType": "chat.photo",
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+        let s2m = DEFAULT_SEND_TO_ME_ID.to_string();
+        for (idx, (id, ts_sec)) in [
+            ("9500", 1_700_000_010_i64),
+            ("9501", 1_700_000_011_i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .record(
+                    "user",
+                    &s2m,
+                    &json!({
+                        "id": id,
+                        "client_id": format!("951{idx}"),
+                        "sender_id": "100",
+                        "text": "",
+                        "time": ts_sec,
+                        "kind": "photo",
+                        "file_url": format!("https://cdn.example/{id}.jpg"),
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": {
+                            "msgId": id,
+                            "cliMsgId": format!("951{idx}"),
+                            "uidFrom": "100",
+                            "idTo": s2m,
+                            "ts": ts_sec * 1000_i64,
+                            "msgType": "chat.photo",
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+    }
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    for (payload, expected_ids, expected_has_more) in [
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1}"#,
+            vec!["9001"],
+            true,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":"9001"}"#,
+            vec!["9000"],
+            false,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastFetchId":9001}"#,
+            vec!["9000"],
+            false,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":"0","lastFetchId":"9001"}"#,
+            vec!["9000"],
+            false,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"last_id":"9001"}"#,
+            vec!["9000"],
+            false,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":"9000"}"#,
+            Vec::<&str>::new(),
+            false,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":"missing"}"#,
+            Vec::<&str>::new(),
+            false,
+        ),
+    ] {
+        let (c, _, b) = send(
+            &app,
+            "POST",
+            "/api/svc/get_conversation_media",
+            &cookie,
+            payload,
+        )
+        .await;
+        assert_eq!(c, 200, "{payload} => {b}");
+        let ids: Vec<&str> = b["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{payload}");
+        assert_eq!(b["data"]["hasMore"], expected_has_more, "{payload}");
+    }
+
+    let (c, _, b) = send(
+        &app,
+        "POST",
+        "/api/svc/get_conversation_media",
+        &cookie,
+        r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":true}"#,
+    )
+    .await;
+    assert_eq!(c, 400, "{b}");
+
+    for (payload, expected_ids, expected_has_more) in [
+        (r#"{"mediaType":"photo","limit":1}"#, vec!["9501"], true),
+        (
+            r#"{"mediaType":"photo","limit":1,"lastFetchId":"9501"}"#,
+            vec!["9500"],
+            false,
+        ),
+    ] {
+        let (c, _, b) = send(
+            &app,
+            "POST",
+            "/api/svc/get_personal_media",
+            &cookie,
+            payload,
+        )
+        .await;
+        assert_eq!(c, 200, "{payload} => {b}");
+        let ids: Vec<&str> = b["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{payload}");
+        assert_eq!(b["data"]["hasMore"], expected_has_more, "{payload}");
+    }
+
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn get_conversation_media_cursor_ignores_newer_message_client_id_collision() {
+    let root = Fixture::new();
+    let (port, fake_sock) = spawn_msg_fake_socket(100, vec![]).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    seed_mobile_account(&root, session);
+
+    {
+        let store = Store::open(&root.0, "100").unwrap();
+        for (idx, (id, ts_sec)) in [
+            ("9000", 1_700_000_000_i64),
+            ("9001", 1_700_000_001_i64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(store
+                .record(
+                    "group",
+                    "999",
+                    &json!({
+                        "id": id,
+                        "global_msg_id": id,
+                        "client_id": format!("901{idx}"),
+                        "sender_id": "100",
+                        "text": "",
+                        "time": ts_sec,
+                        "kind": "photo",
+                        "file_url": format!("https://cdn.example/{id}.jpg"),
+                        "direction": "out",
+                        "is_self": true,
+                        "raw": {
+                            "msgId": id,
+                            "cliMsgId": format!("901{idx}"),
+                            "uidFrom": "100",
+                            "idTo": "999",
+                            "ts": ts_sec * 1000_i64,
+                            "msgType": "chat.photo",
+                        },
+                    }),
+                )
+                .unwrap());
+        }
+        assert!(store
+            .record(
+                "group",
+                "999",
+                &json!({
+                    "id": "9002",
+                    "global_msg_id": "9002",
+                    "client_id": "9001",
+                    "sender_id": "200",
+                    "text": "tin chu trung client_id",
+                    "time": 1_700_000_002_i64,
+                    "kind": "text",
+                    "direction": "in",
+                    "is_self": false,
+                    "raw": {
+                        "msgId": "9002",
+                        "cliMsgId": "9001",
+                        "uidFrom": "200",
+                        "idTo": "999",
+                        "ts": 1_700_000_002_000_i64,
+                        "msgType": "webchat",
+                    },
+                }),
+            )
+            .unwrap());
+    }
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    for (payload, expected_ids, expected_has_more) in [
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1}"#,
+            vec!["9001"],
+            true,
+        ),
+        (
+            r#"{"groupId":"999","mediaType":"photo","limit":1,"lastId":"9001"}"#,
+            vec!["9000"],
+            false,
+        ),
+    ] {
+        let (c, _, b) = send(
+            &app,
+            "POST",
+            "/api/svc/get_conversation_media",
+            &cookie,
+            payload,
+        )
+        .await;
+        assert_eq!(c, 200, "{payload} => {b}");
+        let ids: Vec<&str> = b["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{payload}");
+        assert_eq!(b["data"]["hasMore"], expected_has_more, "{payload}");
+    }
 
     fake_sock.peer.abort();
 }

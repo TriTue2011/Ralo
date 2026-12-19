@@ -1522,3 +1522,75 @@ async fn mobile_groups_info_routes_failover_to_second_group_api_host() {
     assert_eq!(r["data"]["groups"][0]["name"], "Group 1002");
     assert_info_failover_calls("get_extra_group_info");
 }
+
+#[tokio::test]
+async fn mobile_groups_blocked_member_payload_and_invite_member_types() {
+    let replies = vec![
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {"users": [], "hasMore": false}
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": {"errorMem": []}
+        })),
+    ];
+
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let session = session_with_fake_socket_and_http(100, port, None, &[]);
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/get_group_blocked_member",
+        &cookie,
+        r#"{"groupId":"700","payload":{"page":2,"lastId":99}}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+
+    let (c, _, r) = send(
+        &app,
+        "POST",
+        "/api/svc/invite_members_v2",
+        &cookie,
+        r#"{"groupId":"700","members":["201","202"],"memberTypes":[0,3]}"#,
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+
+    let (logout_code, _, logout_body) = send(&app, "POST", "/api/mobile/logout", &cookie, "{}").await;
+    assert_eq!(logout_code, 200, "{logout_body}");
+    tokio::time::timeout(Duration::from_secs(5), fake_sock.peer)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected: Vec<(i16, i8, Vec<u8>)> = vec![
+        (
+            CMD_GROUP_FILTER_MEMBERS,
+            SUBCMD_GROUP_FILTER_MEMBERS,
+            build_group_blocked_members_params(700, 2, 99),
+        ),
+        (
+            CMD_ADD_USER_TO_GROUP,
+            SUBCMD_ADD_USER_TO_GROUP,
+            build_add_user_to_group_params_with_types(700, &[201, 202], &[0, 3], &[]).unwrap(),
+        ),
+    ];
+
+    let got = fake_sock.recorded.lock().unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (idx, (g, (e_cmd, e_sub, e_body))) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            (g.cmd, g.sub_cmd, g.body.as_slice()),
+            (*e_cmd, *e_sub, e_body.as_slice()),
+            "socket mismatch at index {idx}"
+        );
+    }
+}

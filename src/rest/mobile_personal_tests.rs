@@ -1087,3 +1087,228 @@ async fn mobile_gates_and_pc_mode_regression() {
         assert!(calls.iter().all(|(_, p)| p != "/api/setting/getAll"));
     }
 }
+
+#[tokio::test]
+async fn mobile_profiles_prefer_socket_and_alias_reads_load_more() {
+    use super::mobile_test_harness::{
+        FakeSocketReply, session_with_fake_socket_and_http, spawn_fake_mobile_http,
+        spawn_fake_mobile_socket,
+    };
+
+    let root = Fixture::new();
+    let replies = vec![
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": { "timestamp": 1, "settingOnlineStatus": 1 } })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": { "profile": { "uid": 100, "dpn": "Socket Me", "avt": "https://ava/me.png" } } })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": { "uid": 100, "dpn": "Socket Me 2" } })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": { "uid": 202, "avt_full": "https://ava/202_full.jpg" } })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": [{ "uid": 202, "dpn": "U202" }, { "uid": 203, "dpn": "U203" }] })),
+        FakeSocketReply::Json(json!({ "error_code": 0, "data": [{ "uid": 202, "dpn": "U202" }] })),
+    ];
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let probe = sample_mobile_session(100);
+    let (fake_http, http_calls) = spawn_fake_mobile_http(&probe.zcid, |path, _, _| match path {
+        "/api/list-v2" => (
+            StatusCode::OK,
+            json!({"error_code": 0, "data": {"items": [{"userId": 202, "alias": "Ban B"}], "loadMore": true}}),
+        ),
+        other => panic!("unexpected HTTP path: {other}"),
+    })
+    .await;
+    let base = format!("http://{}", fake_http.addr);
+    seed_mobile_account(
+        &root,
+        session_with_fake_socket_and_http(100, port, Some(&base), &["alias_api_s", "tapi"]),
+    );
+
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c, _, last_online) = send(&app, "POST", "/api/svc/last_online", &cookie, json!({"user_id": "202"}).to_string()).await;
+    assert_eq!(c, 200, "{last_online}");
+
+    let (c, _, my_prof) = send(&app, "POST", "/api/svc/get_my_profile", &cookie, "{}").await;
+    assert_eq!(c, 200, "{my_prof}");
+    assert_eq!(my_prof["data"]["profile"]["displayName"], "Socket Me");
+
+    let (c, _, acct) = send(&app, "POST", "/api/svc/fetch_account_info", &cookie, "{}").await;
+    assert_eq!(c, 200, "{acct}");
+    assert_eq!(acct["data"]["profile"]["displayName"], "Socket Me 2");
+
+    let (c, _, full_avt) = send(&app, "POST", "/api/svc/get_full_avatar", &cookie, json!({"uid": "202"}).to_string()).await;
+    assert_eq!(c, 200, "{full_avt}");
+    assert_eq!(full_avt["data"]["full_avatar"], "https://ava/202_full.jpg");
+
+    let (c, _, uinfo_ids) = send(&app, "POST", "/api/svc/get_user_info", &cookie, json!({"ids": ["202", "203"]}).to_string()).await;
+    assert_eq!(c, 200, "{uinfo_ids}");
+    assert_eq!(uinfo_ids["data"]["changed_profiles"]["202"]["displayName"], "U202");
+    assert_eq!(uinfo_ids["data"]["changed_profiles"]["203"]["displayName"], "U203");
+
+    let (c, _, uinfo_uid) = send(&app, "POST", "/api/svc/get_user_info", &cookie, json!({"uid": "202"}).to_string()).await;
+    assert_eq!(c, 200, "{uinfo_uid}");
+    assert_eq!(uinfo_uid["data"]["changed_profiles"]["202"]["displayName"], "U202");
+
+    let (c, _, aliases) = send(&app, "POST", "/api/svc/get_alias_list", &cookie, json!({"page": 1}).to_string()).await;
+    assert_eq!(c, 200, "{aliases}");
+    assert_eq!(aliases["data"]["hasMore"], true);
+    assert_eq!(aliases["data"]["items"][0]["alias"], "Ban B");
+
+    let recorded = fake_sock.recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 6);
+    assert!(recorded[0].cmd == 1971 && recorded[0].sub_cmd == 0);
+    for rec in &recorded[1..=3] {
+        assert_eq!(rec.cmd, 151);
+        assert_eq!(rec.sub_cmd, 4);
+        assert_eq!(rec.body.len(), 13);
+    }
+    assert_eq!(recorded[4].cmd, 394);
+    assert_eq!(recorded[4].sub_cmd, 1);
+    assert_eq!(recorded[4].body.len(), 29);
+    assert_eq!(recorded[5].cmd, 394);
+    assert_eq!(recorded[5].sub_cmd, 1);
+    assert_eq!(recorded[5].body.len(), 21);
+    drop(recorded);
+
+    assert_eq!(http_calls.lock().unwrap().len(), 1);
+    fake_sock.peer.abort();
+}
+
+#[tokio::test]
+async fn mobile_profiles_auto_connect_socket_and_parse_batch_variants() {
+    use super::mobile_test_harness::{
+        FakeSocketReply, session_with_fake_socket_and_http, spawn_fake_mobile_http,
+        spawn_fake_mobile_socket,
+    };
+
+    let cases = [
+        (
+            "get_my_profile",
+            "{}".to_owned(),
+            json!({ "error_code": 0, "data": { "profile": { "uid": 100, "dpn": "Cold Me" } } }),
+            "/data/profile/displayName",
+            "Cold Me",
+        ),
+        (
+            "fetch_account_info",
+            "{}".to_owned(),
+            json!({ "error_code": 0, "data": { "uid": 100, "dpn": "Cold Acct" } }),
+            "/data/profile/displayName",
+            "Cold Acct",
+        ),
+        (
+            "get_full_avatar",
+            json!({ "uid": "202" }).to_string(),
+            json!({ "error_code": 0, "data": { "uid": 202, "avt_full": "https://ava/202_cold.jpg" } }),
+            "/data/full_avatar",
+            "https://ava/202_cold.jpg",
+        ),
+    ];
+
+    for (action, req_body, sock_reply, ptr, expected) in cases {
+        let root = Fixture::new();
+        let (port, fake_sock) =
+            spawn_fake_mobile_socket(100, vec![FakeSocketReply::Json(sock_reply)]).await;
+        let probe = sample_mobile_session(100);
+        let (fake_http, http_calls) = spawn_fake_mobile_http(
+            &probe.zcid,
+            move |path, _, _| -> (StatusCode, Value) {
+                panic!("unexpected HTTP path for {action}: {path}");
+            },
+        )
+        .await;
+        let base = format!("http://{}", fake_http.addr);
+        seed_mobile_account(
+            &root,
+            session_with_fake_socket_and_http(100, port, Some(&base), &["tapi"]),
+        );
+        let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+        let cookie = login_ok(&app).await;
+
+        let path = format!("/api/svc/{action}");
+        let (c, _, resp) = send(&app, "POST", &path, &cookie, req_body).await;
+        assert_eq!(c, 200, "{action}: {resp}");
+        assert_eq!(
+            resp.pointer(ptr).and_then(Value::as_str),
+            Some(expected),
+            "{action}: {resp}"
+        );
+
+        let recorded = fake_sock.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "{action}");
+        assert_eq!(recorded[0].cmd, 151, "{action}");
+        assert_eq!(recorded[0].sub_cmd, 4, "{action}");
+        drop(recorded);
+        assert!(http_calls.lock().unwrap().is_empty(), "{action}");
+        fake_sock.peer.abort();
+    }
+
+    // Cold get_user_info immediately after login + out-of-order nested profile + members wrapper
+    let root = Fixture::new();
+    let replies = vec![
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": [
+                { "profile": { "uid": 203, "dpn": "B" } },
+                { "profile": { "uid": 202, "dpn": "A" } }
+            ]
+        })),
+        FakeSocketReply::Json(json!({
+            "error_code": 0,
+            "data": { "members": [{ "uid": 202, "dpn": "Member 202" }] }
+        })),
+    ];
+    let (port, fake_sock) = spawn_fake_mobile_socket(100, replies).await;
+    let probe = sample_mobile_session(100);
+    let (fake_http, http_calls) = spawn_fake_mobile_http(
+        &probe.zcid,
+        |path, _, _| -> (StatusCode, Value) {
+            panic!("unexpected HTTP path for get_user_info: {path}");
+        },
+    )
+    .await;
+    let base = format!("http://{}", fake_http.addr);
+    seed_mobile_account(
+        &root,
+        session_with_fake_socket_and_http(100, port, Some(&base), &["tapi"]),
+    );
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (c, _, reordered) = send(
+        &app,
+        "POST",
+        "/api/svc/get_user_info",
+        &cookie,
+        json!({ "ids": ["202", "203"] }).to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{reordered}");
+    assert_eq!(reordered["data"]["changed_profiles"]["202"]["displayName"], "A");
+    assert_eq!(reordered["data"]["changed_profiles"]["202"]["userId"], "202");
+    assert_eq!(reordered["data"]["changed_profiles"]["203"]["displayName"], "B");
+    assert_eq!(reordered["data"]["changed_profiles"]["203"]["userId"], "203");
+
+    let (c, _, members) = send(
+        &app,
+        "POST",
+        "/api/svc/get_user_info",
+        &cookie,
+        json!({ "ids": ["202"] }).to_string(),
+    )
+    .await;
+    assert_eq!(c, 200, "{members}");
+    assert_eq!(
+        members["data"]["changed_profiles"]["202"]["displayName"],
+        "Member 202"
+    );
+    assert_eq!(members["data"]["changed_profiles"]["202"]["userId"], "202");
+
+    let recorded = fake_sock.recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].cmd, 394);
+    assert_eq!(recorded[0].sub_cmd, 1);
+    assert_eq!(recorded[1].cmd, 394);
+    assert_eq!(recorded[1].sub_cmd, 1);
+    drop(recorded);
+    assert!(http_calls.lock().unwrap().is_empty());
+    fake_sock.peer.abort();
+}

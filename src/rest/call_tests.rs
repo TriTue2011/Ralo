@@ -1772,3 +1772,285 @@ async fn video_mode_auto_reresolves_from_standby_and_excludes_browser_placeholde
     send(&app, "POST", "/api/call/end", &cookie, r#"{"call_id":777}"#).await;
     send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
 }
+
+#[tokio::test]
+async fn client_trace_audio_requires_auth_and_writes_calltrace_metrics() {
+    let wire = CallIngressFake::default();
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route("/api/voicecall/{*path}", get(voice_signal))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device",
+            "client": "pc",
+            "poll_ctl_urls": [format!("http://{}/99101", server.addr)]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let app = router_with_endpoints(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+    );
+    let cookie = login_ok(&app).await;
+    until_call(|| wire.signals.load(Ordering::Relaxed) > 0).await;
+
+    let payload = r#"{"kind":"audio","call_id":777,"audio_stage":"periodic","spk_buf_ms":80,"spk_underruns":1}"#;
+    let (unauth_code, _, unauth_body) = send(&app, "POST", "/api/call/client_trace", "", payload).await;
+    assert_eq!((unauth_code, unauth_body), (401, json!({"error": "chua_dang_nhap_app"})));
+
+    let (ok_code, _, ok_body) = send(&app, "POST", "/api/call/client_trace", &cookie, payload).await;
+    assert_eq!((ok_code, ok_body), (200, json!({"ok": true})));
+
+    let trace_body = std::fs::read_to_string(root.0.join("calltrace/777.log")).unwrap();
+    assert!(trace_body.contains("stage=client_audio"), "{trace_body}");
+    assert!(trace_body.contains("audio_stage=periodic"), "{trace_body}");
+    assert!(trace_body.contains("spk_buf_ms=80"), "{trace_body}");
+    assert!(trace_body.contains("spk_underruns=1"), "{trace_body}");
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn audio_in_rejects_second_client_with_mic_in_use_and_allows_takeover() {
+    #[derive(Default)]
+    struct PcmFakeMedia {
+        events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>>>,
+    }
+    impl crate::calls::MediaTransport for PcmFakeMedia {
+        fn start(
+            &self,
+            _: u32,
+            _: &crate::calls::RelayInfo,
+            _: crate::calls::CallRole,
+            _: crate::calls::MediaOptions,
+            events: tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>,
+        ) -> Result<(), crate::calls::MediaError> {
+            *self.events.lock().unwrap() = Some(events);
+            Ok(())
+        }
+        fn send_init(&self, _: u32) -> Result<(), crate::calls::MediaError> {
+            self.events
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .send(crate::calls::MediaEvent::FirstPhonePacket)
+                .unwrap();
+            Ok(())
+        }
+        fn set_hold_media(&self, _: u32, _: bool) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> {
+            self.events.lock().unwrap().take();
+            Ok(())
+        }
+        fn snapshot(&self, _: u32) -> Option<crate::calls::media::MediaState> {
+            Some(crate::calls::media::MediaState::default())
+        }
+        fn send_pcm(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+    }
+
+    let wire = CallIngressFake::default();
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route("/api/voicecall/{*path}", get(voice_signal))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device",
+            "client": "pc",
+            "poll_ctl_urls": [format!("http://{}/99101", server.addr)]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let media = Arc::new(PcmFakeMedia::default());
+    let app = super::router_with_call_transport(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+        Some(media),
+    );
+    let cookie = login_ok(&app).await;
+    until_call(|| wire.signals.load(Ordering::Relaxed) > 0).await;
+
+    let (code, _, answered) = send(
+        &app,
+        "POST",
+        "/api/call/answer",
+        &cookie,
+        r#"{"call_id":777,"mic_url":"off","speaker_url":"off","camera_url":"off"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{answered}");
+
+    let post_pcm = |client: &str, takeover: bool| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        let client = client.to_owned();
+        async move {
+            let mut builder = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/call/audio/in/777")
+                .header(header::COOKIE, cookie)
+                .header("x-ralo-mic-client", client);
+            if takeover {
+                builder = builder.header("x-ralo-mic-takeover", "1");
+            }
+            let req = builder.body(Body::from(vec![1u8; 640])).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let raw = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&raw).unwrap())
+        }
+    };
+
+    let (code, body) = post_pcm("phone-1", false).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["frames"], 1, "{body}");
+
+    let (code, body) = post_pcm("pc-1", false).await;
+    assert_eq!((code, body), (409, json!({"error": "mic_in_use"})));
+
+    let (code, body) = post_pcm("pc-1", true).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["frames"], 1, "{body}");
+
+    let (code, body) = post_pcm("phone-1", false).await;
+    assert_eq!((code, body), (409, json!({"error": "mic_in_use"})));
+
+    let trace_body = std::fs::read_to_string(root.0.join("calltrace/777.log")).unwrap();
+    assert!(trace_body.contains("mic_in_use"), "{trace_body}");
+
+    send(&app, "POST", "/api/call/end", &cookie, r#"{"call_id":777}"#).await;
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}
+
+#[tokio::test]
+async fn client_trace_late_final_updates_ended_call_media_summary() {
+    #[derive(Default)]
+    struct DiagnosticsFakeMedia {
+        events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>>>,
+    }
+    impl crate::calls::MediaTransport for DiagnosticsFakeMedia {
+        fn start(
+            &self,
+            _: u32,
+            _: &crate::calls::RelayInfo,
+            _: crate::calls::CallRole,
+            _: crate::calls::MediaOptions,
+            events: tokio::sync::mpsc::UnboundedSender<crate::calls::MediaEvent>,
+        ) -> Result<(), crate::calls::MediaError> {
+            *self.events.lock().unwrap() = Some(events);
+            Ok(())
+        }
+        fn send_init(&self, _: u32) -> Result<(), crate::calls::MediaError> {
+            self.events
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .send(crate::calls::MediaEvent::FirstPhonePacket)
+                .unwrap();
+            Ok(())
+        }
+        fn set_hold_media(&self, _: u32, _: bool) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn send_audio(&self, _: u32, _: &[u8]) -> Result<(), crate::calls::MediaError> { Ok(()) }
+        fn stop(&self, _: u32) -> Result<(), crate::calls::MediaError> {
+            self.events.lock().unwrap().take();
+            Ok(())
+        }
+        fn diagnostics(&self, _: u32) -> Option<Value> {
+            Some(json!({"rtp_rx": 18, "rtp_tx": 12}))
+        }
+    }
+
+    let wire = CallIngressFake::default();
+    let server = FakeZalo::spawn(
+        Router::new()
+            .route("/99101/", get(ctrl_poll))
+            .route("/api/voicecall/{*path}", get(voice_signal))
+            .with_state(wire.clone()),
+    )
+    .await;
+    let root = Fixture::new();
+    write_private_atomic(
+        &root.0.join("session.json"),
+        &serde_json::to_vec(&json!({
+            "uid": "fake-own",
+            "zpw_sek": "fake-cookie",
+            "zpw_enk": CALL_KEY,
+            "device_id": "synthetic-device",
+            "client": "pc",
+            "poll_ctl_urls": [format!("http://{}/99101", server.addr)]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let media = Arc::new(DiagnosticsFakeMedia::default());
+    let app = super::router_with_call_transport(
+        root.config(&[("ZALO_PC_WS", "0")]).unwrap(),
+        ZaloEndpoints::loopback(server.addr),
+        Some(media),
+    );
+    let cookie = login_ok(&app).await;
+    until_call(|| wire.signals.load(Ordering::Relaxed) > 0).await;
+
+    let (code, _, answered) = send(
+        &app,
+        "POST",
+        "/api/call/answer",
+        &cookie,
+        r#"{"call_id":777,"mic_url":"off","speaker_url":"off","camera_url":"off"}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{answered}");
+
+    let (end_code, _, end_body) = send(&app, "POST", "/api/call/end", &cookie, r#"{"call_id":777}"#).await;
+    assert_eq!(end_code, 200, "{end_body}");
+
+    let initial_log = std::fs::read_to_string(root.0.join("calltrace/777.log")).unwrap();
+    let initial_summary = initial_log
+        .lines()
+        .rev()
+        .find(|line| line.contains("stage=media_summary"))
+        .unwrap();
+    assert!(initial_summary.contains("rtp_rx=18"), "{initial_summary}");
+    assert!(!initial_summary.contains("spk_underruns="), "{initial_summary}");
+
+    let final_payload = r#"{"kind":"audio","call_id":777,"audio_stage":"final","spk_buf_ms":64,"spk_underruns":3,"spk_silence_ms":140}"#;
+    let (ok_code, _, ok_body) = send(&app, "POST", "/api/call/client_trace", &cookie, final_payload).await;
+    assert_eq!((ok_code, ok_body), (200, json!({"ok": true})));
+
+    let updated_log = std::fs::read_to_string(root.0.join("calltrace/777.log")).unwrap();
+    let updated_summary = updated_log
+        .lines()
+        .rev()
+        .find(|line| line.contains("stage=media_summary"))
+        .unwrap();
+    assert!(updated_summary.contains("rtp_rx=18"), "{updated_summary}");
+    assert!(updated_summary.contains("spk_buf_ms=64"), "{updated_summary}");
+    assert!(updated_summary.contains("spk_underruns=3"), "{updated_summary}");
+    assert!(updated_summary.contains("spk_silence_ms=140"), "{updated_summary}");
+
+    send(&app, "POST", "/api/zalo/logout", &cookie, "{}").await;
+}

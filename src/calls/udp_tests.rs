@@ -1083,6 +1083,11 @@ fn large_200kb_keyframe_is_paced_over_time_and_tracks_keyframes_and_rtcp_feedbac
         level: 0,
         restarts: 0,
         pli_restarts: 0,
+        reason: None,
+        target_level: None,
+        target_kbps: None,
+        target_fps: None,
+        target_tier: None,
     };
     let (video_tx, active_gen) = media
         .with(call_id, |s| {
@@ -3622,4 +3627,53 @@ async fn self_video_preview_falls_back_to_self_pictures_when_cam_feed_is_none() 
     assert!(media.self_video_snapshot(call_id).flatten().is_none());
     media.stop(call_id).unwrap();
     assert!(media.self_video_snapshot(call_id).is_none());
+}
+
+#[test]
+fn mic_gap_samples_counts_only_actual_silence_frames_including_past_500ms() {
+    let relay = fake();
+    relay.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let info = info(&relay, None);
+    let mut cfg = config();
+    cfg.voice_hold = Duration::from_millis(160);
+    let media = UdpMedia::new(cfg);
+    let (tx, _) = mpsc::unbounded_channel();
+    media.start(46, &info, CallRole::Callee, options(false, false), tx).unwrap();
+    media.send_init(46).unwrap();
+    let (init, client) = next(&relay, |p| p.len() > 31 && p[..2] == [1, 0x7e]);
+    accept(&relay, &init, client, [8; 4]);
+    next(&relay, |p| p.len() == 45);
+
+    assert_eq!(media.snapshot(46).unwrap().counters["mic_gap_samples"], 0);
+
+    relay.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 4096];
+    while relay.recv_from(&mut buf).is_ok() {}
+    relay.set_nonblocking(false).unwrap();
+    relay.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+    let tx_before = media.snapshot(46).unwrap().counters["rtp_tx"].as_u64().unwrap();
+    let pcm: Vec<u8> = (0..320)
+        .flat_map(|i| (((i as f64 * 0.2).sin() * 3000.0) as i16).to_le_bytes())
+        .collect();
+    media.send_pcm(46, &pcm).unwrap();
+    let _ = next(&relay, |p| p[0] == 3 && p.len() > 45);
+    wait_until(|| media.snapshot(46).unwrap().counters["rtp_tx"].as_u64().unwrap() > tx_before);
+    let voice_snap = media.snapshot(46).unwrap().counters;
+    let tx_voice = voice_snap["rtp_tx"].as_u64().unwrap();
+    assert_eq!(voice_snap["mic_gap_samples"], 0);
+
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(media.snapshot(46).unwrap().counters["mic_gap_samples"], 0);
+
+    thread::sleep(Duration::from_millis(800));
+    let after_snap = media.snapshot(46).unwrap().counters;
+    let tx_after = after_snap["rtp_tx"].as_u64().unwrap();
+    let gap_after = after_snap["mic_gap_samples"].as_u64().unwrap();
+    assert_eq!(gap_after, (tx_after - tx_voice) * audio::SAMPLES as u64);
+    assert!(
+        gap_after > 25 * audio::SAMPLES as u64,
+        "expected >25 silence frames past 500ms, got {gap_after}"
+    );
+    media.stop(46).unwrap();
 }

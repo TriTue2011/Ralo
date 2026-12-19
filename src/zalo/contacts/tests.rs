@@ -445,3 +445,100 @@ fn contact_book_clear_resets_session_data_and_preserves_hooks() {
     book.ensure_profiles(&["x".to_owned()]);
     assert_eq!(ensure_hits.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn profile_preserves_distinct_name_aliases_and_omits_duplicates() {
+    let row = profiles::profile(
+        &json!({
+            "userId": "u-dung",
+            "displayName": "Biệt danh",
+            "dName": "Dũng Pro",
+            "zaloName": "Dũng",
+            "avatar": "a.png"
+        }),
+        "",
+    )
+    .unwrap();
+    assert_eq!(row["id"], "u-dung");
+    assert_eq!(row["name"], "Biệt danh");
+    assert_eq!(row["dName"], "Dũng Pro");
+    assert_eq!(row["zaloName"], "Dũng");
+    assert_eq!(row["avatar"], "a.png");
+    assert!(row.get("displayName").is_none());
+
+    let same = profiles::profile(
+        &json!({
+            "userId": "u-an",
+            "displayName": "An",
+            "dName": "An",
+            "zaloName": "An",
+            "avatar": "a.png"
+        }),
+        "",
+    )
+    .unwrap();
+    assert_eq!(same, json!({"id": "u-an", "name": "An", "avatar": "a.png"}));
+}
+
+#[test]
+fn group_row_and_friend_rows_preserve_zalo_name_when_display_name_differs() {
+    let group = group_row(
+        "g-alias",
+        &json!({
+            "name": "Nhóm Alias",
+            "topMember": [
+                {"id": "u-1", "displayName": "Biệt danh nhóm", "zaloName": "Tên Zalo", "avatar": "a.png"}
+            ]
+        }),
+    );
+    assert_eq!(group["top_members"][0]["id"], "u-1");
+    assert_eq!(group["top_members"][0]["name"], "Biệt danh nhóm");
+    assert_eq!(group["top_members"][0]["zaloName"], "Tên Zalo");
+    assert!(group["top_members"][0].get("displayName").is_none());
+
+    let friends = friend_rows(
+        &json!([
+            {"userId": "u-1", "displayName": "Biệt danh bạn", "zaloName": "Tên Zalo", "avatar": "a.png"}
+        ]),
+        "",
+    );
+    assert_eq!(friends.len(), 1);
+    assert_eq!(friends[0]["id"], "u-1");
+    assert_eq!(friends[0]["name"], "Biệt danh bạn");
+    assert_eq!(friends[0]["zaloName"], "Tên Zalo");
+    assert!(friends[0].get("displayName").is_none());
+}
+
+#[test]
+fn contact_book_clear_resets_session_data_and_keeps_hooks() {
+    let root = crate::test_support::Fixture::new();
+    let book = ContactBook::default();
+    book.set_ensurer(Arc::new(|_| {}));
+    book.set_id_map(Arc::new(crate::mobile::id_map::IdMapStore::open(&root.0)));
+    book.set_own_mobile_uid("100");
+    book.set_send2me_id("999");
+    book.update_contacts(&json!({"friends":{"rows":[{"id":"201","name":"An","avatar":"https://example.invalid/a.png"}]},"groups":{"rows":[{"id":"301","name":"Nhom"}]}}));
+    book.remember_profile("202", "Binh");
+    book.remember_avatar("202", "https://example.invalid/b.png");
+    book.remember_meta("201", ContactMeta::oa());
+
+    assert!(book.ready());
+    assert!(book.friend_ids().is_some());
+    assert!(book.group_ids().is_some());
+
+    book.clear();
+
+    assert!(!book.ready());
+    assert_eq!(book.synced_at(), 0.0);
+    assert!(book.send2me_id().is_empty());
+    assert!(book.friend_ids().is_none());
+    assert!(book.group_ids().is_none());
+    assert!(book.name("user", "202").is_none());
+    assert!(book.avatar("202").is_none());
+    assert!(book.meta("201").is_none());
+
+    let inner = book.0.read().unwrap();
+    assert!(inner.ensurer.is_some());
+    assert!(inner.id_map.is_some());
+    assert!(inner.own_mobile_uid.is_empty());
+}

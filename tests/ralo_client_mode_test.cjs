@@ -183,7 +183,7 @@ describe("Ralo Client mode & guards", () => {
     };
 
     const clientIds = evalGroups(true);
-    assert.equal(clientIds.includes("ai"), false);
+    assert.ok(clientIds.includes("ai"), "client được chỉnh AI + Tự động hoá (chủ máy 18/12)");
     assert.equal(clientIds.includes("webhook"), false);
     assert.equal(clientIds.includes("proxy"), false);
     assert.equal(clientIds.includes("data"), false);
@@ -201,9 +201,7 @@ describe("Ralo Client mode & guards", () => {
   it("static/zalo/app.css hides client-restricted buttons and mode pickers under html[data-ralo-client=\"1\"]", () => {
     const css = readRel("static/zalo/app.css");
     for (const selector of [
-      "#btn-ai-assist",
       "#btn-thread-svc",
-      "#btn-features",
       ".qrkind",
       ".qr-acc-mode",
       "#qr-add-picker",
@@ -213,6 +211,9 @@ describe("Ralo Client mode & guards", () => {
         css.includes(`html[data-ralo-client="1"] ${selector}`),
         `Expected CSS hiding rule for ${selector}`
       );
+    }
+    for (const selector of ["#btn-ai-assist", "#btn-features"]) {
+      assert.equal(css.includes(`html[data-ralo-client="1"] ${selector}`), false, `${selector} phải hiện ở client (chủ máy 18/12)`);
     }
   });
 
@@ -262,9 +263,6 @@ describe("Ralo Client mode & guards", () => {
       "/api/settings/devices",
       "/api/call/say",
       "/api/desktop/devices",
-      "/api/automation",
-      "/api/ai",
-      "/api/svc/get_auto_reply_list",
       "/api/proxy",
       "/classic",
       "/api/retention",

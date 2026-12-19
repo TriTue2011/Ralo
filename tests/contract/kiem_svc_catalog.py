@@ -27,6 +27,21 @@ RAW_BUILDERS = {
 }
 TEMPLATE_EXPR_OPS = {"lit", "now", "ctx", "arg", "arg_or_ctx", "bool01", "str", "num", "json", "join", "phones"}
 RAW_PREFIX_REPLACE = re.compile(r'''[A-Za-z_][A-Za-z0-9_-]*\.replace\(/\^[A-Za-z0-9_-]+/, (?:"[^"\\$\r\n]*"|'[^'\\$\r\n]*')\)''')
+IMPLEMENTED_MODES = ("wire", "zca", "legacy", "native", "multistep", "upload")
+HANDLER_MODES = IMPLEMENTED_MODES + ("manual", "mobile_only")
+BOOL_MODES = ("legacy", "native", "multistep", "upload", "mobile_only")
+
+
+def entry_handler_mode(name, entry):
+    """Return the unique handler mode of a svc_catalog.json entry and check types."""
+    for key in BOOL_MODES:
+        if key in entry:
+            assert type(entry[key]) is bool, (name, key, type(entry[key]).__name__)
+    if "manual" in entry:
+        assert type(entry["manual"]) is str and bool(entry["manual"]), (name, "manual")
+    modes = [k for k in HANDLER_MODES if entry.get(k)]
+    assert len(modes) == 1, (name, modes)
+    return modes[0]
 
 
 def valid_template_expr(expr):
@@ -316,10 +331,9 @@ def main():
     registry=json.loads((SOURCE/"zca_registry.json").read_text())["apis"]
     registry={e["name"]:e for e in registry}
     for name,e in table.items():
-        modes=[k for k in ("wire","zca","legacy","native","multistep","manual") if e.get(k)]
-        assert len(modes)==1,(name,modes)
+        mode=entry_handler_mode(name,e)
         assert e.get("thread") in ("none","user","group","both")
-        if modes[0] in ("wire","zca"):
+        if mode in ("wire","zca"):
             assert e.get("cases"),f"missing independent oracle: {name}"
         if "wire" in e:
             source=services["OPS"][name]
@@ -346,12 +360,13 @@ def main():
             if e["zca"]["mode"]=="template":
                 assert all(valid_template_expr(v) for v in e["zca"]["params"].values()),name
     for kind,names in groups.items():
-        done=sorted(n for n in names if n in table and any(table[n].get(k) for k in ("wire","zca","legacy","native","multistep")))
+        done=sorted(n for n in names if n in table and any(table[n].get(k) for k in IMPLEMENTED_MODES))
+        mobile_only=sorted(n for n in names if n in table and table[n].get("mobile_only"))
         manual=sorted(n for n in names if n in table and table[n].get("manual"))
-        pending=sorted(names-set(done)-set(manual))
-        print(f"{kind}: implemented={len(done)}/{len(names)}; manual={len(manual)}; pending={len(pending)}")
+        pending=sorted(names-set(done)-set(mobile_only)-set(manual))
+        print(f"{kind}: implemented={len(done)}/{len(names)}; mobile_only={len(mobile_only)}; manual={len(manual)}; pending={len(pending)}")
         if args.list:
-            for label,items in (("implemented",done),("manual",manual),("pending",pending)):print(f"{kind} {label}: {' '.join(items)}")
+            for label,items in (("implemented",done),("mobile_only",mobile_only),("manual",manual),("pending",pending)):print(f"{kind} {label}: {' '.join(items)}")
     print(f"SVC_CATALOG_OK=1; declarations={len(table)}; distinct={len(actual)}; oracle_cases={sum(len(e.get('cases',[])) for e in table.values())}")
     counts=manual_counts(table,registry)
     total_registry=sum(e["mode"]=="manual" for e in registry.values())
@@ -368,11 +383,12 @@ def main():
         path=ROOT/"docs/M9.md"
         marker="\n## Số đo bảng thực thi\n"
         plan=path.read_text().split(marker)[0]
-        lines=["", "## Số đo bảng thực thi", "", "Sinh bằng `python3 -B tests/contract/kiem_svc_catalog.py --report`; số thực thi chỉ tính `wire`/`legacy`/`zca`/`native`/`multistep`, không tính `manual`.", "", "| Loại | Tổng | Thực thi | Manual | Chưa có mục |", "|---|---:|---:|---:|---:|"]
+        lines=["", "## Số đo bảng thực thi", "", "Sinh bằng `python3 -B tests/contract/kiem_svc_catalog.py --report`; số thực thi chỉ tính `wire`/`legacy`/`zca`/`native`/`multistep`/`upload`, không tính `manual` và `mobile_only`.", "", "| Loại | Tổng | Thực thi | Chỉ ĐT | Manual | Chưa có mục |", "|---|---:|---:|---:|---:|---:|"]
         for kind,names in groups.items():
-            done=sum(any(table[n].get(k) for k in ("wire","legacy","zca","native","multistep")) for n in names)
+            done=sum(any(table[n].get(k) for k in IMPLEMENTED_MODES) for n in names)
+            mobile_only=sum(bool(table[n].get("mobile_only")) for n in names)
             manual=sum(bool(table[n].get("manual")) for n in names)
-            lines.append(f"| {kind} | {len(names)} | {done} | {manual} | {len(names)-done-manual} |")
+            lines.append(f"| {kind} | {len(names)} | {done} | {mobile_only} | {manual} | {len(names)-done-mobile_only-manual} |")
         lines.extend(["",f"Registry toàn bộ: {total_registry}/{len(registry)} manual; tập HA: {catalog_registry}/{len(groups['zca'])}.","","| Nguồn manual | Trước | Sau |","|---|---:|---:|"])
         for category in ("registry","security","technical"):
             lines.append(f"| {category} | {before[category] if before else '—'} | {counts[category]} |")
@@ -387,6 +403,10 @@ def main():
                         lines.append(f"| `{name}` | {entry['kind']} | multistep | `multistep` |")
                     elif entry.get("legacy"):
                         lines.append(f"| `{name}` | {entry['kind']} | legacy | `POST /api/svc/{name}` |")
+                    elif entry.get("upload"):
+                        lines.append(f"| `{name}` | {entry['kind']} | upload | `POST /api/svc/{name}` |")
+                    elif entry.get("mobile_only"):
+                        lines.append(f"| `{name}` | {entry['kind']} | mobile_only | `POST /api/svc/{name}` |")
                     else:
                         mode="wire" if entry.get("wire") else entry["zca"]["mode"]
                         endpoint=(entry.get("wire") or entry.get("zca"))["endpoint"]

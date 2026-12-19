@@ -58,6 +58,8 @@ pub const UPLOAD_CONFIG_PATH: &str = "/api/v1/video/upload-config";
 pub const DEFAULT_FAILOVER_ZALOAPP_HOST: &str = "https://failover.zaloapp.com"; // Android d17.FAILOVER_ZALOAPP_S (d17.java:19)
 pub const DEFAULT_SERVICE_MAP_SYNC_TTL_MS: i64 = 86_400_000; // Android len.java:32, qf0.java:143 (24h)
 pub const SERVICE_MAP_RETRY_BACKOFF_MS: i64 = 60_000; // Android len.java:7 (60s)
+pub const AUTO_DELETE_SYNC_TTL_MS: i64 = 43_200_000; // APK g8n.java:13 (12h)
+pub const AUTO_DELETE_SYNC_RETRY_BACKOFF_MS: i64 = 60_000;
 pub const SERVICE_MAP_AES_PASSPHRASE: &str = "zalo@123ZALO"; // Android z0h.java:247
 pub const SERVICE_MAP_BIN_MIRRORS: &[&str] = &[
     // Non-*.zing.vn mirrors first so DNS blockers on *.zing.vn do not block bootstrap.

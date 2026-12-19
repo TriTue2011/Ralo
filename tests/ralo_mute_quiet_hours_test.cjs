@@ -875,7 +875,7 @@ describe("Tắt tiếng hội thoại & Giờ yên tĩnh (Mute + Quiet Hours)", 
     assert.equal(env.beepCount(), 0);
   });
 
-  it("2d. Đồng bộ set_mute từ muteRow / infoExtras quick button / setLocalMute và xóa S.mutes khi đổi tài khoản", async () => {
+  it("2d. Đồng bộ set_mute từ trang con Thông báo / nút nhanh / setLocalMute và xóa S.mutes khi đổi tài khoản", async () => {
     const env = createHarness({ uid: "1001", desktop: "macos" });
     await flushAsync();
     const { hook } = env;
@@ -898,26 +898,25 @@ describe("Tắt tiếng hội thoại & Giờ yên tĩnh (Mute + Quiet Hours)", 
     assert.equal(hook.unreadTotal(), 3);
     assert.equal(env.document.getElementById("dot-chats").textContent, "3");
 
-    // 2) infoExtras -> select[aria-label="Thông báo"] (muteRow) gọi set_mute & đồng bộ ngay S.mutes + renderBadges().
+    // 2) Trang Thông báo gọi set_mute & đồng bộ ngay S.mutes + renderBadges().
     env.resetCounters();
     hook.S.xi = null;
     const extras = hook.infoExtras(row);
     await flushAsync();
     await flushAsync();
 
-    const sel = findNode(extras.rest, (n) => n.tagName === "SELECT" && n.getAttribute && n.getAttribute("aria-label") === "Thông báo");
-    assert.ok(sel, "infoExtras phải có muteRow select Thông báo");
-    sel.value = "3600";
-    sel.dispatchEvent({ type: "change" });
+    const option = findNode(extras.notifications, (n) => n.tagName === "BUTTON" && n.textContent.includes("Tắt 1 giờ"));
+    assert.ok(option, "Trang Thông báo phải có lựa chọn Tắt 1 giờ");
+    option.click();
     await flushAsync();
     await flushAsync();
 
     const muteCall = env.svcCalls.find((c) => c.action === "set_mute");
-    assert.ok(muteCall, "đổi muteRow phải gọi /api/svc/set_mute");
+    assert.ok(muteCall, "chọn thời gian tắt phải gọi /api/svc/set_mute");
     assert.equal(muteCall.body.duration, 3600);
-    assert.equal(hook.isConvMuted(row), true, "muteRow phải đồng bộ ngay S.mutes");
+    assert.equal(hook.isConvMuted(row), true, "chọn thời gian tắt phải đồng bộ ngay S.mutes");
     assert.equal(hook.unreadTotal(), 0);
-    assert.equal(env.document.getElementById("dot-chats").hidden, true, "muteRow phải kích hoạt renderBadges()");
+    assert.equal(env.document.getElementById("dot-chats").hidden, true, "chọn thời gian tắt phải kích hoạt renderBadges()");
 
     // 3) infoExtras -> nút nhanh "Bật thông báo" / "Tắt thông báo" trong x.top đồng bộ ngay S.mutes + renderBadges().
     env.resetCounters();

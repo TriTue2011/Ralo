@@ -1436,6 +1436,7 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
       bat_tong: true,
       cooldown_s: 30,
       min_confidence: 0.25,
+      gui_cau_chua_du_thong_tin: false,
       nguoi_la: { bat: false, ai_source_id: "", che_do: "tu_gui", data_scope: [] },
       danh_ba: { bat: true, ai_source_id: "c2a_glm", che_do: "tu_gui", data_scope: [] },
       nguoi_cu_the: [],
@@ -1484,6 +1485,8 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
         return {
           logs: [
             { id: "l_custom", at: 1700000500, sender_name: "Khách Custom", ai_source_id: "c2a_glm", grounded: true, outcome: "da_gui" },
+            { id: "l_sent", sender_name: "Khách đã nhận", outcome: "bo_qua_khong_du_du_lieu", da_gui_cau_cho: true },
+            { id: "l_draft", sender_name: "Khách có nháp", outcome: "bo_qua_khong_du_du_lieu", da_gui_cau_cho: false },
           ],
         };
       }
@@ -1541,6 +1544,9 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
     // Nhật ký tra tên nguồn AI từ sourceNameById khi entry chỉ có ai_source_id
     const logsList = env.document.getElementById("ai-ar-logs-list");
     assert.ok(logsList.textContent.includes("GLM-5.3 LAN"));
+    const rows = logsList.querySelectorAll(".ai-log-item");
+    assert.match(rows.find((row) => row.textContent.includes("Khách đã nhận")).textContent, /Đã gửi câu chờ/);
+    assert.match(rows.find((row) => row.textContent.includes("Khách có nháp")).textContent, /Nháp \(thiếu dữ liệu\)/);
 
     // Chọn nguồn mới thêm cho nguoi_la và lưu
     // Thanh "chưa lưu": ẩn khi vừa tải; ô tìm danh bạ không tính là thay đổi; sửa ma trận thì hiện; lưu xong thì ẩn
@@ -1560,6 +1566,7 @@ describe("RaloAiAutoReply UI — Tạo & cấu hình phạm trù nguồn cắm �
 
     const putAr = calls.find((c) => c.url === "/api/ai/autoreply" && c.method === "PUT");
     assert.ok(putAr);
+    assert.equal(putAr.body.gui_cau_chua_du_thong_tin, false);
     assert.equal(putAr.body.nguoi_la.ai_source_id, "custom_ar_1");
     assert.equal(putAr.body.danh_ba.ai_source_id, "c2a_glm");
     assert.equal(unsavedBar.hidden, true, "Lưu thành công thì thanh chưa lưu phải ẩn");

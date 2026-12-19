@@ -1541,7 +1541,7 @@ describe("Feature 3: Tự xoá của Ralo đặt thời gian bất kỳ + Dải 
     assert.equal(getEl("ttl-chip").hidden, true);
   });
 
-  it("#info zaloAutoDeleteRow includes [0, 1, 7, 14, 30] days and inline #info-ralo-num/#info-ralo-unit/#info-ralo-apply sends arbitrary durations to /api/auto-delete/quy_tac", async () => {
+  it("Trang con tự xoá máy chủ có [0, 1, 7, 14, 30] ngày và trang con Ralo gửi thời gian bất kỳ tới /api/auto-delete/quy_tac", async () => {
     const env = loadApp({
       fetch: async (url) => {
         if (url.includes("/api/svc/get_auto_delete_chat")) return { ok: true, status: 200, json: async () => ({ convers: [{ destId: "u9", ttl: 7 * 86400000 }] }) };
@@ -1562,11 +1562,14 @@ describe("Feature 3: Tự xoá của Ralo đặt thời gian bất kỳ + Dải 
     hook.renderInfo(row);
     await flush(30);
 
+    getEl("info-server-ttl").click();
     const zaloSel = getEl("info-zalo-ttl");
     assert.ok(zaloSel, "expected #info-zalo-ttl");
     const dayVals = zaloSel.children.map((o) => Number(o.value));
     assert.deepEqual(dayVals, [0, 1, 7, 14, 30]);
 
+    getEl("info").querySelector(".info-h.sub .back").click();
+    getEl("info-ralo-ttl").click();
     const numIn = getEl("info-ralo-num");
     const unitSel = getEl("info-ralo-unit");
     const applyBtn = getEl("info-ralo-apply");

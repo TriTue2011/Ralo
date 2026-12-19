@@ -1012,6 +1012,8 @@ test("6. Điều hướng APK: nút Back .info-h.sub, openZaloTtlSettings pushNa
   await flush();
   env.hooks.openZaloTtlSettings();
   assert.equal(env.hooks.S.infoPage, true);
+  assert.equal(env.sandbox.location.hash, "#/group/g9001/info/server_ttl");
+  env.byId.get("info").querySelector(".info-h.sub button.back").click();
   assert.equal(env.sandbox.location.hash, "#/group/g9001/info");
 
   env.hooks.openInfoSub(grp, "organize");

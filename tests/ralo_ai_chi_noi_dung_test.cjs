@@ -437,13 +437,18 @@ describe("Chỉ nội dung gắn — Safari 15, ES2020, DOM safety & chuẩn ho�
       nhom: [{ id: "g_1", label: "Nhóm A", bat: true, dung_cong_cu: true }],
     });
     assert.equal(legacyCfg.nguoi_la.chi_noi_dung, false);
+    assert.equal(legacyCfg.nguoi_la.dung_kb, true);
+    assert.equal(legacyCfg.nguoi_la.dung_cong_cu, false);
     assert.equal(legacyCfg.danh_ba.chi_noi_dung, false);
+    assert.equal(legacyCfg.danh_ba.dung_kb, false);
     assert.equal(legacyCfg.danh_ba.dung_cong_cu, true);
     assert.equal(legacyCfg.nguoi_cu_the[0].chi_noi_dung, false);
+    assert.equal(legacyCfg.nguoi_cu_the[0].dung_kb, true);
     assert.equal(legacyCfg.nhom[0].chi_noi_dung, false);
+    assert.equal(legacyCfg.nhom[0].dung_kb, false);
     assert.equal(legacyCfg.nhom[0].dung_cong_cu, true);
 
-    // Khi chi_noi_dung: true -> ép dung_cong_cu: false
+    // Khi chi_noi_dung: true -> ép dung_cong_cu: false và giữ/bật dung_kb: true
     const strictCfg = normalizeConfig({
       bat_tong: true,
       nguoi_la: { bat: true, chi_noi_dung: true, dung_cong_cu: true },
@@ -452,12 +457,16 @@ describe("Chỉ nội dung gắn — Safari 15, ES2020, DOM safety & chuẩn ho�
       nhom: [{ id: "g_2", ten: "Nhóm B", bat: true, chi_noi_dung: true, dung_cong_cu: true }],
     });
     assert.equal(strictCfg.nguoi_la.chi_noi_dung, true);
+    assert.equal(strictCfg.nguoi_la.dung_kb, true);
     assert.equal(strictCfg.nguoi_la.dung_cong_cu, false);
     assert.equal(strictCfg.danh_ba.chi_noi_dung, true);
+    assert.equal(strictCfg.danh_ba.dung_kb, true);
     assert.equal(strictCfg.danh_ba.dung_cong_cu, false);
     assert.equal(strictCfg.nguoi_cu_the[0].chi_noi_dung, true);
+    assert.equal(strictCfg.nguoi_cu_the[0].dung_kb, true);
     assert.equal(strictCfg.nguoi_cu_the[0].dung_cong_cu, false);
     assert.equal(strictCfg.nhom[0].chi_noi_dung, true);
+    assert.equal(strictCfg.nhom[0].dung_kb, true);
     assert.equal(strictCfg.nhom[0].dung_cong_cu, false);
 
     const specStrict = normalizeSpecificRule({
@@ -468,6 +477,7 @@ describe("Chỉ nội dung gắn — Safari 15, ES2020, DOM safety & chuẩn ho�
       dung_cong_cu: true,
     });
     assert.equal(specStrict.chi_noi_dung, true);
+    assert.equal(specStrict.dung_kb, true);
     assert.equal(specStrict.dung_cong_cu, false);
   });
 });
@@ -557,14 +567,19 @@ describe("Chỉ nội dung gắn — Ma trận 4 loại hàng & Lưu cấu hình
 
     // Kiểm tra trạng thái ban đầu của danh_ba (đang ở chế độ tools)
     const friendStrictCb = friendCard.querySelector('input[data-ar-field="chi_noi_dung"]');
-    const friendSourceModeSel = friendCard.querySelector('[data-ar-field="dung_cong_cu"]');
+    const friendKbCb = friendCard.querySelector('input[data-ar-field="dung_kb"]');
+    const friendMcpModeCb = friendCard.querySelector('input[data-ar-field="dung_cong_cu"]');
     const friendSourceModeField = friendCard.querySelector(".ai-ar-source-mode-field");
     const friendMcpWrap = friendCard.querySelector(".ai-ar-mcp-wrap");
     const friendScopeWrap = friendCard.querySelector(".ai-ar-scope-wrap");
     const friendMcpCbs = friendCard.querySelectorAll('input[data-mcp-server]');
 
-    assert.equal(friendSourceModeSel.value, "tools");
-    assert.equal(friendSourceModeSel.disabled, false);
+    assert.ok(friendKbCb, "Phải có checkbox dung_kb");
+    assert.ok(friendMcpModeCb, "Phải có checkbox dung_cong_cu");
+    assert.equal(friendKbCb.checked, false);
+    assert.equal(friendKbCb.disabled, false);
+    assert.equal(friendMcpModeCb.checked, true);
+    assert.equal(friendMcpModeCb.disabled, false);
     assert.equal(friendScopeWrap.hidden, true);
     assert.equal(friendMcpWrap.hidden, false);
     assert.equal(friendMcpCbs.length, 1);
@@ -574,8 +589,10 @@ describe("Chỉ nội dung gắn — Ma trận 4 loại hàng & Lưu cấu hình
     friendStrictCb.checked = true;
     friendStrictCb.dispatchEvent({ type: "change" });
 
-    assert.equal(friendSourceModeSel.value, "kb");
-    assert.equal(friendSourceModeSel.disabled, true);
+    assert.equal(friendKbCb.checked, true);
+    assert.equal(friendKbCb.disabled, true);
+    assert.equal(friendMcpModeCb.checked, false);
+    assert.equal(friendMcpModeCb.disabled, true);
     assert.equal(friendSourceModeField.classList.contains("is-disabled"), true);
     assert.equal(friendMcpCbs[0].disabled, true);
     assert.equal(friendMcpWrap.hidden, true);
@@ -585,10 +602,12 @@ describe("Chỉ nội dung gắn — Ma trận 4 loại hàng & Lưu cấu hình
     const userStrictCb = userRow.querySelector('input[data-ar-field="chi_noi_dung"]');
     userStrictCb.checked = true;
     userStrictCb.dispatchEvent({ type: "change" });
-    assert.equal(userRow.querySelector('[data-ar-field="dung_cong_cu"]').value, "kb");
-    assert.equal(userRow.querySelector('[data-ar-field="dung_cong_cu"]').disabled, true);
+    assert.equal(userRow.querySelector('input[data-ar-field="dung_kb"]').checked, true);
+    assert.equal(userRow.querySelector('input[data-ar-field="dung_kb"]').disabled, true);
+    assert.equal(userRow.querySelector('input[data-ar-field="dung_cong_cu"]').checked, false);
+    assert.equal(userRow.querySelector('input[data-ar-field="dung_cong_cu"]').disabled, true);
 
-    // Bấm Lưu -> PUT /api/ai/autoreply gửi chi_noi_dung: true & dung_cong_cu: false cho hàng bật; false cho hàng tắt
+    // Bấm Lưu -> PUT /api/ai/autoreply gửi chi_noi_dung: true, dung_kb: true & dung_cong_cu: false cho hàng bật
     env.document.getElementById("ai-ar-save-btn").click();
     await tick();
     await submitConfirmModal("pin-strict-1");
@@ -597,8 +616,10 @@ describe("Chỉ nội dung gắn — Ma trận 4 loại hàng & Lưu cấu hình
     assert.ok(putCall, "Phải gọi PUT /api/ai/autoreply");
     assert.equal(putCall.body.nguoi_la.chi_noi_dung, false);
     assert.equal(putCall.body.danh_ba.chi_noi_dung, true);
+    assert.equal(putCall.body.danh_ba.dung_kb, true);
     assert.equal(putCall.body.danh_ba.dung_cong_cu, false);
     assert.equal(putCall.body.nguoi_cu_the[0].chi_noi_dung, true);
+    assert.equal(putCall.body.nguoi_cu_the[0].dung_kb, true);
     assert.equal(putCall.body.nguoi_cu_the[0].dung_cong_cu, false);
     assert.equal(putCall.body.nhom[0].chi_noi_dung, false);
 
@@ -606,19 +627,22 @@ describe("Chỉ nội dung gắn — Ma trận 4 loại hàng & Lưu cấu hình
     const friendCardAfter = root.querySelector('[data-group-kind="danh_ba"]');
     assert.ok(friendCardAfter.querySelector(".ai-src-row-model").textContent.includes("Chỉ nội dung gắn"));
 
-    // Tắt công tắc trên danh_ba -> mở khoá lại sourceModeSel và checkbox MCP
+    // Tắt công tắc trên danh_ba -> mở khoá lại 2 ô tích nguồn và checkbox MCP
     const friendStrictAfter = friendCardAfter.querySelector('input[data-ar-field="chi_noi_dung"]');
-    const friendModeAfter = friendCardAfter.querySelector('[data-ar-field="dung_cong_cu"]');
+    const friendKbAfter = friendCardAfter.querySelector('input[data-ar-field="dung_kb"]');
+    const friendModeAfter = friendCardAfter.querySelector('input[data-ar-field="dung_cong_cu"]');
     const friendModeFieldAfter = friendCardAfter.querySelector(".ai-ar-source-mode-field");
     const friendMcpWrapAfter = friendCardAfter.querySelector(".ai-ar-mcp-wrap");
     const friendMcpCbAfter = friendCardAfter.querySelector('input[data-mcp-server]');
 
     assert.equal(friendStrictAfter.checked, true);
+    assert.equal(friendKbAfter.disabled, true);
     assert.equal(friendModeAfter.disabled, true);
 
     friendStrictAfter.checked = false;
     friendStrictAfter.dispatchEvent({ type: "change" });
 
+    assert.equal(friendKbAfter.disabled, false);
     assert.equal(friendModeAfter.disabled, false);
     assert.equal(friendModeFieldAfter.classList.contains("is-disabled"), false);
     assert.equal(friendMcpWrapAfter.classList.contains("is-disabled"), false);

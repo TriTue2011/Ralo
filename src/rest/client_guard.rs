@@ -24,12 +24,6 @@ pub(super) fn is_blocked_for_client(method: &Method, path: &str) -> bool {
         || matches_prefix_or_exact(path, "/api/settings/devices")
         || matches_prefix_or_exact(path, "/api/call/say")
         || matches_prefix_or_exact(path, "/api/desktop/devices")
-        || matches_prefix_or_exact(path, "/api/automation")
-        || matches_prefix_or_exact(path, "/api/ai")
-        || matches_prefix_or_exact(path, "/api/svc/get_auto_reply_list")
-        || matches_prefix_or_exact(path, "/api/svc/create_auto_reply")
-        || matches_prefix_or_exact(path, "/api/svc/update_auto_reply")
-        || matches_prefix_or_exact(path, "/api/svc/delete_auto_reply")
         || matches_prefix_or_exact(path, "/api/proxy")
         || matches_prefix_or_exact(path, "/classic")
         || matches_prefix_or_exact(path, "/api/retention")
@@ -144,6 +138,24 @@ mod tests {
     }
 
     #[test]
+    fn client_duoc_chinh_ai_va_tu_dong() {
+        // 18/12 chủ máy: «tôi muốn apk và exe đều làm được chỉnh AI và tự động»
+        for path in [
+            "/api/automation",
+            "/api/ai",
+            "/api/ai/sources",
+            "/api/ai/autoreply",
+            "/api/svc/get_auto_reply_list",
+            "/api/svc/create_auto_reply",
+            "/api/svc/update_auto_reply",
+            "/api/svc/delete_auto_reply",
+        ] {
+            assert!(!is_blocked_for_client(&Method::GET, path), "{path}");
+            assert!(!is_blocked_for_client(&Method::POST, path), "{path}");
+        }
+    }
+
+    #[test]
     fn is_blocked_for_client_matches_routes_and_methods() {
         for path in [
             "/api/settings/ha_devices",
@@ -153,13 +165,6 @@ mod tests {
             "/api/settings/devices",
             "/api/call/say",
             "/api/desktop/devices",
-            "/api/automation",
-            "/api/ai",
-            "/api/ai/sources",
-            "/api/svc/get_auto_reply_list",
-            "/api/svc/create_auto_reply",
-            "/api/svc/update_auto_reply",
-            "/api/svc/delete_auto_reply",
             "/api/proxy",
             "/classic",
             "/classic/index.html",
@@ -347,8 +352,11 @@ mod tests {
             "/api/settings/devices",
             "/api/ai/sources",
         ] {
-            let (code, _, _) = send_ua(&app, "GET", path, &cookie, browser_ua, "").await;
-            assert_eq!(code, 200, "browser GET {path}");
+            // Chỉ kiểm bộ chặn client KHÔNG chặn trình duyệt. Handler có thể tự đòi thêm điều kiện
+            // (ha_devices đòi đã đăng nhập Zalo ⇒ 401 trong fixture), việc đó không thuộc client_guard.
+            let (code, _, resp) = send_ua(&app, "GET", path, &cookie, browser_ua, "").await;
+            assert_ne!(resp, json!({"error": "client_khong_duoc_phep"}), "browser GET {path}");
+            assert!(code == 200 || code == 401, "browser GET {path}: {code} {resp}");
         }
 
         let (code, _, status) = send_ua(&app, "GET", "/api/app/status", &cookie, client_ua, "").await;
@@ -365,15 +373,12 @@ mod tests {
             ("POST", "/api/settings/devices", "{}"),
             ("POST", "/api/call/say", "{}"),
             ("GET", "/api/desktop/devices", ""),
-            ("GET", "/api/ai/sources", ""),
-            ("GET", "/api/ai/autoreply", ""),
             ("POST", "/api/account/u1/mode", "{}"),
             ("POST", "/api/accounts/mobile", "{}"),
             ("GET", "/api/proxy", ""),
             ("GET", "/classic", ""),
             ("GET", "/api/retention", ""),
             ("GET", "/api/backup", ""),
-            ("POST", "/api/svc/get_auto_reply_list", "{}"),
         ] {
             let (code, _, resp) = send_ua(&app, method, path, &cookie, client_ua, body).await;
             assert_eq!(
@@ -384,6 +389,9 @@ mod tests {
         }
 
         assert_eq!(send_ua(&app, "GET", "/api/status", &cookie, client_ua, "").await.0, 200);
+        // Chủ máy 18/12: app client được chỉnh AI + Tự động hoá.
+        assert_ne!(send_ua(&app, "GET", "/api/ai/sources", &cookie, client_ua, "").await.0, 403);
+        assert_ne!(send_ua(&app, "GET", "/api/ai/autoreply", &cookie, client_ua, "").await.0, 403);
         assert_ne!(send_ua(&app, "GET", "/api/auto-delete", &cookie, client_ua, "").await.0, 403);
         assert_ne!(send_ua(&app, "GET", "/api/account/u1/mode", &cookie, client_ua, "").await.0, 403);
 

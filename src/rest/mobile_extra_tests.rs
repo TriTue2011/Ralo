@@ -3110,3 +3110,273 @@ async fn upload_attachment_fetches_fresh_upload_config_every_time() {
     assert_eq!(state.config_hits.load(Ordering::SeqCst), 2);
     assert_eq!(state.upload_hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn upload_attachment_classifies_video_and_preserves_thumb_url() {
+    #[derive(Clone)]
+    struct VideoUploadState {
+        base_url: Arc<Mutex<String>>,
+        config_hits: Arc<AtomicUsize>,
+        config_queries: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    let state = VideoUploadState {
+        base_url: Arc::new(Mutex::new(String::new())),
+        config_hits: Arc::new(AtomicUsize::new(0)),
+        config_queries: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .fallback(|State(st): State<VideoUploadState>, req: Request| async move {
+                let path = req.uri().path().to_owned();
+                let base_url = st.base_url.lock().unwrap().clone();
+                match path.as_str() {
+                    "/upload-config" => {
+                        assert_eq!(req.method().as_str(), "GET");
+                        let parsed_url =
+                            reqwest::Url::parse(&format!("http://fake.invalid{}", req.uri()))
+                                .unwrap();
+                        let mut query = BTreeMap::new();
+                        for (k, v) in parsed_url.query_pairs() {
+                            if matches!(k.as_ref(), "uploadFeature" | "fileName" | "cliFileId") {
+                                query.insert(k.into_owned(), v.into_owned());
+                            }
+                        }
+                        st.config_queries.lock().unwrap().push(query);
+                        let seq = st.config_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "listUrls": [format!("{base_url}/upload-raw/{seq}")]
+                            }
+                        }))
+                        .into_response()
+                    }
+                    p if p.starts_with("/upload-raw/") => {
+                        assert_eq!(req.method().as_str(), "POST");
+                        match p.trim_start_matches("/upload-raw/") {
+                            "1" => Json(json!({
+                                "error_code": 0,
+                                "data": {
+                                    "normalUrl": format!("{base_url}/cdn/clip.mp4"),
+                                    "thumbUrl": format!("{base_url}/cdn/clip_thumb.jpg")
+                                }
+                            }))
+                            .into_response(),
+                            "2" => Json(json!({
+                                "error_code": 0,
+                                "data": {
+                                    "fileUrl": format!("{base_url}/cdn/doc.pdf")
+                                }
+                            }))
+                            .into_response(),
+                            seq => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "error_code": -1, "unexpected_seq": seq })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                    _ => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error_code": -1, "unexpected_path": path })),
+                    )
+                        .into_response(),
+                }
+            })
+            .with_state(state.clone()),
+    )
+    .await;
+
+    let base = format!("http://{}", fake.addr);
+    *state.base_url.lock().unwrap() = base.clone();
+
+    let mut session = sample_mobile_session(114);
+    let now_ms = (crate::auth::now() * 1000.0) as i64;
+    session
+        .service_hosts
+        .insert("upload_config".into(), format!("{base}/upload-config"));
+    session.service_map_synced_at_ms = now_ms;
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let (code1, body1) = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_attachment",
+        &[("thread_id", "200"), ("type", "user")],
+        Some(("clip.mp4", "video/mp4", b"fake-mp4-data")),
+    )
+    .await;
+
+    assert_eq!(code1, 200, "{body1}");
+    assert_eq!(body1["ok"], true);
+    let items1 = body1["data"].as_array().unwrap();
+    assert_eq!(items1.len(), 1);
+    assert_eq!(items1[0]["fileType"], "video");
+    assert_eq!(items1[0]["fileUrl"], format!("{base}/cdn/clip.mp4"));
+    assert_eq!(items1[0]["thumbUrl"], format!("{base}/cdn/clip_thumb.jpg"));
+
+    let (code2, body2) = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_attachment",
+        &[("thread_id", "200"), ("type", "user")],
+        Some(("doc.pdf", "application/pdf", b"%PDF-1.4 mock")),
+    )
+    .await;
+
+    assert_eq!(code2, 200, "{body2}");
+    assert_eq!(body2["ok"], true);
+    let items2 = body2["data"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["fileType"], "others");
+    assert_eq!(items2[0]["fileUrl"], format!("{base}/cdn/doc.pdf"));
+    assert!(items2[0].get("thumbUrl").is_none());
+
+    let queries = state.config_queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(
+        queries[0].get("uploadFeature").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        queries[0].get("fileName").map(String::as_str),
+        Some("clip.mp4")
+    );
+    assert_eq!(
+        queries[1].get("uploadFeature").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        queries[1].get("fileName").map(String::as_str),
+        Some("doc.pdf")
+    );
+    let cli_id_0 = queries[0].get("cliFileId").map(String::as_str).unwrap_or("");
+    let cli_id_1 = queries[1].get("cliFileId").map(String::as_str).unwrap_or("");
+    assert!(!cli_id_0.is_empty());
+    assert!(!cli_id_1.is_empty());
+    assert_ne!(cli_id_0, cli_id_1);
+}
+
+#[tokio::test]
+async fn upload_attachment_voice_keeps_raw_bytes_without_aac_evidence() {
+    #[derive(Clone)]
+    struct VoiceUploadState {
+        base_url: Arc<Mutex<String>>,
+        config_hits: Arc<AtomicUsize>,
+        uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    let state = VoiceUploadState {
+        base_url: Arc::new(Mutex::new(String::new())),
+        config_hits: Arc::new(AtomicUsize::new(0)),
+        uploads: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let fake = FakeZalo::spawn(
+        Router::new()
+            .fallback(|State(st): State<VoiceUploadState>, req: Request| async move {
+                let path = req.uri().path().to_owned();
+                let base_url = st.base_url.lock().unwrap().clone();
+                match path.as_str() {
+                    "/upload-config" => {
+                        assert_eq!(req.method().as_str(), "GET");
+                        let seq = st.config_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "listUrls": [format!("{base_url}/upload-raw/{seq}")]
+                            }
+                        }))
+                        .into_response()
+                    }
+                    p if p.starts_with("/upload-raw/") => {
+                        assert_eq!(req.method().as_str(), "POST");
+                        let raw = to_bytes(req.into_body(), 4 * 1024 * 1024)
+                            .await
+                            .unwrap()
+                            .to_vec();
+                        st.uploads.lock().unwrap().push(raw);
+                        let seq = p.trim_start_matches("/upload-raw/");
+                        Json(json!({
+                            "error_code": 0,
+                            "data": {
+                                "normalUrl": format!("{base_url}/cdn/voice_{seq}.aac")
+                            }
+                        }))
+                        .into_response()
+                    }
+                    _ => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error_code": -1, "unexpected_path": path })),
+                    )
+                        .into_response(),
+                }
+            })
+            .with_state(state.clone()),
+    )
+    .await;
+
+    let base = format!("http://{}", fake.addr);
+    *state.base_url.lock().unwrap() = base;
+
+    let mut session = sample_mobile_session(115);
+    let now_ms = (crate::auth::now() * 1000.0) as i64;
+    session
+        .service_hosts
+        .insert("upload_config".into(), format!("http://{}/upload-config", fake.addr));
+    session.service_map_synced_at_ms = now_ms;
+
+    let root = Fixture::new();
+    seed_mobile_account(&root, session);
+    let app = router(root.config(&[("ZALO_PC_WS", "0")]).unwrap());
+    let cookie = login_ok(&app).await;
+
+    let aac_bytes = STANDARD
+        .decode(include_str!("../../tests/contract/voice-aac.b64").trim())
+        .unwrap();
+
+    // 1. Canonical AAC uploads as-is.
+    let (code1, body1) = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_attachment",
+        &[("thread_id", "200"), ("type", "user")],
+        Some(("clip.aac", "audio/aac", &aac_bytes)),
+    )
+    .await;
+    assert_eq!(code1, 200, "{body1}");
+    assert_eq!(body1["data"][0]["fileType"], "voice");
+    assert_eq!(body1["data"][0]["fileName"], "clip.aac");
+    assert_eq!(body1["data"][0]["totalSize"], aac_bytes.len());
+    {
+        let uploads = state.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0], aac_bytes);
+    }
+
+    // 2. Non-AAC voice upload (MP3) also keeps raw bytes and original filename without AAC conversion.
+    let raw_mp3: &[u8] = b"raw-mp3-payload";
+    let (code2, body2) = upload_request(
+        &app,
+        &cookie,
+        "/api/svc/upload_attachment",
+        &[("thread_id", "200"), ("type", "user")],
+        Some(("sample.mp3", "audio/mpeg", raw_mp3)),
+    )
+    .await;
+    assert_eq!(code2, 200, "{body2}");
+    assert_eq!(body2["data"][0]["fileType"], "voice");
+    assert_eq!(body2["data"][0]["fileName"], "sample.mp3");
+    assert_eq!(body2["data"][0]["totalSize"], raw_mp3.len());
+    {
+        let uploads = state.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[1], raw_mp3);
+    }
+}

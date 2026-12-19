@@ -91,8 +91,9 @@ pub struct VideoFrame { pub bytes:Vec<u8>, pub key:bool, pub generation:u64 }
 pub const DEFAULT_VIDEO_WIDTH: u32 = 1280;
 pub const DEFAULT_VIDEO_HEIGHT: u32 = 720;
 pub const DEFAULT_VIDEO_FPS: u32 = 24;
-pub const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 900;
-pub const MAX_VIDEO_BITRATE_KBPS: u32 = 2000;
+pub const DEFAULT_INITIAL_VIDEO_BITRATE_KBPS: u32 = 1500;
+pub const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 2500;
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 2500;
 const GOP_SECONDS: u32 = 3;
 const ADAPT_MAX_LEVEL: usize = 3;
 #[allow(dead_code)]
@@ -227,7 +228,7 @@ pub struct BandwidthProfile {
     pub audio_kbps: u32,
 }
 
-pub const SW_BANDWIDTH_PROFILES: [BandwidthProfile; 9] = [
+pub const SW_BANDWIDTH_PROFILES: [BandwidthProfile; 19] = [
     BandwidthProfile { id: 1, bitrate_kbps: 30, fps: 8, short_edge: 240, audio_kbps: 32 },
     BandwidthProfile { id: 2, bitrate_kbps: 100, fps: 10, short_edge: 240, audio_kbps: 32 },
     BandwidthProfile { id: 3, bitrate_kbps: 200, fps: 10, short_edge: 240, audio_kbps: 32 },
@@ -236,10 +237,20 @@ pub const SW_BANDWIDTH_PROFILES: [BandwidthProfile; 9] = [
     BandwidthProfile { id: 6, bitrate_kbps: 500, fps: 20, short_edge: 360, audio_kbps: 64 },
     BandwidthProfile { id: 7, bitrate_kbps: 600, fps: 24, short_edge: 360, audio_kbps: 64 },
     BandwidthProfile { id: 8, bitrate_kbps: 700, fps: 24, short_edge: 360, audio_kbps: 64 },
-    BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 360, audio_kbps: 64 },
+    BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 10, bitrate_kbps: 900, fps: 24, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 11, bitrate_kbps: 1000, fps: 24, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 12, bitrate_kbps: 1100, fps: 24, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 13, bitrate_kbps: 1200, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 14, bitrate_kbps: 1300, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 15, bitrate_kbps: 1400, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 16, bitrate_kbps: 1500, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 17, bitrate_kbps: 1800, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 18, bitrate_kbps: 2100, fps: 24, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 19, bitrate_kbps: 2500, fps: 24, short_edge: 0, audio_kbps: 64 },
 ];
 
-pub const HW_BANDWIDTH_PROFILES: [BandwidthProfile; 16] = [
+pub const HW_BANDWIDTH_PROFILES: [BandwidthProfile; 19] = [
     BandwidthProfile { id: 1, bitrate_kbps: 30, fps: 8, short_edge: 240, audio_kbps: 32 },
     BandwidthProfile { id: 2, bitrate_kbps: 100, fps: 10, short_edge: 240, audio_kbps: 32 },
     BandwidthProfile { id: 3, bitrate_kbps: 200, fps: 10, short_edge: 240, audio_kbps: 32 },
@@ -248,18 +259,22 @@ pub const HW_BANDWIDTH_PROFILES: [BandwidthProfile; 16] = [
     BandwidthProfile { id: 6, bitrate_kbps: 500, fps: 20, short_edge: 360, audio_kbps: 64 },
     BandwidthProfile { id: 7, bitrate_kbps: 600, fps: 24, short_edge: 360, audio_kbps: 64 },
     BandwidthProfile { id: 8, bitrate_kbps: 700, fps: 24, short_edge: 360, audio_kbps: 64 },
-    BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 360, audio_kbps: 64 },
-    BandwidthProfile { id: 10, bitrate_kbps: 900, fps: 30, short_edge: 0, audio_kbps: 64 },
-    BandwidthProfile { id: 11, bitrate_kbps: 1000, fps: 30, short_edge: 0, audio_kbps: 64 },
-    BandwidthProfile { id: 12, bitrate_kbps: 1100, fps: 30, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 10, bitrate_kbps: 900, fps: 30, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 11, bitrate_kbps: 1000, fps: 30, short_edge: 540, audio_kbps: 64 },
+    BandwidthProfile { id: 12, bitrate_kbps: 1100, fps: 30, short_edge: 540, audio_kbps: 64 },
     BandwidthProfile { id: 13, bitrate_kbps: 1200, fps: 30, short_edge: 0, audio_kbps: 64 },
     BandwidthProfile { id: 14, bitrate_kbps: 1300, fps: 30, short_edge: 0, audio_kbps: 64 },
     BandwidthProfile { id: 15, bitrate_kbps: 1400, fps: 30, short_edge: 0, audio_kbps: 64 },
     BandwidthProfile { id: 16, bitrate_kbps: 1500, fps: 30, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 17, bitrate_kbps: 1800, fps: 30, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 18, bitrate_kbps: 2100, fps: 30, short_edge: 0, audio_kbps: 64 },
+    BandwidthProfile { id: 19, bitrate_kbps: 2500, fps: 30, short_edge: 0, audio_kbps: 64 },
 ];
 
 const BWE_UPGRADE_MIN_HOLD: Duration = Duration::from_secs(2);
 const BWE_UPGRADE_MIN_SAMPLES: u32 = 2u32;
+const BWE_DEFICIT_DOWNGRADE_HOLD: Duration = Duration::from_secs(2);
 
 /// Điều phối chọn bậc chất lượng theo BWE với hysteresis hạ/tăng bậc chống dao động.
 pub struct BandwidthProfileManager {
@@ -270,6 +285,7 @@ pub struct BandwidthProfileManager {
     stable_since: Option<Instant>,
     stable_samples: u32,
     calm_since: Option<Instant>,
+    deficit_since: Option<Instant>,
 }
 
 impl BandwidthProfileManager {
@@ -295,6 +311,7 @@ impl BandwidthProfileManager {
             stable_since: None,
             stable_samples: 0u32,
             calm_since: None,
+            deficit_since: None,
         }
     }
 
@@ -309,8 +326,16 @@ impl BandwidthProfileManager {
     pub fn estimate(&mut self, target_kbps: u32, now: Instant) -> Option<BandwidthProfile> {
         let cur = self.profiles[self.cur_idx];
         let margin = (self.num_decreases.min(3u32) + 1u32).saturating_mul(200u32);
+        let sustained_deficit = if self.cur_idx > 0 && target_kbps < cur.bitrate_kbps {
+            let since = *self.deficit_since.get_or_insert(now);
+            now.saturating_duration_since(since) >= BWE_DEFICIT_DOWNGRADE_HOLD
+        } else {
+            self.deficit_since = None;
+            false
+        };
         let should_downgrade = self.cur_idx > 0
             && (target_kbps < cur.bitrate_kbps.saturating_sub(margin)
+                || sustained_deficit
                 || (cur.bitrate_kbps <= 200u32 && target_kbps < cur.bitrate_kbps));
         if should_downgrade {
             let new_idx = self.profiles[..self.cur_idx]
@@ -322,6 +347,7 @@ impl BandwidthProfileManager {
             self.stable_since = None;
             self.stable_samples = 0u32;
             self.calm_since = None;
+            self.deficit_since = None;
             return Some(self.profiles[self.cur_idx]);
         }
 
@@ -741,11 +767,13 @@ fn passthrough_limits_from_env() -> PassthroughLimits {
     )
 }
 
-const MIN_PROBED_TRANSCODE_WIDTH: u32 = 160;
-const MIN_PROBED_TRANSCODE_HEIGHT: u32 = 120;
+const MIN_PROBED_TRANSCODE_LONG_EDGE: u32 = 80;
+const MIN_PROBED_TRANSCODE_SHORT_EDGE: u32 = 48;
 
 fn probe_has_usable_size(probe: &VideoProbe) -> bool {
-    probe.width >= MIN_PROBED_TRANSCODE_WIDTH && probe.height >= MIN_PROBED_TRANSCODE_HEIGHT
+    let long: u32 = probe.width.max(probe.height);
+    let short: u32 = probe.width.min(probe.height);
+    long >= MIN_PROBED_TRANSCODE_LONG_EDGE && short >= MIN_PROBED_TRANSCODE_SHORT_EDGE
 }
 
 fn can_passthrough_with_limits(probe: &VideoProbe, target: Profile, limits: PassthroughLimits) -> bool {
@@ -865,7 +893,8 @@ pub(crate) fn fixed_canvas_profile(profile: Profile, max_short_edge: Option<u32>
     }
 }
 
-pub(crate) const MIN_HD_BITRATE_KBPS: u32 = 700u32;
+pub(crate) const MIN_540P_BITRATE_KBPS: u32 = 800u32;
+pub(crate) const MIN_HD_BITRATE_KBPS: u32 = 1200u32;
 
 pub(crate) fn encoder_size_for_rung(
     capture_w: u32,
@@ -880,14 +909,21 @@ pub(crate) fn encoder_size_for_rung(
         bitrate: enc_kbps,
     };
     let cap: Option<u32> = if enc_kbps < MIN_HD_BITRATE_KBPS {
-        let edge: u32 = if rung.short_edge >= 2u32 {
-            rung.short_edge
-        } else if enc_kbps <= 200u32 {
+        let bitrate_cap: u32 = if enc_kbps <= 200u32 {
             240u32
-        } else {
+        } else if enc_kbps < MIN_540P_BITRATE_KBPS {
             360u32
+        } else {
+            540u32
+        };
+        let edge: u32 = if rung.short_edge >= 2u32 {
+            rung.short_edge.min(bitrate_cap)
+        } else {
+            bitrate_cap
         };
         Some(edge)
+    } else if rung.short_edge >= 2u32 {
+        Some(rung.short_edge)
     } else {
         None
     };
@@ -904,6 +940,36 @@ fn effective_transcode_size(profile: Profile, probe: Option<&VideoProbe>) -> (u3
         }
     }
     (prof_w, prof_h)
+}
+
+fn rung_tier_label(rung: BandwidthProfile) -> &'static str {
+    if rung.short_edge >= 720u32 {
+        "720p"
+    } else if rung.short_edge >= 540u32 {
+        "540p"
+    } else if rung.short_edge >= 360u32 {
+        "360p"
+    } else if rung.short_edge > 0u32 {
+        "240p"
+    } else if rung.bitrate_kbps >= MIN_HD_BITRATE_KBPS {
+        "720p"
+    } else if rung.bitrate_kbps >= MIN_540P_BITRATE_KBPS {
+        "540p"
+    } else if rung.bitrate_kbps > 200u32 {
+        "360p"
+    } else {
+        "240p"
+    }
+}
+
+fn apply_initial_bwe_rung_info(info: &mut super::media::VideoSourceInfo, rung: BandwidthProfile) {
+    info.fps = rung.fps;
+    info.kbps = Some(rung.bitrate_kbps);
+    info.level = rung.id;
+    info.target_level = Some(rung.id);
+    info.target_kbps = Some(rung.bitrate_kbps);
+    info.target_fps = Some(rung.fps);
+    info.target_tier = Some(rung_tier_label(rung));
 }
 
 fn resolved_source_info(
@@ -928,6 +994,11 @@ fn resolved_source_info(
             level,
             restarts,
             pli_restarts,
+            reason: Some("init"),
+            target_level: None,
+            target_kbps: None,
+            target_fps: None,
+            target_tier: None,
         },
         _ => {
             // Leave width/height at (0, 0) until `update_encoded_size` parses actual H.264 SPS
@@ -941,6 +1012,11 @@ fn resolved_source_info(
                 level,
                 restarts,
                 pli_restarts,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         }
     }
@@ -1403,16 +1479,17 @@ fn update_source_info_and_metrics(
     generation: u64,
     target: ActiveEncoderTarget,
     level: u8,
+    reason: &'static str,
 ) {
     {
         let mut guard = source_info.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((g, info)) = guard.as_mut() {
             if *g == generation && !info.passthrough {
-                info.fps = target.rung.fps;
-                info.kbps = Some(target.rung.bitrate_kbps);
-                info.level = level;
-                info.restarts = 0u32;
-                info.pli_restarts = 0u32;
+                info.target_level = Some(level);
+                info.target_kbps = Some(target.rung.bitrate_kbps);
+                info.target_fps = Some(target.rung.fps);
+                info.target_tier = Some(rung_tier_label(target.rung));
+                info.reason = Some(reason);
             }
         }
     }
@@ -1454,21 +1531,33 @@ fn apply_bwe_target(
     bwe: BandwidthTarget,
     has_bwe_feedback: bool,
     now: Instant,
-) -> bool {
-    let mut changed = false;
+) -> Option<&'static str> {
+    let mut reason: Option<&'static str> = None;
     if has_bwe_feedback && !bwe.suspended {
         if let Some(mgr) = mgr {
             if let Some(new_rung) = mgr.estimate(bwe.target_kbps, now) {
+                let prev_id = current.rung.id;
                 current.rung = new_rung;
-                changed = true;
+                reason = Some(if new_rung.id < prev_id { "bwe_down" } else { "bwe_up" });
             }
         }
     }
     if current.suspended != bwe.suspended {
         current.suspended = bwe.suspended;
-        changed = true;
+        reason = Some(if bwe.suspended { "bwe_suspend" } else { "bwe_resume" });
     }
-    changed
+    reason
+}
+
+fn adapt_target_update(
+    profile: Profile,
+    prev_level: usize,
+    new_level: usize,
+    current_target: &mut ActiveEncoderTarget,
+) -> (u8, &'static str) {
+    current_target.rung = bandwidth_profile_for_adapt(profile, new_level);
+    let reason = if new_level > prev_level { "adapt_down" } else { "adapt_up" };
+    (current_target.rung.id, reason)
 }
 
 pub async fn source_with_bwe(
@@ -1499,7 +1588,7 @@ pub async fn source_with_bwe(
         let start_kbps = if bwe.target_kbps > 0u32 {
             bwe.target_kbps.min(max_kbps)
         } else {
-            profile.bitrate
+            profile.bitrate.min(DEFAULT_INITIAL_VIDEO_BITRATE_KBPS)
         };
         BandwidthProfileManager::new(hw, start_kbps, max_kbps)
     });
@@ -1539,11 +1628,7 @@ pub async fn source_with_bwe(
         .as_ref()
         .map(|mgr| mgr.max_profile().short_edge)
         .filter(|&edge| edge > 0u32);
-    let initial_level = if bwe_mgr.is_some() {
-        usize::from(initial_target.rung.id)
-    } else {
-        0usize
-    };
+    let initial_level = usize::from(initial_target.rung.id);
     let encode_fut = encode(
         source,
         profile,
@@ -1574,7 +1659,7 @@ pub async fn source_with_bwe(
                     Some(bwe) => {
                         has_bwe_feedback = true;
                         let now = Instant::now();
-                        if apply_bwe_target(
+                        if let Some(reason) = apply_bwe_target(
                             bwe_mgr.as_mut(),
                             &mut current_target,
                             bwe,
@@ -1588,6 +1673,7 @@ pub async fn source_with_bwe(
                                 generation,
                                 current_target,
                                 current_target.rung.id,
+                                reason,
                             );
                         }
                     }
@@ -1601,7 +1687,7 @@ pub async fn source_with_bwe(
                 if let Some(rx) = bwe_rx.as_ref() {
                     let bwe = *rx.borrow();
                     let now = Instant::now();
-                    if apply_bwe_target(
+                    if let Some(reason) = apply_bwe_target(
                         bwe_mgr.as_mut(),
                         &mut current_target,
                         bwe,
@@ -1615,10 +1701,12 @@ pub async fn source_with_bwe(
                             generation,
                             current_target,
                             current_target.rung.id,
+                            reason,
                         );
                     }
                 }
                 if adapt_enabled && bwe_rx.is_none() {
+                    let prev_level = adapt.level;
                     let update = adapt.sample(previous, current, start.elapsed().as_secs());
                     previous = current;
                     if let Some(new_level) = update {
@@ -1628,14 +1716,20 @@ pub async fn source_with_bwe(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .is_some_and(|(g, info)| g == generation && info.passthrough);
                         if !keep_passthrough {
-                            current_target.rung = bandwidth_profile_for_adapt(profile, new_level);
+                            let (target_level, reason) = adapt_target_update(
+                                profile,
+                                prev_level,
+                                new_level,
+                                &mut current_target,
+                            );
                             let _ = target_tx.send(current_target);
                             update_source_info_and_metrics(
                                 &source_info,
                                 &encoder_metrics,
                                 generation,
                                 current_target,
-                                new_level.min(u8::MAX as usize) as u8,
+                                target_level,
+                                reason,
                             );
                         }
                     }
@@ -1797,6 +1891,122 @@ async fn probe_source(source: Source, allow_loopback: bool) -> Option<VideoProbe
             None
         }
     }
+}
+
+const CAPTURE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+// Probe HTTP đọc tới khi có khung đầu hoặc hết CAPTURE_FIRST_FRAME_TIMEOUT; mọi byte đã đọc được giữ lại để phát lại
+// cho bộ mã hoá (một GET). Giới hạn thật là THỜI GIAN; trần byte chỉ để chặn bộ nhớ (16 MiB ≈ 10 s ở 12 Mbps), không được
+// nhỏ tới mức luồng MPEG-TS có GOP dài chưa kịp có khung giải mã được (Codex vòng 4: 1 MiB ⇒ Ok(None) ⇒ phóng lên canvas).
+const HTTP_PROBE_BUFFER_MAX: usize = 16usize * 1024usize * 1024usize;
+
+fn parse_y4m_dimensions(header: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(header).ok()?;
+    if !text.starts_with("YUV4MPEG2 ") {
+        return None;
+    }
+    let dim = |prefix: char| {
+        text.split_whitespace()
+            .find_map(|token| token.strip_prefix(prefix)?.parse::<u32>().ok())
+    };
+    let w = dim('W')?;
+    let h = dim('H')?;
+    (w > 0u32 && h > 0u32).then_some((w, h))
+}
+
+fn http_first_frame_args(input: Vec<String>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        "1",
+        "-max_alloc",
+        "16777216",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend(input);
+    args.extend(
+        [
+            "-an",
+            "-frames:v",
+            "1",
+            "-threads:v",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "yuv4mpegpipe",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    args
+}
+
+async fn probe_http_first_frame_with_timeout(
+    input: &mut source::Input,
+    timeout: Duration,
+) -> Result<Option<VideoProbe>, VideoError> {
+    if input.test || input.args.is_empty() {
+        return Ok(None);
+    }
+    let args = http_first_frame_args(input.args.clone());
+    let mut child = input.spawn_io(args).map_err(ffmpeg_spawn_error)?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(VideoError::Failed);
+    };
+    let mut reader = BufReader::new(stdout.take(PROBE_MAX_BYTES));
+    let probed = tokio::time::timeout(timeout, async {
+        let read_and_wait = async {
+            let mut header = Vec::new();
+            let read_res = reader.read_until(b'\n', &mut header).await;
+            drop(reader);
+            if matches!(read_res, Ok(n) if n > 0) {
+                if let Some((w, h)) = parse_y4m_dimensions(&header) {
+                    return Some(VideoProbe {
+                        codec_name: String::new(),
+                        profile: String::new(),
+                        has_b_frames: 0,
+                        width: w,
+                        height: h,
+                        fps: None,
+                        bit_rate_kbps: None,
+                        pix_fmt: None,
+                    });
+                }
+            }
+            let _ = child.wait().await;
+            None
+        };
+        let feed = async {
+            input.feed_http_probe_prefix(&mut stdin, HTTP_PROBE_BUFFER_MAX).await;
+            drop(stdin);
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            res = read_and_wait => res,
+            _ = feed => None,
+        }
+    })
+    .await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    match probed {
+        Ok(probe) => Ok(probe),
+        Err(_) => Err(VideoError::Failed),
+    }
+}
+
+async fn probe_http_first_frame(input: &mut source::Input) -> Result<Option<VideoProbe>, VideoError> {
+    probe_http_first_frame_with_timeout(input, CAPTURE_FIRST_FRAME_TIMEOUT).await
 }
 
 fn effective_box_smooth_short_edge(rung: BandwidthProfile) -> usize {
@@ -2026,7 +2236,8 @@ async fn write_pli_idr_burst(
 // A watch slot bounds buffering to the latest decoded frame.
 #[allow(clippy::too_many_arguments)]
 async fn run_transcoder(
-    source: Source,
+    source: Option<Source>,
+    prepared_input: Option<source::Input>,
     profile: Profile,
     generation: u64,
     allow_loopback: bool,
@@ -2046,7 +2257,13 @@ async fn run_transcoder(
         } else {
             fixed_canvas_profile(profile, max_canvas_short_edge)
         };
-        let mut input = source::Input::prepare(source, allow_loopback).await.map_err(|_| VideoError::Failed)?;
+        let mut input = match prepared_input {
+            Some(input) => input,
+            None => {
+                let src = source.ok_or(VideoError::Failed)?;
+                source::Input::prepare(src, allow_loopback).await.map_err(|_| VideoError::Failed)?
+            }
+        };
         let input_args = if input.test {
             vec!["-re".into(), "-f".into(), "lavfi".into(), "-i".into(),
                 format!("testsrc2=size={}x{}:rate={}", capture_profile.width, capture_profile.height, capture_profile.fps)]
@@ -2063,13 +2280,11 @@ async fn run_transcoder(
         let stdout = capture.stdout.take().ok_or(VideoError::Failed)?;
         let mut reader = BufReader::new(stdout);
         let mut header = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_until(b'\n', &mut header))
+        tokio::time::timeout(CAPTURE_FIRST_FRAME_TIMEOUT, reader.read_until(b'\n', &mut header))
             .await.map_err(|_| VideoError::Failed)?.map_err(|_| VideoError::Failed)?;
-        let text = std::str::from_utf8(&header).map_err(|_| VideoError::Failed)?;
-        let dimension = |prefix: char| text.split_whitespace().find_map(|v| v.strip_prefix(prefix)?.parse::<usize>().ok());
-        let (width, height) = (dimension('W').ok_or(VideoError::Failed)?, dimension('H').ok_or(VideoError::Failed)?);
-        if !text.starts_with("YUV4MPEG2 ") || width == 0 || height == 0
-            || width > capture_profile.width as usize || height > capture_profile.height as usize {
+        let (w_u32, h_u32) = parse_y4m_dimensions(&header).ok_or(VideoError::Failed)?;
+        let (width, height) = (w_u32 as usize, h_u32 as usize);
+        if width > capture_profile.width as usize || height > capture_profile.height as usize {
             return Err(VideoError::Failed);
         }
         let frame_size = width * height * 3 / 2;
@@ -2088,7 +2303,7 @@ async fn run_transcoder(
         #[derive(Clone, Copy)]
         enum FeedExit {
             Done,
-            RestartProfile(Profile),
+            RestartProfile(Profile, u8),
         }
 
         {
@@ -2099,8 +2314,11 @@ async fn run_transcoder(
         let capture_dims: (u32, u32) = (width as u32, height as u32);
         let initial_target = *target_rx.borrow();
         let mut enc_profile = initial_encoder_profile(capture_dims, initial_target.rung, max_kbps);
+        let mut enc_level: u8 = initial_target.rung.id;
+        let mut enc_restarts: u32 = 0u32;
         loop {
             let enc_profile_cur = enc_profile;
+            let mut applied_pending: Option<(Profile, u8, u32)> = Some((enc_profile_cur, enc_level, enc_restarts));
             first_key_sent.store(false, Ordering::Release);
             let gop = persistent_encoder_gop(enc_profile_cur);
             let enc_args = persistent_encoder_args_for_input(enc_profile_cur, Some(capture_dims), encoder);
@@ -2223,7 +2441,7 @@ async fn run_transcoder(
                                     Instant::now(),
                                 ) {
                                     drop(enc_stdin);
-                                    return Ok::<FeedExit, VideoError>(FeedExit::RestartProfile(next_profile));
+                                    return Ok::<FeedExit, VideoError>(FeedExit::RestartProfile(next_profile, current_target.rung.id));
                                 }
                                 if was_suspended && !current_target.suspended {
                                     if let Some(ref frame) = latest_frame {
@@ -2250,7 +2468,7 @@ async fn run_transcoder(
                                 Instant::now(),
                             ) {
                                 drop(enc_stdin);
-                                return Ok::<FeedExit, VideoError>(FeedExit::RestartProfile(next_profile));
+                                return Ok::<FeedExit, VideoError>(FeedExit::RestartProfile(next_profile, current_target.rung.id));
                             }
                         }
                         _ = pace.tick(), if !current_target.suspended && latest_frame.is_some() => {
@@ -2350,7 +2568,15 @@ async fn run_transcoder(
                     };
                     buffer.extend_from_slice(&chunk[..n]);
                     for frame in access_units(&mut buffer, n == 0, generation) {
-                        update_encoded_size(source_info, generation, &frame.bytes);
+                        if let Some((enc_w, enc_h)) = encoded_size(&frame.bytes) {
+                            apply_encoded_size_and_profile(
+                                source_info,
+                                generation,
+                                enc_w,
+                                enc_h,
+                                &mut applied_pending,
+                            );
+                        }
                         let key = frame.key;
                         if key {
                             first_key_sent.store(true, Ordering::Release);
@@ -2407,10 +2633,12 @@ async fn run_transcoder(
             let _ = child.wait().await;
             match res {
                 Ok(FeedExit::Done) => break Ok(()),
-                Ok(FeedExit::RestartProfile(next_profile)) => {
+                Ok(FeedExit::RestartProfile(next_profile, next_level)) => {
                     enc_profile = next_profile;
+                    enc_level = next_level;
+                    enc_restarts = enc_restarts.saturating_add(1u32);
                     let mut m = encoder_metrics.lock().unwrap_or_else(|e| e.into_inner());
-                    m.encoder_restarts = m.encoder_restarts.saturating_add(1u32);
+                    m.encoder_restarts = enc_restarts;
                 }
                 Err(err) => break Err(err),
             }
@@ -2543,23 +2771,48 @@ fn encoded_size(bytes: &[u8]) -> Option<(u32, u32)> {
     encoded_sps_info(bytes).map(|(w, h, _)| (w, h))
 }
 
+fn apply_encoded_size_and_profile(
+    source_info: &Mutex<Option<(u64, super::media::VideoSourceInfo)>>,
+    generation: u64,
+    width: u32,
+    height: u32,
+    applied_pending: &mut Option<(Profile, u8, u32)>,
+) {
+    if let Some((_, info)) = source_info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .filter(|(g, _)| *g == generation)
+    {
+        info.width = width;
+        info.height = height;
+        if !info.passthrough {
+            if let Some((applied, level, restarts)) = applied_pending.take() {
+                info.fps = applied.fps;
+                info.kbps = Some(applied.bitrate);
+                info.level = level;
+                info.restarts = restarts;
+                info.pli_restarts = 0u32;
+            }
+        }
+    }
+}
+
 fn update_encoded_size(
     source_info: &Mutex<Option<(u64, super::media::VideoSourceInfo)>>,
     generation: u64,
     bytes: &[u8],
 ) {
     if let Some((width, height)) = encoded_size(bytes) {
-        if let Some((_, info)) = source_info.lock().unwrap_or_else(|e| e.into_inner())
-            .as_mut().filter(|(g, _)| *g == generation) {
-            info.width = width;
-            info.height = height;
-        }
+        let mut none = None;
+        apply_encoded_size_and_profile(source_info, generation, width, height, &mut none);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_once(
-    source: Source,
+    source: Option<Source>,
+    prepared_input: Option<source::Input>,
     profile: Profile,
     generation: u64,
     allow_loopback: bool,
@@ -2575,14 +2828,20 @@ async fn run_ffmpeg_once(
 ) -> (Result<(), VideoError>, u64) {
     if let VideoMode::Transcode(encoder) = mode {
         if let (Some(target_rx), Some(encoder_metrics)) = (target_rx, encoder_metrics) {
-            return run_transcoder(source, profile, generation, allow_loopback, encoder, probe,
+            return run_transcoder(source, prepared_input, profile, generation, allow_loopback, encoder, probe,
                 max_canvas_short_edge, tx, first_key_sent, key_req, source_info, target_rx, encoder_metrics).await;
         }
         return (Err(VideoError::Failed), 0u64);
     }
-    let mut input = match source::Input::prepare(source, allow_loopback).await {
-        Ok(input) => input,
-        Err(()) => return (Err(VideoError::Failed), 0u64),
+    let mut input = match prepared_input {
+        Some(input) => input,
+        None => {
+            let Some(src) = source else { return (Err(VideoError::Failed), 0u64); };
+            match source::Input::prepare(src, allow_loopback).await {
+                Ok(input) => input,
+                Err(()) => return (Err(VideoError::Failed), 0u64),
+            }
+        }
     };
     let args = if input.test {
         vec![
@@ -2642,6 +2901,35 @@ async fn run_ffmpeg_once(
     (result.map(|_| ()), emitted)
 }
 
+fn browser_probe_for_size(width: u32, height: u32) -> VideoProbe {
+    VideoProbe {
+        codec_name: "mjpeg".to_owned(),
+        profile: String::new(),
+        has_b_frames: 0,
+        width,
+        height,
+        fps: Some(super::browser_cam::FEED_FPS as f64),
+        bit_rate_kbps: None,
+        pix_fmt: None,
+    }
+}
+
+fn should_reopen_browser_for_late_frame(
+    dims: Option<(u32, u32)>,
+    profile: Profile,
+    canvas: Profile,
+) -> Option<VideoProbe> {
+    let (w, h) = dims?;
+    let late_probe = browser_probe_for_size(w, h);
+    if !probe_has_usable_size(&late_probe) {
+        return None;
+    }
+    let (eff_w, eff_h) = effective_transcode_size(profile, Some(&late_probe));
+    let canvas_w: u32 = (canvas.width & !1u32).max(2u32);
+    let canvas_h: u32 = (canvas.height & !1u32).max(2u32);
+    (eff_w < canvas_w || eff_h < canvas_h).then_some(late_probe)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn encode(
     source: Source,
@@ -2662,14 +2950,38 @@ async fn encode(
     let passthrough_enabled = video_passthrough_enabled();
     let limits = passthrough_limits_from_env();
     let cache_key = probe_cache_key(&source);
-    let (probe, passthrough_blocked) = if passthrough_enabled {
+    let mut source = Some(source);
+    let mut prepared_input: Option<source::Input> = None;
+    let browser_feed = match source.as_ref() {
+        Some(Source::Browser(feed)) => Some(Arc::clone(feed)),
+        _ => None,
+    };
+    let is_http = matches!(
+        source.as_ref(),
+        Some(Source::Network(url)) if matches!(url.scheme(), "http" | "https")
+    );
+    let (mut probe, passthrough_blocked) = if let Some(feed) = browser_feed.as_ref() {
+        let probed = feed
+            .wait_first_frame_dimensions()
+            .await
+            .map(|(w, h)| browser_probe_for_size(w, h));
+        (probed, true)
+    } else if is_http {
+        let http_source = source.take().ok_or(VideoError::Failed)?;
+        let mut input = source::Input::prepare(http_source, allow_loopback)
+            .await
+            .map_err(|_| VideoError::Failed)?;
+        let probed = probe_http_first_frame(&mut input).await?;
+        prepared_input = Some(input);
+        (probed, true)
+    } else if passthrough_enabled {
         if let Some(key) = cache_key {
             if let Some(cached) = probe_cache_get(&key) {
                 cached
             } else {
-                let probed = match source.replay() {
-                    Ok(replayed) => probe_source(replayed, allow_loopback).await,
-                    Err(()) => None,
+                let probed = match source.as_ref().and_then(|s| s.replay().ok()) {
+                    Some(replayed) => probe_source(replayed, allow_loopback).await,
+                    None => None,
                 };
                 probe_cache_put(key, probed.clone());
                 (probed, false)
@@ -2690,16 +3002,15 @@ async fn encode(
     let initial_target = *target_rx.borrow();
     let mut initial_info = resolved_source_info(mode, profile, probe.as_ref(), level, 0u32, 0u32);
     if mode != VideoMode::Passthrough && use_bwe_rung_info {
-        initial_info.fps = initial_target.rung.fps;
-        initial_info.kbps = Some(initial_target.rung.bitrate_kbps);
-        initial_info.level = initial_target.rung.id;
+        apply_initial_bwe_rung_info(&mut initial_info, initial_target.rung);
     }
     *source_info.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, initial_info));
 
     if mode == VideoMode::Passthrough {
-        let replayed = source.replay().map_err(|_| VideoError::Failed)?;
+        let replayed = source.as_ref().ok_or(VideoError::Failed)?.replay().map_err(|_| VideoError::Failed)?;
         let (res, emitted) = run_ffmpeg_once(
-            replayed,
+            Some(replayed),
+            None,
             profile,
             generation,
             allow_loopback,
@@ -2727,17 +3038,17 @@ async fn encode(
                 0u32,
                 0u32,
             );
+            fallback_info.reason = Some("fallback_transcode");
             if use_bwe_rung_info {
-                fallback_info.fps = initial_target.rung.fps;
-                fallback_info.kbps = Some(initial_target.rung.bitrate_kbps);
-                fallback_info.level = initial_target.rung.id;
+                apply_initial_bwe_rung_info(&mut fallback_info, initial_target.rung);
             }
             *source_info.lock().unwrap_or_else(|e| e.into_inner()) = Some((
                 generation,
                 fallback_info,
             ));
             return run_ffmpeg_once(
-                source,
+                source.take(),
+                None,
                 profile,
                 generation,
                 allow_loopback,
@@ -2757,23 +3068,75 @@ async fn encode(
         return res;
     }
 
-    run_ffmpeg_once(
-        source,
-        profile,
-        generation,
-        allow_loopback,
-        mode,
-        probe.as_ref(),
-        max_canvas_short_edge,
-        tx,
-        first_key_sent,
-        key_req,
-        source_info,
-        Some(target_rx),
-        Some(encoder_metrics),
-    )
-    .await
-    .0
+    let mut late_browser_feed = if probe.is_none() { browser_feed } else { None };
+    let canvas = fixed_canvas_profile(profile, max_canvas_short_edge);
+    loop {
+        let run_input = prepared_input.take();
+        let run_source = if run_input.is_some() {
+            None
+        } else if late_browser_feed.is_some() {
+            Some(
+                source
+                    .as_ref()
+                    .ok_or(VideoError::Failed)?
+                    .replay()
+                    .map_err(|_| VideoError::Failed)?,
+            )
+        } else {
+            source.take()
+        };
+        let run_fut = run_ffmpeg_once(
+            run_source,
+            run_input,
+            profile,
+            generation,
+            allow_loopback,
+            mode,
+            probe.as_ref(),
+            max_canvas_short_edge,
+            tx,
+            first_key_sent,
+            key_req,
+            source_info,
+            Some(target_rx.clone()),
+            Some(encoder_metrics),
+        );
+        let Some(feed) = late_browser_feed.take() else {
+            return run_fut.await.0;
+        };
+        let next_probe = {
+            tokio::pin!(run_fut);
+            let mut dims_rx = feed.subscribe_frame_dimensions();
+            let mut late_pending = true;
+            loop {
+                let current_dims = if late_pending {
+                    *dims_rx.borrow_and_update()
+                } else {
+                    None
+                };
+                if let Some((w, h)) = current_dims {
+                    let candidate = browser_probe_for_size(w, h);
+                    if probe_has_usable_size(&candidate) {
+                        late_pending = false;
+                        if let Some(next_probe) =
+                            should_reopen_browser_for_late_frame(Some((w, h)), profile, canvas)
+                        {
+                            break next_probe;
+                        }
+                    }
+                }
+                tokio::select! {
+                    res = &mut run_fut => return res.0,
+                    changed = dims_rx.changed(), if late_pending => {
+                        if changed.is_err() {
+                            late_pending = false;
+                        }
+                    }
+                }
+            }
+        };
+        probe = Some(next_probe);
+    }
 }
 pub const DEFAULT_SNAPSHOT_HOLD: Duration = Duration::from_secs(15);
 const MAX_STREAM_VIEWERS: usize = 2;
@@ -4699,6 +5062,11 @@ mod tests {
                 level: 0,
                 restarts: 0,
                 pli_restarts: 0,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         );
         assert_eq!(
@@ -4723,6 +5091,11 @@ mod tests {
                 level: 1,
                 restarts: 2,
                 pli_restarts: 1,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         );
         assert_eq!(
@@ -4746,6 +5119,11 @@ mod tests {
                 level: 0,
                 restarts: 0,
                 pli_restarts: 0,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         );
         assert_eq!(
@@ -4769,6 +5147,11 @@ mod tests {
                 level: 0,
                 restarts: 0,
                 pli_restarts: 0,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         );
 
@@ -4781,6 +5164,11 @@ mod tests {
             level: 2u8,
             restarts: 3u32,
             pli_restarts: 1u32,
+            reason: Some("init"),
+            target_level: None,
+            target_kbps: None,
+            target_fps: None,
+            target_tier: None,
         };
         assert_eq!(
             resolved_source_info(VideoMode::Passthrough, profile, None, 2, 3, 1),
@@ -4826,6 +5214,11 @@ mod tests {
                 level: 0u8,
                 restarts: 1u32,
                 pli_restarts: 1u32,
+                reason: Some("init"),
+                target_level: None,
+                target_kbps: None,
+                target_fps: None,
+                target_tier: None,
             }
         );
         assert_eq!(effective_transcode_size(large_profile, Some(&smaller_probe)), (640u32, 360u32));
@@ -5371,16 +5764,16 @@ mod tests {
 
         let x264 = source_args_for(input.clone(), profile, VideoEncoder::Libx264);
         assert!(x264.windows(2).any(|w| w == ["-preset", "superfast"]));
-        assert!(x264.windows(2).any(|w| w == ["-b:v", "900k"]));
-        assert!(x264.windows(2).any(|w| w == ["-maxrate", "900k"]));
-        assert!(x264.windows(2).any(|w| w == ["-bufsize", "1800k"]));
+        assert!(x264.windows(2).any(|w| w == ["-b:v", "2500k"]));
+        assert!(x264.windows(2).any(|w| w == ["-maxrate", "2500k"]));
+        assert!(x264.windows(2).any(|w| w == ["-bufsize", "5000k"]));
         assert!(x264.windows(2).any(|w| w == ["-g", "72"]));
         assert!(x264.windows(2).any(|w| w == ["-keyint_min", "36"]));
 
         let vt = source_args_for(input, profile, VideoEncoder::H264VideoToolbox);
-        assert!(vt.windows(2).any(|w| w == ["-b:v", "900k"]));
-        assert!(vt.windows(2).any(|w| w == ["-maxrate", "900k"]));
-        assert!(vt.windows(2).any(|w| w == ["-bufsize", "1800k"]));
+        assert!(vt.windows(2).any(|w| w == ["-b:v", "2500k"]));
+        assert!(vt.windows(2).any(|w| w == ["-maxrate", "2500k"]));
+        assert!(vt.windows(2).any(|w| w == ["-bufsize", "5000k"]));
         assert!(vt.windows(2).any(|w| w == ["-g", "72"]));
         assert!(!vt.iter().any(|a| a == "-forced-idr"));
     }
@@ -5394,15 +5787,15 @@ mod tests {
                 width: 1280,
                 height: 720,
                 fps: 24,
-                bitrate: 900,
+                bitrate: 2500,
             }
         );
 
         let max_kbps = Profile::from_settings(&serde_json::json!({
-            "video": { "bitrate_kbps": 2000 }
+            "video": { "bitrate_kbps": 2500 }
         }))
         .unwrap();
-        assert_eq!(max_kbps.bitrate, 2000);
+        assert_eq!(max_kbps.bitrate, 2500);
 
         let min_kbps = Profile::from_settings(&serde_json::json!({
             "video": { "bitrate_kbps": 50 }
@@ -5411,7 +5804,7 @@ mod tests {
         assert_eq!(min_kbps.bitrate, 50);
 
         assert!(Profile::from_settings(&serde_json::json!({
-            "video": { "bitrate_kbps": 2001 }
+            "video": { "bitrate_kbps": 2501 }
         }))
         .is_err());
         assert!(Profile::from_settings(&serde_json::json!({
@@ -5711,12 +6104,17 @@ mod tests {
 
     #[test]
     fn bandwidth_profile_manager_sw_9_and_hw_16_rungs_and_hysteresis() {
-        assert_eq!(SW_BANDWIDTH_PROFILES.len(), 9);
-        assert_eq!(HW_BANDWIDTH_PROFILES.len(), 16);
+        assert_eq!(SW_BANDWIDTH_PROFILES.len(), 19);
+        assert_eq!(HW_BANDWIDTH_PROFILES.len(), 19);
         assert_eq!(SW_BANDWIDTH_PROFILES[0], BandwidthProfile { id: 1, bitrate_kbps: 30, fps: 8, short_edge: 240, audio_kbps: 32 });
-        assert_eq!(SW_BANDWIDTH_PROFILES[8], BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 360, audio_kbps: 64 });
-        assert_eq!(HW_BANDWIDTH_PROFILES[9], BandwidthProfile { id: 10, bitrate_kbps: 900, fps: 30, short_edge: 0, audio_kbps: 64 });
+        assert_eq!(SW_BANDWIDTH_PROFILES[8], BandwidthProfile { id: 9, bitrate_kbps: 800, fps: 24, short_edge: 540, audio_kbps: 64 });
+        assert_eq!(SW_BANDWIDTH_PROFILES[12], BandwidthProfile { id: 13, bitrate_kbps: 1200, fps: 24, short_edge: 0, audio_kbps: 64 });
+        assert_eq!(SW_BANDWIDTH_PROFILES[15], BandwidthProfile { id: 16, bitrate_kbps: 1500, fps: 24, short_edge: 0, audio_kbps: 64 });
+        assert_eq!(SW_BANDWIDTH_PROFILES[18], BandwidthProfile { id: 19, bitrate_kbps: 2500, fps: 24, short_edge: 0, audio_kbps: 64 });
+        assert_eq!(HW_BANDWIDTH_PROFILES[9], BandwidthProfile { id: 10, bitrate_kbps: 900, fps: 30, short_edge: 540, audio_kbps: 64 });
+        assert_eq!(HW_BANDWIDTH_PROFILES[12], BandwidthProfile { id: 13, bitrate_kbps: 1200, fps: 30, short_edge: 0, audio_kbps: 64 });
         assert_eq!(HW_BANDWIDTH_PROFILES[15], BandwidthProfile { id: 16, bitrate_kbps: 1500, fps: 30, short_edge: 0, audio_kbps: 64 });
+        assert_eq!(HW_BANDWIDTH_PROFILES[18], BandwidthProfile { id: 19, bitrate_kbps: 2500, fps: 30, short_edge: 0, audio_kbps: 64 });
 
         let t0 = Instant::now();
         let mut sw = BandwidthProfileManager::new(false, 800, 800);
@@ -5758,14 +6156,32 @@ mod tests {
         assert_eq!(reset_mgr.estimate(800, t0 + Duration::from_secs(22)), None);
         assert_eq!(reset_mgr.estimate(550, t0 + Duration::from_secs(23)).map(|p| p.id), Some(6u8));
 
-        // HW 16 rungs up to 1500 kbps.
+        // SW & HW 19 rungs up to 2500 kbps (and rung 13 = 1200 kbps, rung 16 = 1500 kbps).
+        let mut sw_top = BandwidthProfileManager::new(false, 2100, 2500);
+        assert_eq!(sw_top.current().id, 18u8);
+        assert_eq!(sw_top.estimate(2500, t0), None);
+        let sw_max = sw_top.estimate(2500, t0 + Duration::from_secs(2)).expect("SW should reach rung 19");
+        assert_eq!(sw_max.id, 19u8);
+        assert_eq!(sw_max.bitrate_kbps, 2500u32);
+        assert_eq!(sw_max.fps, 24u32);
+        assert_eq!(sw_max.short_edge, 0u32);
+
         let mut hw = BandwidthProfileManager::new(true, 1400, 1500);
         assert_eq!(hw.current().id, 15u8);
         assert_eq!(hw.estimate(1500, t0), None);
-        let top = hw.estimate(1500, t0 + Duration::from_secs(2)).expect("HW should reach rung 16");
-        assert_eq!(top.id, 16u8);
-        assert_eq!(top.bitrate_kbps, 1500u32);
-        assert_eq!(top.short_edge, 0u32);
+        let top16 = hw.estimate(1500, t0 + Duration::from_secs(2)).expect("HW should reach rung 16");
+        assert_eq!(top16.id, 16u8);
+        assert_eq!(top16.bitrate_kbps, 1500u32);
+        assert_eq!(top16.short_edge, 0u32);
+
+        let mut hw_top = BandwidthProfileManager::new(true, 2100, 2500);
+        assert_eq!(hw_top.current().id, 18u8);
+        assert_eq!(hw_top.estimate(2500, t0), None);
+        let top19 = hw_top.estimate(2500, t0 + Duration::from_secs(2)).expect("HW should reach rung 19");
+        assert_eq!(top19.id, 19u8);
+        assert_eq!(top19.bitrate_kbps, 2500u32);
+        assert_eq!(top19.fps, 30u32);
+        assert_eq!(top19.short_edge, 0u32);
     }
 
     #[test]
@@ -5988,7 +6404,7 @@ mod tests {
             target_kbps: 0u32,
             suspended: false,
         };
-        assert!(!apply_bwe_target(Some(&mut mgr), &mut current, sentinel, false, t0));
+        assert_eq!(apply_bwe_target(Some(&mut mgr), &mut current, sentinel, false, t0), None);
         assert_eq!(current.rung.id, 9u8);
         assert_eq!(current.rung.fps, 24u32);
 
@@ -5996,7 +6412,10 @@ mod tests {
             target_kbps: 200u32,
             suspended: false,
         };
-        assert!(apply_bwe_target(Some(&mut mgr), &mut current, real_low, true, t0 + Duration::from_secs(1)));
+        assert_eq!(
+            apply_bwe_target(Some(&mut mgr), &mut current, real_low, true, t0 + Duration::from_secs(1)),
+            Some("bwe_down")
+        );
         assert_eq!(current.rung.id, 3u8);
         assert!(!current.suspended);
 
@@ -6004,7 +6423,10 @@ mod tests {
             target_kbps: 0u32,
             suspended: true,
         };
-        assert!(apply_bwe_target(Some(&mut mgr), &mut current, suspend_target, true, t0 + Duration::from_secs(2)));
+        assert_eq!(
+            apply_bwe_target(Some(&mut mgr), &mut current, suspend_target, true, t0 + Duration::from_secs(2)),
+            Some("bwe_suspend")
+        );
         assert!(current.suspended);
         assert_eq!(current.rung.id, 3u8);
     }
@@ -6099,8 +6521,12 @@ mod tests {
         let odd = Profile { width: 641, height: 361, fps: 24, bitrate: 500 };
         assert_eq!(fixed_canvas_profile(odd, None), Profile { width: 640, height: 360, ..odd });
 
-        assert_eq!(BandwidthProfileManager::new(false, 800u32, 900u32).max_profile().short_edge, 360u32);
-        assert_eq!(BandwidthProfileManager::new(true, 900u32, 900u32).max_profile().short_edge, 0u32);
+        assert_eq!(BandwidthProfileManager::new(false, 700u32, 700u32).max_profile().short_edge, 360u32);
+        assert_eq!(BandwidthProfileManager::new(true, 700u32, 700u32).max_profile().short_edge, 360u32);
+        assert_eq!(BandwidthProfileManager::new(false, 800u32, 900u32).max_profile().short_edge, 540u32);
+        assert_eq!(BandwidthProfileManager::new(true, 900u32, 900u32).max_profile().short_edge, 540u32);
+        assert_eq!(BandwidthProfileManager::new(false, 1500u32, 1500u32).max_profile().short_edge, 0u32);
+        assert_eq!(BandwidthProfileManager::new(true, 1500u32, 1500u32).max_profile().short_edge, 0u32);
 
         let tiny = VideoProbe {
             codec_name: "h264".into(),
@@ -6153,10 +6579,18 @@ mod tests {
             y4m_header_with_fps(b"YUV4MPEG2 W1280 H720 F30000:1001 Ip\n", 15u32),
             b"YUV4MPEG2 W1280 H720 F15:1 Ip\n"
         );
+        assert_eq!(MIN_540P_BITRATE_KBPS, 800u32);
+        assert_eq!(MIN_HD_BITRATE_KBPS, 1200u32);
         assert_eq!(
             encoder_size_for_rung(1280u32, 720u32, HW_BANDWIDTH_PROFILES[9], HW_BANDWIDTH_PROFILES[9].bitrate_kbps),
+            (960u32, 540u32)
+        );
+        assert_eq!(
+            encoder_size_for_rung(1280u32, 720u32, HW_BANDWIDTH_PROFILES[12], HW_BANDWIDTH_PROFILES[12].bitrate_kbps),
             (1280u32, 720u32)
         );
+        let fallback_900 = BandwidthProfile { id: 100, bitrate_kbps: 900, fps: 24, short_edge: 0, audio_kbps: 64 };
+        assert_eq!(encoder_size_for_rung(1280u32, 720u32, fallback_900, 900u32), (960u32, 540u32));
         let fallback_400 = BandwidthProfile { id: 99, bitrate_kbps: 400, fps: 15, short_edge: 0, audio_kbps: 64 };
         assert_eq!(encoder_size_for_rung(1280u32, 720u32, fallback_400, 400u32), (640u32, 360u32));
         let fallback_150 = BandwidthProfile { id: 98, bitrate_kbps: 150, fps: 10, short_edge: 0, audio_kbps: 32 };
@@ -6294,25 +6728,27 @@ mod tests {
         let dims = (1280u32, 720u32);
         let rung10 = HW_BANDWIDTH_PROFILES[9];
         let clean = initial_encoder_profile(dims, rung10, 900u32);
-        assert_eq!(clean, Profile { width: 1280, height: 720, fps: 30, bitrate: 900 });
+        assert_eq!(clean, Profile { width: 960, height: 540, fps: 30, bitrate: 900 });
         assert_eq!(classify_encoder_mismatch(rung10, clean, dims, 900u32), None);
 
         // Config ceiling 1500 kbps with initial BWE rung 900 must start at 900 kbps, not 1500.
         let capped = initial_encoder_profile(dims, rung10, 1500u32);
-        assert_eq!(capped, Profile { width: 1280, height: 720, fps: 30, bitrate: 900 });
+        assert_eq!(capped, Profile { width: 960, height: 540, fps: 30, bitrate: 900 });
         assert_eq!(classify_encoder_mismatch(rung10, capped, dims, 1500u32), None);
 
-        // SW max rung (800 kbps) with config ceiling 1500 must start at 800 kbps, not 1500.
-        let sw_top = SW_BANDWIDTH_PROFILES[8];
+        // SW rung 9 (800 kbps) with config ceiling 1500 must start at 800 kbps / 540p (not upscaling 360p).
+        let sw_9 = SW_BANDWIDTH_PROFILES[8];
         let sw_dims = (640u32, 360u32);
-        let sw_capped = initial_encoder_profile(sw_dims, sw_top, 1500u32);
+        let sw_capped = initial_encoder_profile(sw_dims, sw_9, 1500u32);
         assert_eq!(sw_capped, Profile { width: 640, height: 360, fps: 24, bitrate: 800 });
-        let sw_hd_capped = initial_encoder_profile(dims, sw_top, 1500u32);
-        assert_eq!(sw_hd_capped, Profile { width: 1280, height: 720, fps: 24, bitrate: 800 });
+        let sw_540_capped = initial_encoder_profile(dims, sw_9, 1500u32);
+        assert_eq!(sw_540_capped, Profile { width: 960, height: 540, fps: 24, bitrate: 800 });
 
-        // Config ceiling 900 clamps higher BWE rung (1500 kbps) down to 900 kbps.
+        // Config ceiling 900 clamps higher BWE rung (1500 kbps) down to 900 kbps / 540p.
         let rung16 = HW_BANDWIDTH_PROFILES[15];
-        assert_eq!(initial_encoder_profile(dims, rung16, 900u32).bitrate, 900u32);
+        let clamped_900 = initial_encoder_profile(dims, rung16, 900u32);
+        assert_eq!(clamped_900.bitrate, 900u32);
+        assert_eq!((clamped_900.width, clamped_900.height), (960u32, 540u32));
 
         let rung4 = HW_BANDWIDTH_PROFILES[3];
         let degraded = initial_encoder_profile(dims, rung4, 900u32);
@@ -6329,13 +6765,19 @@ mod tests {
         let rung8 = HW_BANDWIDTH_PROFILES[7];
         assert_eq!(
             classify_encoder_mismatch(rung8, enc_500_360, dims, 900u32),
-            Some(EncoderMismatch::Urgent(Profile { width: 1280, height: 720, fps: 24, bitrate: 700 }))
+            Some(EncoderMismatch::Converge(Profile { width: 640, height: 360, fps: 24, bitrate: 700 }))
         );
 
-        let enc_700_720 = Profile { width: 1280, height: 720, fps: 24, bitrate: 700 };
+        let enc_700_360 = Profile { width: 640, height: 360, fps: 24, bitrate: 700 };
         assert_eq!(
-            classify_encoder_mismatch(rung10, enc_700_720, dims, 900u32),
-            Some(EncoderMismatch::Converge(Profile { width: 1280, height: 720, fps: 30, bitrate: 900 }))
+            classify_encoder_mismatch(rung10, enc_700_360, dims, 900u32),
+            Some(EncoderMismatch::Urgent(Profile { width: 960, height: 540, fps: 30, bitrate: 900 }))
+        );
+
+        let rung13 = HW_BANDWIDTH_PROFILES[12];
+        assert_eq!(
+            classify_encoder_mismatch(rung13, clean, dims, 1500u32),
+            Some(EncoderMismatch::Urgent(Profile { width: 1280, height: 720, fps: 30, bitrate: 1200 }))
         );
     }
 
@@ -6344,10 +6786,10 @@ mod tests {
         let dims = (1280u32, 720u32);
         let t0 = Instant::now();
 
-        // 1. Steady 720p/700 kbps recovers to 720p/900 kbps even though 900 < 700 * 1.5.
+        // 1. Steady 360p/700 kbps recovers to 540p/900 kbps (2s BWE climb + 3s Urgent size-change hold = 5000ms).
         let mut mgr_700 = BandwidthProfileManager::new(true, 700u32, 900u32);
         let mut enc_700 = initial_encoder_profile(dims, mgr_700.current(), 900u32);
-        assert_eq!(enc_700, Profile { width: 1280, height: 720, fps: 24, bitrate: 700 });
+        assert_eq!(enc_700, Profile { width: 640, height: 360, fps: 24, bitrate: 700 });
         let mut tracker_700 = EncoderRestartTracker::default();
         let mut restarts_700 = 0u32;
         let mut enc_700_reached_900_ms: Option<u64> = None;
@@ -6365,11 +6807,11 @@ mod tests {
             }
         }
         assert_eq!(mgr_700.current().id, 10u8);
-        assert_eq!(enc_700, Profile { width: 1280, height: 720, fps: 30, bitrate: 900 });
+        assert_eq!(enc_700, Profile { width: 960, height: 540, fps: 30, bitrate: 900 });
         assert_eq!(restarts_700, 1u32);
-        assert_eq!(enc_700_reached_900_ms, Some(6000u64));
+        assert_eq!(enc_700_reached_900_ms, Some(5000u64));
 
-        // 2. Recovery from 300 kbps -> 900 kbps converges encoder all the way to 720p/900 kbps.
+        // 2. Recovery from 300 kbps -> 900 kbps converges encoder all the way to 540p/900 kbps.
         let mut mgr_300 = BandwidthProfileManager::new(true, 300u32, 900u32);
         let mut enc_300 = initial_encoder_profile(dims, mgr_300.current(), 900u32);
         assert_eq!(enc_300, Profile { width: 640, height: 360, fps: 15, bitrate: 300 });
@@ -6394,16 +6836,16 @@ mod tests {
             }
         }
         assert_eq!(mgr_300.current().id, 10u8);
-        assert_eq!(enc_300, Profile { width: 1280, height: 720, fps: 30, bitrate: 900 });
+        assert_eq!(enc_300, Profile { width: 960, height: 540, fps: 30, bitrate: 900 });
         assert_eq!(restarts_300, 1u32);
         assert_eq!(bwe_300_reached_900_ms, Some(6500u64));
         assert_eq!(enc_300_reached_900_ms, Some(7250u64));
 
-        // 3. Transient <4s bump does not trigger an unnecessary converge restart.
+        // 3. Transient <3s bump does not trigger an unnecessary urgent restart.
         let mut tracker_blip = EncoderRestartTracker::default();
         let rung10 = ActiveEncoderTarget { rung: HW_BANDWIDTH_PROFILES[9], suspended: false };
         let rung8 = ActiveEncoderTarget { rung: HW_BANDWIDTH_PROFILES[7], suspended: false };
-        let base_700 = Profile { width: 1280, height: 720, fps: 24, bitrate: 700 };
+        let base_700 = Profile { width: 640, height: 360, fps: 24, bitrate: 700 };
         assert_eq!(tracker_blip.poll(rung10, base_700, dims, 900u32, t0), None);
         assert_eq!(tracker_blip.poll(rung10, base_700, dims, 900u32, t0 + Duration::from_secs(2)), None);
         assert_eq!(tracker_blip.poll(rung8, base_700, dims, 900u32, t0 + Duration::from_secs(3)), None);
@@ -6561,6 +7003,470 @@ mod tests {
         assert_eq!(metrics.encoder_spawns, 1u32);
         assert_eq!(metrics.encoder_restarts, 0u32);
 
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn browser_source_640x360_keeps_native_sps_without_upscaling_to_720p() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let feed = super::super::browser_cam::BrowserFeed::new();
+        feed.push(&synthetic_mjpeg_frame(640u32, 360u32)).unwrap();
+
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let task = tokio::spawn(source_with_bwe(
+            Source::Browser(feed.clone()),
+            profile,
+            1u64,
+            false,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed before first keyframe");
+        })
+        .await
+        .expect("timed out waiting for first keyframe");
+        assert_eq!(encoded_size(&first.bytes), Some((640u32, 360u32)));
+        let info1 = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info1.1.width, info1.1.height), (640u32, 360u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn browser_source_late_640x360_keeps_native_sps_without_upscaling_to_720p() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let feed = super::super::browser_cam::BrowserFeed::new();
+
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let started = Instant::now();
+        let task = tokio::spawn(source_with_bwe(
+            Source::Browser(feed.clone()),
+            profile,
+            1u64,
+            false,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let fallback_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed before fallback keyframe");
+        })
+        .await
+        .expect("timed out waiting for fallback keyframe");
+        assert!(started.elapsed() >= Duration::from_millis(1400));
+        assert_eq!(encoded_size(&fallback_key.bytes), Some((1280u32, 720u32)));
+
+        feed.push(&synthetic_mjpeg_frame(640u32, 360u32)).unwrap();
+        let native_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key && encoded_size(&frame.bytes) == Some((640u32, 360u32)) {
+                    return frame;
+                }
+            }
+            panic!("video source closed before native 640x360 keyframe");
+        })
+        .await
+        .expect("timed out waiting for native 640x360 keyframe after late push");
+        assert_eq!(encoded_size(&native_key.bytes), Some((640u32, 360u32)));
+        let info = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info.1.width, info.1.height), (640u32, 360u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn browser_source_late_192x108_keeps_native_sps_without_upscaling_to_720p() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let feed = super::super::browser_cam::BrowserFeed::new();
+
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let started = Instant::now();
+        let task = tokio::spawn(source_with_bwe(
+            Source::Browser(feed.clone()),
+            profile,
+            1u64,
+            false,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let fallback_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed before fallback keyframe");
+        })
+        .await
+        .expect("timed out waiting for fallback keyframe");
+        assert!(started.elapsed() >= Duration::from_millis(1400));
+        assert_eq!(encoded_size(&fallback_key.bytes), Some((1280u32, 720u32)));
+
+        feed.push(&synthetic_mjpeg_frame(192u32, 108u32)).unwrap();
+        let native_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key && encoded_size(&frame.bytes) == Some((192u32, 108u32)) {
+                    return frame;
+                }
+            }
+            panic!("video source closed before native 192x108 keyframe");
+        })
+        .await
+        .expect("timed out waiting for native 192x108 keyframe after late push");
+        assert_eq!(encoded_size(&native_key.bytes), Some((192u32, 108u32)));
+        let info = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info.1.width, info.1.height), (192u32, 108u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn browser_source_unreadable_late_frame_then_640x360_keeps_native_sps() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let feed = super::super::browser_cam::BrowserFeed::new();
+
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let started = Instant::now();
+        let task = tokio::spawn(source_with_bwe(
+            Source::Browser(feed.clone()),
+            profile,
+            1u64,
+            false,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let fallback_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("video source closed before fallback keyframe");
+        })
+        .await
+        .expect("timed out waiting for fallback keyframe");
+        assert!(started.elapsed() >= Duration::from_millis(1400));
+        assert_eq!(encoded_size(&fallback_key.bytes), Some((1280u32, 720u32)));
+
+        let unreadable_jpeg = [0xFFu8, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9];
+        feed.push(&unreadable_jpeg).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        feed.push(&synthetic_mjpeg_frame(640u32, 360u32)).unwrap();
+
+        let native_key = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key && encoded_size(&frame.bytes) == Some((640u32, 360u32)) {
+                    return frame;
+                }
+            }
+            panic!("video source closed before native 640x360 keyframe");
+        })
+        .await
+        .expect("timed out waiting for native 640x360 keyframe after late push");
+        assert_eq!(encoded_size(&native_key.bytes), Some((640u32, 360u32)));
+        let info = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info.1.width, info.1.height), (640u32, 360u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn http_mjpeg_single_get_source_probes_and_encodes_without_upscaling_to_720p() {
+        let frame_640x360 = Arc::new(synthetic_mjpeg_frame(640u32, 360u32));
+        let requests = Arc::new(AtomicU64::new(0u64));
+        let requests_srv = Arc::clone(&requests);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/mjpeg-once", listener.local_addr().unwrap())).unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let jpeg = Arc::clone(&frame_640x360);
+                let count = requests_srv.fetch_add(1u64, Ordering::SeqCst) + 1u64;
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    if count > 1u64 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let header = format!(
+                            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            jpeg.len()
+                        );
+                        if socket.write_all(header.as_bytes()).await.is_err()
+                            || socket.write_all(&jpeg).await.is_err()
+                            || socket.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }));
+
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let task = tokio::spawn(source_with_bwe(
+            Source::Network(url),
+            profile,
+            1u64,
+            true,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("http mjpeg single-GET source closed before first keyframe");
+        })
+        .await
+        .expect("timed out waiting for first single-GET keyframe");
+        assert_eq!(requests.load(Ordering::SeqCst), 1u64);
+        assert_eq!(encoded_size(&first.bytes), Some((640u32, 360u32)));
+        let info = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info.1.width, info.1.height), (640u32, 360u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn http_mjpeg_delayed_body_single_get_keeps_native_sps_without_upscaling_to_720p() {
+        let frame_640x360 = Arc::new(synthetic_mjpeg_frame(640u32, 360u32));
+        let requests = Arc::new(AtomicU64::new(0u64));
+        let requests_srv = Arc::clone(&requests);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/mjpeg-delayed", listener.local_addr().unwrap())).unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let jpeg = Arc::clone(&frame_640x360);
+                let count = requests_srv.fetch_add(1u64, Ordering::SeqCst) + 1u64;
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    if count > 1u64 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nConnection: close\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    loop {
+                        let header = format!(
+                            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            jpeg.len()
+                        );
+                        if socket.write_all(header.as_bytes()).await.is_err()
+                            || socket.write_all(&jpeg).await.is_err()
+                            || socket.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        }));
+
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let started = Instant::now();
+        let task = tokio::spawn(source_with_bwe(
+            Source::Network(url),
+            profile,
+            1u64,
+            true,
+            tx,
+            feedback,
+            source_info.clone(),
+            key_req,
+            Some(bwe_rx),
+            encoder_metrics,
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(16), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("http mjpeg delayed single-GET source closed before first keyframe");
+        })
+        .await
+        .expect("timed out waiting for first delayed single-GET keyframe");
+        assert!(started.elapsed() >= Duration::from_millis(5800));
+        assert_eq!(requests.load(Ordering::SeqCst), 1u64);
+        assert_eq!(encoded_size(&first.bytes), Some((640u32, 360u32)));
+        let info = source_info.lock().unwrap_or_else(|e| e.into_inner()).expect("source_info must exist");
+        assert_eq!((info.1.width, info.1.height), (640u32, 360u32));
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn http_mpegts_first_frame_after_1mib_single_get_keeps_native_sps() {
+        let ts = std::process::Command::new(ffmpeg_bin())
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15",
+                   "-t", "4", "-c:v", "mpeg2video", "-g", "15", "-q:v", "4", "-f", "mpegts", "pipe:1"])
+            .output()
+            .expect("ffmpeg tạo MPEG-TS");
+        assert!(ts.status.success() && !ts.stdout.is_empty());
+        // 1,5 MiB gói TS rỗng (PID 0x1FFF) trước khung video đầu tiên
+        let mut null_pkt = vec![0xFFu8; 188];
+        null_pkt[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+        let mut body: Vec<u8> = Vec::with_capacity(1_700_000 + ts.stdout.len());
+        while body.len() < 1_572_864 {
+            body.extend_from_slice(&null_pkt);
+        }
+        body.extend_from_slice(&ts.stdout);
+        let body = Arc::new(body);
+        let requests = Arc::new(AtomicU64::new(0u64));
+        let requests_srv = Arc::clone(&requests);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = reqwest::Url::parse(&format!("http://{}/live.ts", listener.local_addr().unwrap())).unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break; };
+                let body = Arc::clone(&body);
+                let count = requests_srv.fetch_add(1u64, Ordering::SeqCst) + 1u64;
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    if count > 1u64 {
+                        let _ = socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    if socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    for chunk in body.chunks(64 * 1024) {
+                        if socket.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        }));
+
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let (tx, mut rx) = tokio_mpsc::channel(64);
+        let feedback = Arc::new(Mutex::new(Feedback::default()));
+        let source_info = Arc::new(Mutex::new(None));
+        let key_req = Arc::new(KeyRequest::new());
+        let (_bwe_tx, bwe_rx) = watch::channel(BandwidthTarget { target_kbps: 2500u32, suspended: false });
+        let encoder_metrics = Arc::new(Mutex::new(EncoderMetrics::default()));
+        let task = tokio::spawn(source_with_bwe(
+            Source::Network(url), profile, 1u64, true, tx, feedback, source_info.clone(), key_req, Some(bwe_rx), encoder_metrics,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(frame) = rx.recv().await {
+                if frame.key {
+                    return frame;
+                }
+            }
+            panic!("MPEG-TS single-GET đóng trước keyframe đầu");
+        })
+        .await
+        .expect("hết giờ chờ keyframe MPEG-TS");
+        assert_eq!(requests.load(Ordering::SeqCst), 1u64);
+        assert_eq!(encoded_size(&first.bytes), Some((640u32, 360u32)), "khung đầu sau 1 MiB vẫn phải giữ kích thước gốc");
         task.abort();
         let _ = task.await;
     }
@@ -6939,6 +7845,410 @@ mod tests {
 
         task.abort();
         let _ = task.await;
+    }
+
+    #[test]
+    fn adaptive_ladder_transitions_720p_540p_360p_240p_and_bwe_reasons() {
+        for profiles in [&SW_BANDWIDTH_PROFILES[..], &HW_BANDWIDTH_PROFILES[..]] {
+            for &rung in profiles {
+                let expected = if rung.bitrate_kbps <= 200u32 {
+                    (426u32, 240u32)
+                } else if rung.bitrate_kbps < MIN_540P_BITRATE_KBPS {
+                    (640u32, 360u32)
+                } else if rung.bitrate_kbps < MIN_HD_BITRATE_KBPS {
+                    (960u32, 540u32)
+                } else {
+                    (1280u32, 720u32)
+                };
+                assert_eq!(
+                    encoder_size_for_rung(1280u32, 720u32, rung, rung.bitrate_kbps),
+                    expected,
+                    "rung {} ({} kbps)",
+                    rung.id,
+                    rung.bitrate_kbps
+                );
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut mgr = BandwidthProfileManager::new(true, 1500u32, 2500u32);
+        let mut current = ActiveEncoderTarget {
+            rung: mgr.current(),
+            suspended: false,
+        };
+        assert_eq!(current.rung.id, 16u8);
+        assert_eq!(encoder_size_for_rung(1280u32, 720u32, current.rung, current.rung.bitrate_kbps), (1280u32, 720u32));
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 800u32, suspended: false },
+                true,
+                t0,
+            ),
+            Some("bwe_down")
+        );
+        assert_eq!(current.rung.id, 9u8);
+        assert_eq!(encoder_size_for_rung(1280u32, 720u32, current.rung, current.rung.bitrate_kbps), (960u32, 540u32));
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 500u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 800u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(2),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 500u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(3),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 500u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(5),
+            ),
+            Some("bwe_down")
+        );
+        assert_eq!(current.rung.id, 6u8);
+        assert_eq!(encoder_size_for_rung(1280u32, 720u32, current.rung, current.rung.bitrate_kbps), (640u32, 360u32));
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 100u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(6),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 100u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(8),
+            ),
+            Some("bwe_down")
+        );
+        assert_eq!(current.rung.id, 2u8);
+        assert_eq!(encoder_size_for_rung(1280u32, 720u32, current.rung, current.rung.bitrate_kbps), (426u32, 240u32));
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 100u32, suspended: true },
+                true,
+                t0 + Duration::from_secs(9),
+            ),
+            Some("bwe_suspend")
+        );
+        assert!(current.suspended);
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 100u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(10),
+            ),
+            Some("bwe_resume")
+        );
+        assert!(!current.suspended);
+
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 1500u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(11),
+            ),
+            None
+        );
+        assert_eq!(
+            apply_bwe_target(
+                Some(&mut mgr),
+                &mut current,
+                BandwidthTarget { target_kbps: 1500u32, suspended: false },
+                true,
+                t0 + Duration::from_secs(13),
+            ),
+            Some("bwe_up")
+        );
+        assert!(current.rung.id > 2u8);
+    }
+
+    #[test]
+    fn smaller_sources_are_never_upscaled_at_high_bitrates() {
+        assert_eq!(
+            encoder_size_for_rung(640u32, 360u32, SW_BANDWIDTH_PROFILES[18], 2500u32),
+            (640u32, 360u32)
+        );
+        assert_eq!(
+            encoder_size_for_rung(640u32, 480u32, HW_BANDWIDTH_PROFILES[15], 1500u32),
+            (640u32, 480u32)
+        );
+
+        let hd_profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let probe_360p = VideoProbe {
+            codec_name: "h264".into(),
+            profile: "Baseline".into(),
+            has_b_frames: 0,
+            width: 640,
+            height: 360,
+            fps: Some(24.0),
+            bit_rate_kbps: Some(500),
+            pix_fmt: Some("yuv420p".into()),
+        };
+        assert_eq!(effective_transcode_size(hd_profile, Some(&probe_360p)), (640u32, 360u32));
+        assert_eq!(build_video_filter(hd_profile, Some(&browser_probe_for_size(640u32, 360u32))), "fps=24,format=yuv420p");
+    }
+
+    #[test]
+    fn should_reopen_browser_only_for_usable_smaller_late_frames() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 2500 };
+        let canvas = fixed_canvas_profile(profile, None);
+
+        let p360 = should_reopen_browser_for_late_frame(Some((640u32, 360u32)), profile, canvas).unwrap();
+        assert_eq!((p360.width, p360.height), (640u32, 360u32));
+
+        let portrait = should_reopen_browser_for_late_frame(Some((480u32, 640u32)), profile, canvas).unwrap();
+        assert_eq!((portrait.width, portrait.height), (480u32, 640u32));
+
+        let p108 = should_reopen_browser_for_late_frame(Some((192u32, 108u32)), profile, canvas).unwrap();
+        assert_eq!((p108.width, p108.height), (192u32, 108u32));
+
+        let portrait_108 = should_reopen_browser_for_late_frame(Some((108u32, 192u32)), profile, canvas).unwrap();
+        assert_eq!((portrait_108.width, portrait_108.height), (108u32, 192u32));
+
+        assert!(should_reopen_browser_for_late_frame(Some((1280u32, 720u32)), profile, canvas).is_none());
+        assert!(should_reopen_browser_for_late_frame(Some((1920u32, 1080u32)), profile, canvas).is_none());
+        assert!(should_reopen_browser_for_late_frame(Some((64u32, 36u32)), profile, canvas).is_none());
+        assert!(should_reopen_browser_for_late_frame(None, profile, canvas).is_none());
+
+        let canvas_360 = fixed_canvas_profile(profile, Some(360u32));
+        assert!(should_reopen_browser_for_late_frame(Some((640u32, 360u32)), profile, canvas_360).is_none());
+    }
+
+    #[test]
+    fn parse_y4m_dimensions_extracts_valid_header_and_rejects_invalid() {
+        assert_eq!(parse_y4m_dimensions(b"YUV4MPEG2 W640 H360 F25:1 Ip\n"), Some((640u32, 360u32)));
+        assert_eq!(parse_y4m_dimensions(b"YUV4MPEG2 W192 H108\n"), Some((192u32, 108u32)));
+        assert_eq!(parse_y4m_dimensions(b"W640 H360\n"), None);
+        assert_eq!(parse_y4m_dimensions(b"YUV4MPEG2 W0 H360\n"), None);
+        assert_eq!(parse_y4m_dimensions(b"YUV4MPEG2 W640 H0\n"), None);
+        assert_eq!(parse_y4m_dimensions(b"YUV4MPEG2 W640\n"), None);
+        assert_eq!(parse_y4m_dimensions(&[0xFFu8, 0xFEu8]), None);
+    }
+
+    #[test]
+    fn update_source_info_separates_target_from_applied_until_sps() {
+        let initial_rung = HW_BANDWIDTH_PROFILES[15];
+        let target_rung = HW_BANDWIDTH_PROFILES[8];
+        assert_eq!(initial_rung.id, 16u8);
+        assert_eq!(initial_rung.bitrate_kbps, 1500u32);
+        assert_eq!(target_rung.id, 9u8);
+        assert_eq!(target_rung.bitrate_kbps, 800u32);
+
+        let mut initial_info = resolved_source_info(
+            VideoMode::Transcode(VideoEncoder::Libx264),
+            Profile { width: 1280, height: 720, fps: 30, bitrate: 2500 },
+            None,
+            usize::from(initial_rung.id),
+            0u32,
+            0u32,
+        );
+        apply_initial_bwe_rung_info(&mut initial_info, initial_rung);
+        let source_info = Mutex::new(Some((1u64, initial_info)));
+        let encoder_metrics = Mutex::new(EncoderMetrics::default());
+
+        let p720 = Profile { width: 1280, height: 720, fps: initial_rung.fps, bitrate: initial_rung.bitrate_kbps };
+        let mut init_pending = Some((p720, initial_rung.id, 0u32));
+        apply_encoded_size_and_profile(&source_info, 1u64, 1280u32, 720u32, &mut init_pending);
+        assert!(init_pending.is_none());
+
+        update_source_info_and_metrics(
+            &source_info,
+            &encoder_metrics,
+            1u64,
+            ActiveEncoderTarget { rung: target_rung, suspended: false },
+            target_rung.id,
+            "bwe_down",
+        );
+
+        let mid = source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1;
+        assert_eq!(mid.width, 1280u32);
+        assert_eq!(mid.height, 720u32);
+        assert_eq!(mid.kbps, Some(1500u32));
+        assert_eq!(mid.level, 16u8);
+        assert_eq!(mid.restarts, 0u32);
+        assert_eq!(mid.target_tier, Some("540p"));
+        assert_eq!(mid.target_kbps, Some(800u32));
+        assert_eq!(mid.target_fps, Some(24u32));
+        assert_eq!(mid.target_level, Some(9u8));
+        assert_eq!(mid.reason, Some("bwe_down"));
+
+        let p540 = Profile { width: 960, height: 540, fps: 24, bitrate: 800 };
+        let mut restart_pending = Some((p540, 9u8, 1u32));
+        apply_encoded_size_and_profile(&source_info, 1u64, 960u32, 540u32, &mut restart_pending);
+        assert!(restart_pending.is_none());
+
+        let after = source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1;
+        assert_eq!(after.width, 960u32);
+        assert_eq!(after.height, 540u32);
+        assert_eq!(after.kbps, Some(800u32));
+        assert_eq!(after.fps, 24u32);
+        assert_eq!(after.level, 9u8);
+        assert_eq!(after.restarts, 1u32);
+        assert_eq!(after.target_tier, Some("540p"));
+        assert_eq!(after.target_kbps, Some(800u32));
+        assert_eq!(after.target_level, Some(9u8));
+    }
+
+    #[test]
+    fn adapt_branch_uses_consistent_rung_level_before_and_after_sps() {
+        let profile = Profile { width: 1280, height: 720, fps: 24, bitrate: 1800 };
+        let mut current = ActiveEncoderTarget {
+            rung: bandwidth_profile_for_adapt(profile, 0usize),
+            suspended: false,
+        };
+        assert_eq!(current.rung.id, 9u8);
+
+        let initial_info = resolved_source_info(
+            VideoMode::Transcode(VideoEncoder::Libx264),
+            profile,
+            None,
+            usize::from(current.rung.id),
+            0u32,
+            0u32,
+        );
+        assert_eq!(initial_info.level, 9u8);
+
+        let source_info = Mutex::new(Some((1u64, initial_info)));
+        let encoder_metrics = Mutex::new(EncoderMetrics::default());
+
+        let mut init_pending = Some((profile, current.rung.id, 0u32));
+        apply_encoded_size_and_profile(&source_info, 1u64, 1280u32, 720u32, &mut init_pending);
+        assert!(init_pending.is_none());
+        assert_eq!(source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1.level, 9u8);
+
+        let (target_level, reason) = adapt_target_update(profile, 0usize, 1usize, &mut current);
+        assert_eq!(target_level, 7u8);
+        assert_eq!(current.rung.id, 7u8);
+        assert_eq!(reason, "adapt_down");
+
+        update_source_info_and_metrics(
+            &source_info,
+            &encoder_metrics,
+            1u64,
+            current,
+            target_level,
+            reason,
+        );
+
+        let mid = source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1;
+        assert_eq!(mid.level, 9u8);
+        assert_eq!(mid.target_level, Some(7u8));
+        assert_eq!(mid.reason, Some("adapt_down"));
+        assert_eq!(mid.restarts, 0u32);
+        assert_eq!(mid.kbps, Some(1800u32));
+        assert_eq!(mid.target_tier, Some("540p"));
+        assert_eq!(encoder_metrics.lock().unwrap_or_else(|e| e.into_inner()).active_rung, 7u8);
+
+        let next_profile = target_encoder_profile((1280u32, 720u32), current.rung, profile.bitrate);
+        assert_eq!((next_profile.width, next_profile.height, next_profile.bitrate), (960u32, 540u32, 1400u32));
+
+        let mut restart_pending = Some((next_profile, current.rung.id, 1u32));
+        apply_encoded_size_and_profile(
+            &source_info,
+            1u64,
+            next_profile.width,
+            next_profile.height,
+            &mut restart_pending,
+        );
+        assert!(restart_pending.is_none());
+
+        let after = source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1;
+        assert_eq!(after.level, 7u8);
+        assert_eq!(after.target_level, Some(7u8));
+        assert_eq!(after.restarts, 1u32);
+        assert_eq!(after.width, 960u32);
+        assert_eq!(after.height, 540u32);
+        assert_eq!(after.kbps, Some(1400u32));
+
+        let trace_line = format!(
+            "mode=transcode w={} h={} fps={} kbps={} level={} restarts={} tier=540p reason={} target_level={}",
+            after.width,
+            after.height,
+            after.fps,
+            after.kbps.unwrap(),
+            after.level,
+            after.restarts,
+            after.reason.unwrap(),
+            after.target_level.unwrap(),
+        );
+        assert_eq!(super::super::trace::sanitize_detail(&trace_line), trace_line);
+        assert!(trace_line.contains("level=7 ") && trace_line.contains("reason=adapt_down") && trace_line.ends_with("target_level=7"));
+
+        let (up_level, up_reason) = adapt_target_update(profile, 1usize, 0usize, &mut current);
+        assert_eq!((up_level, up_reason), (9u8, "adapt_up"));
+        update_source_info_and_metrics(&source_info, &encoder_metrics, 1u64, current, up_level, up_reason);
+        let up_profile = target_encoder_profile((1280u32, 720u32), current.rung, profile.bitrate);
+        let mut up_pending = Some((up_profile, current.rung.id, 2u32));
+        apply_encoded_size_and_profile(&source_info, 1u64, up_profile.width, up_profile.height, &mut up_pending);
+        let recovered = source_info.lock().unwrap_or_else(|e| e.into_inner()).unwrap().1;
+        assert_eq!(recovered.level, 9u8);
+        assert_eq!(recovered.target_level, Some(9u8));
+    }
+
+    #[test]
+    fn h264_profile_and_level_3_1_fit_720p_up_to_30fps_and_2500kbps() {
+        let mb_fs: u32 = (1280u32 / 16u32) * (720u32 / 16u32);
+        assert_eq!(mb_fs, 3600u32);
+        assert!(mb_fs <= 3600u32);
+        assert_eq!(mb_fs * 30u32, 108_000u32);
+        assert!(mb_fs * 30u32 <= 108_000u32);
+
+        let input = vec!["-i".to_owned(), "pipe:0".to_owned()];
+        for (fps, bitrate) in [(24u32, 1500u32), (24u32, 2500u32), (30u32, 1500u32), (30u32, 2500u32)] {
+            let profile = Profile { width: 1280, height: 720, fps, bitrate };
+            for encoder in [VideoEncoder::Libx264, VideoEncoder::H264VideoToolbox] {
+                let s_args = source_args_for(input.clone(), profile, encoder);
+                assert!(s_args.windows(2).any(|w| w == ["-profile:v", "baseline"]));
+                assert!(s_args.windows(2).any(|w| w == ["-level", "3.1"]));
+
+                let p_args = persistent_encoder_args(profile, encoder);
+                assert!(p_args.windows(2).any(|w| w == ["-profile:v", "baseline"]));
+                assert!(p_args.windows(2).any(|w| w == ["-level", "3.1"]));
+            }
+        }
     }
 
 }

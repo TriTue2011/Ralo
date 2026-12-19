@@ -34,8 +34,8 @@ use crate::{
     store::first,
     zalo::{
         contacts::{
-            ContactBook, ContactMeta, MY_DOCUMENTS_NAME, classify_contact_meta,
-            is_valid_display_name,
+            ContactBook, ContactMeta, MY_DOCUMENTS_NAME, attach_name_aliases,
+            classify_contact_meta, is_valid_display_name,
         },
         cursor::text,
     },
@@ -164,19 +164,31 @@ impl MobileContacts {
                         obj.insert(key.to_owned(), Value::String(val));
                     }
                 }
-                for key in ["members", "member_ids", "top_members"] {
+                for key in ["members", "top_members"] {
                     if let Some(arr) = norm[key].as_array()
                         && !arr.is_empty()
                     {
                         obj.insert(key.to_owned(), Value::Array(arr.clone()));
                     }
                 }
-                if let Some(count) = norm
-                    .get("member_count")
-                    .and_then(|v| v.as_u64().or_else(|| value_i64(Some(v)).and_then(|i| u64::try_from(i).ok())))
-                    && count > 0
+                // member_ids / member_count / member_ids_complete là MỘT bộ: cập nhật cùng nhau hoặc giữ nguyên cả bộ.
+                // Phản hồi thiếu (chỉ admins/topMember) không được đè danh sách đầy đủ đang có (Codex vòng 4 — app.js
+                // dựa vào cờ complete để lọc người nhận thẻ @).
+                let new_complete = norm["member_ids_complete"].as_bool() == Some(true);
+                let old_complete = obj.get("member_ids_complete").and_then(Value::as_bool) == Some(true);
+                let new_ids = norm["member_ids"].as_array().filter(|a| !a.is_empty());
+                if let Some(arr) = new_ids
+                    && (new_complete || !old_complete)
                 {
-                    obj.insert("member_count".to_owned(), json!(count));
+                    obj.insert("member_ids".to_owned(), Value::Array(arr.clone()));
+                    obj.insert("member_ids_complete".to_owned(), Value::Bool(new_complete));
+                    if let Some(count) = norm
+                        .get("member_count")
+                        .and_then(|v| v.as_u64().or_else(|| value_i64(Some(v)).and_then(|i| u64::try_from(i).ok())))
+                        && count > 0
+                    {
+                        obj.insert("member_count".to_owned(), json!(count));
+                    }
                 }
             }
         } else {
@@ -1182,6 +1194,7 @@ fn normalize_profile(value: &Value, fallback: &str) -> Option<Value> {
         .take(4096)
         .collect();
     let mut row = json!({ "id": id, "name": name, "avatar": avatar });
+    attach_name_aliases(&mut row, value, &name);
     let meta = classify_contact_meta(orig, false, false);
     meta.attach_to_value(&mut row);
     Some(row)
@@ -1300,6 +1313,7 @@ fn friend_rows(raw: &Value, send2me_id: &str) -> Vec<Value> {
                     "name": name,
                     "avatar": first(item, &["avatar", "avt", "fullAvt"])
                 });
+                attach_name_aliases(&mut row, item, &name);
                 meta.attach_to_value(&mut row);
                 Some(row)
             }
@@ -1346,6 +1360,7 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
         .collect();
 
     let mut ids = members.clone();
+    let mut truncated = false;
     for key in [
         "memberIds",
         "currentMems",
@@ -1362,8 +1377,12 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
             } else {
                 mid
             };
-            if !mid.is_empty() && mid != "0" && !ids.contains(&mid) && ids.len() < 5_000 {
-                ids.push(mid);
+            if !mid.is_empty() && mid != "0" && !ids.contains(&mid) {
+                if ids.len() < 5_000 {
+                    ids.push(mid);
+                } else {
+                    truncated = true;
+                }
             }
         }
     }
@@ -1375,9 +1394,12 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
                 && mid.bytes().all(|b| b.is_ascii_digit())
                 && mid.parse::<u64>().is_ok_and(|n| n > 0)
                 && !ids.iter().any(|x| x == mid)
-                && ids.len() < 5_000
             {
-                ids.push(mid.to_owned());
+                if ids.len() < 5_000 {
+                    ids.push(mid.to_owned());
+                } else {
+                    truncated = true;
+                }
             }
         }
     }
@@ -1395,6 +1417,13 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
             .or_else(|| info["members"].as_array().filter(|v| !v.is_empty()))
             .map_or(members.len(), Vec::len) as u64
     });
+    let has_full_member_source = ["memberIds", "currentMems", "members", "memVerList"]
+        .iter()
+        .any(|k| info[*k].as_array().is_some_and(|v| !v.is_empty()));
+    let member_ids_complete = !ids.is_empty()
+        && has_full_member_source
+        && !truncated
+        && explicit_count.map_or(true, |c| (ids.len() as u64) >= c);
 
     json!({
         "id": id,
@@ -1403,6 +1432,7 @@ fn normalize_group_row(id: &str, info: &Value) -> Value {
         "members": members,
         "member_ids": ids,
         "member_count": count,
+        "member_ids_complete": member_ids_complete,
         "top_members": top_members,
     })
 }
@@ -3187,5 +3217,158 @@ mod tests {
         assert_eq!(already_named["name"], "Tên HTTP Hợp Lệ");
         assert_eq!(already_named["desc"], "Trao đổi kỹ thuật");
         assert_eq!(already_named["totalMembers"], 12);
+    }
+
+    #[test]
+    fn normalize_profile_and_friend_rows_preserve_name_aliases() {
+        let row = normalize_profile(
+            &json!({
+                "userId": "2001",
+                "displayName": "Biệt danh",
+                "dName": "Dũng Pro",
+                "zaloName": "Dũng"
+            }),
+            "",
+        )
+        .unwrap();
+        assert_eq!(row["name"], "Biệt danh");
+        assert_eq!(row["zaloName"], "Dũng");
+        assert_eq!(row["dName"], "Dũng Pro");
+        assert!(row.get("displayName").is_none());
+
+        let row_ctrl = normalize_profile(
+            &json!({
+                "userId": "2002",
+                "displayName": "Dũng",
+                "zaloName": "Dũng\n\u{0000}"
+            }),
+            "",
+        )
+        .unwrap();
+        assert_eq!(row_ctrl["name"], "Dũng");
+        assert!(row_ctrl.get("zaloName").is_none());
+
+        let rows = friend_rows(
+            &json!([
+                {
+                    "userId": "2001",
+                    "displayName": "Biệt danh",
+                    "dName": "Dũng Pro",
+                    "zaloName": "Dũng"
+                }
+            ]),
+            "",
+        );
+        assert_eq!(rows.len(), 1_usize);
+        assert_eq!(rows[0]["name"], "Biệt danh");
+        assert_eq!(rows[0]["zaloName"], "Dũng");
+        assert_eq!(rows[0]["dName"], "Dũng Pro");
+        assert!(rows[0].get("displayName").is_none());
+
+        let grp = normalize_group_row(
+            "90001",
+            &json!({
+                "name": "Nhóm Test",
+                "topMember": [
+                    {
+                        "userId": "2001",
+                        "displayName": "Biệt danh",
+                        "zaloName": "Dũng"
+                    }
+                ]
+            }),
+        );
+        let top_members = grp["top_members"].as_array().unwrap();
+        assert_eq!(top_members.len(), 1_usize);
+        assert_eq!(top_members[0]["name"], "Biệt danh");
+        assert_eq!(top_members[0]["zaloName"], "Dũng");
+    }
+
+    #[test]
+    fn merge_group_row_partial_reply_keeps_complete_member_set() {
+        let mc = MobileContacts::new(Arc::new(crate::zalo::contacts::ContactBook::default()));
+        mc.cache.lock().unwrap().data = Some(json!({"groups": {"rows": [{
+            "id": "g1", "name": "Nhóm", "member_ids": ["1", "2", "3"], "member_count": 3_u64,
+            "member_ids_complete": true
+        }]}}));
+        // Phản hồi chỉ có một topMember: không được để lại 1 ID, member_count=1 kèm cờ complete=true
+        mc.merge_group_row(&normalize_group_row("g1", &json!({"name": "Nhóm", "topMember": [{"userId": "2"}]})));
+        let row = mc.cached_data().unwrap()["groups"]["rows"][0].clone();
+        assert_eq!(row["member_ids"], json!(["1", "2", "3"]));
+        assert_eq!(row["member_count"], 3_u64);
+        assert_eq!(row["member_ids_complete"], true);
+        assert_eq!(row["top_members"].as_array().map(Vec::len), Some(1_usize));
+
+        // Danh sách đầy đủ mới thay cả bộ
+        mc.merge_group_row(&normalize_group_row("g1", &json!({"memberIds": ["1", "4"]})));
+        let row = mc.cached_data().unwrap()["groups"]["rows"][0].clone();
+        assert_eq!(row["member_ids"], json!(["1", "4"]));
+        assert_eq!(row["member_count"], 2_u64);
+        assert_eq!(row["member_ids_complete"], true);
+
+        // Cache đang thiếu + phản hồi thiếu ⇒ cập nhật, cờ vẫn false
+        mc.cache.lock().unwrap().data = Some(json!({"groups": {"rows": [{
+            "id": "g2", "member_ids": ["9"], "member_ids_complete": false
+        }]}}));
+        mc.merge_group_row(&normalize_group_row("g2", &json!({"admins": ["7"]})));
+        let row = mc.cached_data().unwrap()["groups"]["rows"][0].clone();
+        assert_eq!(row["member_ids"], json!(["7"]));
+        assert_eq!(row["member_ids_complete"], false);
+    }
+
+    #[test]
+    fn normalize_group_row_marks_admins_only_and_partial_member_ids_incomplete() {
+        let admins_only = normalize_group_row(
+            "90002",
+            &json!({
+                "name": "Nhóm Admin",
+                "admins": ["1001"]
+            }),
+        );
+        assert_eq!(admins_only["member_ids"], json!(["1001"]));
+        assert_eq!(admins_only["member_count"], 0_u64);
+        assert_eq!(admins_only["member_ids_complete"], false);
+
+        let top_only = normalize_group_row(
+            "90003",
+            &json!({
+                "name": "Nhóm Top",
+                "topMember": [{"userId": "1001", "displayName": "An"}]
+            }),
+        );
+        assert_eq!(top_only["member_ids"], json!(["1001"]));
+        assert_eq!(top_only["member_ids_complete"], false);
+
+        let full_no_total = normalize_group_row(
+            "90004",
+            &json!({
+                "name": "Nhóm Đủ",
+                "memberIds": ["1001", "1002"]
+            }),
+        );
+        assert_eq!(full_no_total["member_count"], 2_u64);
+        assert_eq!(full_no_total["member_ids_complete"], true);
+
+        let partial_with_total = normalize_group_row(
+            "90005",
+            &json!({
+                "name": "Nhóm Thiếu",
+                "memberIds": ["1001", "1002"],
+                "totalMember": 5
+            }),
+        );
+        assert_eq!(partial_with_total["member_count"], 5_u64);
+        assert_eq!(partial_with_total["member_ids_complete"], false);
+
+        let full_with_total = normalize_group_row(
+            "90006",
+            &json!({
+                "name": "Nhóm Khớp Tổng",
+                "memberIds": ["1001", "1002"],
+                "totalMember": 2
+            }),
+        );
+        assert_eq!(full_with_total["member_count"], 2_u64);
+        assert_eq!(full_with_total["member_ids_complete"], true);
     }
 }

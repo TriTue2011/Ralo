@@ -5,7 +5,7 @@ use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::{Notify, watch}};
 
 pub const MAX_JPEG: usize = 256 * 1024;
 const MAX_FRAMES_PER_SECOND: usize = 30;
-const FEED_FPS: u64 = 20;
+pub const FEED_FPS: u64 = 24;
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
 static BLACK: &[u8] = include_bytes!("black.jpg");
 
@@ -14,10 +14,12 @@ pub enum FeedError { TooLarge, BadFrame, TooFast, NoSource }
 
 pub struct BrowserFeed {
     frame: watch::Sender<Arc<Vec<u8>>>,
+    real_frame_dims: watch::Sender<Option<(u32, u32)>>,
     preview: watch::Sender<Option<super::media::VideoPicture>>,
     preview_closed: Mutex<watch::Sender<bool>>,
     pushes: Mutex<VecDeque<Instant>>,
     first_frame_ready: AtomicBool,
+    first_frame_wait_done: AtomicBool,
     first_frame_notify: Notify,
 }
 
@@ -25,10 +27,12 @@ impl BrowserFeed {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             frame: watch::Sender::new(Arc::new(BLACK.to_vec())),
+            real_frame_dims: watch::Sender::new(None),
             preview: watch::Sender::new(None),
             preview_closed: Mutex::new(watch::Sender::new(false)),
             pushes: Mutex::new(VecDeque::new()),
             first_frame_ready: AtomicBool::new(false),
+            first_frame_wait_done: AtomicBool::new(false),
             first_frame_notify: Notify::new(),
         })
     }
@@ -46,6 +50,9 @@ impl BrowserFeed {
         }
         let buf = Arc::new(jpeg.to_vec());
         self.frame.send_replace(Arc::clone(&buf));
+        if let Some(dims) = jpeg_dimensions(jpeg) {
+            self.real_frame_dims.send_replace(Some(dims));
+        }
         self.first_frame_ready.store(true, Ordering::Release);
         self.first_frame_notify.notify_waiters();
         let _closed = self.preview_closed.lock().unwrap();
@@ -70,18 +77,66 @@ impl BrowserFeed {
         Some(super::media::VideoViewer::new(self.preview.subscribe(), None).with_closed(closed.subscribe()))
     }
 
-    /// Ghi khung mới nhất vào ffmpeg mỗi 1/20 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
-    pub async fn feed(self: Arc<Self>, mut stdin: ChildStdin) -> Result<(), ()> {
-        // Chờ tối đa `FIRST_FRAME_WAIT` cho khung thật đầu tiên; `black.jpg` (64x36) chỉ là ảnh tạm khi hết thời gian chờ, còn `video.rs` đã cố định khung xuất nên `BLACK` không thể khóa encoder ở 64x36.
-        if !self.first_frame_ready.load(Ordering::Acquire) {
+    async fn wait_for_first_frame(&self) {
+        if !self.first_frame_ready.load(Ordering::Acquire)
+            && !self.first_frame_wait_done.load(Ordering::Acquire)
+        {
             let notified = self.first_frame_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if !self.first_frame_ready.load(Ordering::Acquire) {
                 let _ = tokio::time::timeout(FIRST_FRAME_WAIT, notified).await;
             }
+            self.first_frame_wait_done.store(true, Ordering::Release);
         }
-        // 1000/20 = 50 ms (~20.00 fps).
+    }
+
+    pub async fn wait_first_frame_dimensions(&self) -> Option<(u32, u32)> {
+        if let Some(dims) = *self.real_frame_dims.borrow() {
+            return Some(dims);
+        }
+        if self.first_frame_wait_done.load(Ordering::Acquire) {
+            return *self.real_frame_dims.borrow();
+        }
+        let mut rx = self.real_frame_dims.subscribe();
+        let _ = tokio::time::timeout(FIRST_FRAME_WAIT, async {
+            loop {
+                if rx.borrow_and_update().is_some() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.first_frame_wait_done.store(true, Ordering::Release);
+        *self.real_frame_dims.borrow()
+    }
+
+    pub fn subscribe_frame_dimensions(&self) -> watch::Receiver<Option<(u32, u32)>> {
+        self.real_frame_dims.subscribe()
+    }
+
+    #[cfg(test)]
+    /// Wait without timeout until a pushed frame has readable JPEG dimensions.
+    pub async fn wait_until_first_frame_dimensions(&self) -> Option<(u32, u32)> {
+        let mut rx = self.subscribe_frame_dimensions();
+        loop {
+            if let Some(dims) = *rx.borrow_and_update() {
+                return Some(dims);
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Ghi khung mới nhất vào ffmpeg mỗi 1/24 s cho tới khi ffmpeg đóng ống (lỗi ghi ⇒ dừng, không phải lỗi cuộc gọi).
+    pub async fn feed(self: Arc<Self>, mut stdin: ChildStdin) -> Result<(), ()> {
+        // Chờ tối đa `FIRST_FRAME_WAIT` cho khung thật đầu tiên; `black.jpg` (64x36) chỉ là ảnh tạm khi hết thời gian chờ, còn `video.rs` đã cố định khung xuất nên `BLACK` không thể khóa encoder ở 64x36.
+        self.wait_for_first_frame().await;
+        // 1000/24 = 41.67 ms (~24 fps).
         let mut tick = tokio::time::interval(Duration::from_micros(1_000_000u64 / FEED_FPS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -89,6 +144,48 @@ impl BrowserFeed {
             let frame = self.frame.borrow().clone();
             if stdin.write_all(&frame).await.is_err() { return Ok(()); }
         }
+    }
+}
+
+pub fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut i: usize = 2usize;
+    loop {
+        if i >= jpeg.len() || jpeg[i] != 0xFF {
+            return None;
+        }
+        while i < jpeg.len() && jpeg[i] == 0xFF {
+            i += 1usize;
+        }
+        if i >= jpeg.len() {
+            return None;
+        }
+        let marker: u8 = jpeg[i];
+        i += 1usize;
+        if matches!(marker, 0xD8 | 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            return None;
+        }
+        if i + 2 > jpeg.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([jpeg[i], jpeg[i + 1]]));
+        if seg_len < 2 || i + seg_len > jpeg.len() {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            if seg_len < 7 {
+                return None;
+            }
+            let h = u32::from(u16::from_be_bytes([jpeg[i + 3], jpeg[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([jpeg[i + 5], jpeg[i + 6]]));
+            return (w > 0u32 && h > 0u32).then_some((w, h));
+        }
+        i += seg_len;
     }
 }
 
@@ -188,5 +285,84 @@ mod tests {
         let rx2 = feed.subscribe_preview().unwrap();
         assert!(!rx2.is_closed());
         assert_eq!(rx2.borrow().as_ref().map(|p| (*p.jpeg).clone()), Some(jpeg(8)));
+    }
+
+    #[test]
+    fn jpeg_dimensions_parses_sof_and_rejects_invalid() {
+        let sof0 = [
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0x68, 0x02, 0x80, 1, 1, 0x11, 0,
+            0xFF, 0xD9,
+        ];
+        assert_eq!(jpeg_dimensions(&sof0), Some((640, 360)));
+
+        let sof2_with_app0 = [
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F',
+            0xFF, 0xC2, 0x00, 0x0B, 8, 0x02, 0xD0, 0x05, 0x00, 1, 1, 0x11, 0,
+            0xFF, 0xD9,
+        ];
+        assert_eq!(jpeg_dimensions(&sof2_with_app0), Some((1280, 720)));
+
+        assert_eq!(jpeg_dimensions(&[]), None);
+        assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00]), None);
+        assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x01]), None);
+        assert_eq!(
+            jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x06, 8, 0x01, 0x00, 0x01]),
+            None
+        );
+
+        let sos_without_sof = [
+            0xFF, 0xD8,
+            0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00,
+            0xFF, 0xD9,
+        ];
+        assert_eq!(jpeg_dimensions(&sos_without_sof), None);
+    }
+
+    #[tokio::test]
+    async fn wait_until_first_frame_dimensions_resolves_after_late_push() {
+        let feed = BrowserFeed::new();
+        let feed_clone = Arc::clone(&feed);
+        let task = tokio::spawn(async move { feed_clone.wait_until_first_frame_dimensions().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let sof0_640x360 = [
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0x68, 0x02, 0x80, 1, 1, 0x11, 0,
+            0xFF, 0xD9,
+        ];
+        feed.push(&sof0_640x360).unwrap();
+        let dims = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("timed out waiting for late frame dimensions")
+            .unwrap();
+        assert_eq!(dims, Some((640u32, 360u32)));
+        assert_eq!(feed.wait_until_first_frame_dimensions().await, Some((640u32, 360u32)));
+    }
+
+    #[tokio::test]
+    async fn wait_until_first_frame_dimensions_skips_unreadable_jpeg_until_valid_sof() {
+        let feed = BrowserFeed::new();
+        let unreadable = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9];
+        assert_eq!(jpeg_dimensions(&unreadable), None);
+        feed.push(&unreadable).unwrap();
+
+        let feed_clone = Arc::clone(&feed);
+        let task = tokio::spawn(async move { feed_clone.wait_until_first_frame_dimensions().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+
+        let sof0_192x108 = [
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0x00, 0x6C, 0x00, 0xC0, 1, 1, 0x11, 0,
+            0xFF, 0xD9,
+        ];
+        feed.push(&sof0_192x108).unwrap();
+
+        let dims = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("timed out waiting for valid SOF dimensions")
+            .unwrap();
+        assert_eq!(dims, Some((192u32, 108u32)));
     }
 }

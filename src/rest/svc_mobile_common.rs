@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    time::Duration,
 };
 
 use axum::{
@@ -218,6 +219,26 @@ pub(super) async fn http_post(
     }
 }
 
+pub(in crate::rest) async fn socket_call_unwrapped_timeout(
+    app: &App,
+    session_gen: u64,
+    cmd: i16,
+    sub_cmd: i8,
+    params: Vec<u8>,
+    timeout: Duration,
+) -> Result<(u64, Value), (u64, MobileError)> {
+    let resp = app
+        .zalo
+        .mobile
+        .send_socket_command_with_meta_timeout(cmd, sub_cmd, params, timeout)
+        .await
+        .map_err(|e| (session_gen, e))?;
+    let resp_gen = resp.session_gen;
+    let zcid = (!resp.zcid.is_empty()).then_some(resp.zcid.as_str());
+    let val = unwrap_socket_value(resp.value, zcid).map_err(|e| (resp_gen, e))?;
+    Ok((resp_gen, val))
+}
+
 pub(super) async fn socket_call_unwrapped(
     app: &App,
     session_gen: u64,
@@ -225,16 +246,8 @@ pub(super) async fn socket_call_unwrapped(
     sub_cmd: i8,
     params: Vec<u8>,
 ) -> Result<(u64, Value), (u64, MobileError)> {
-    let resp = app
-        .zalo
-        .mobile
-        .send_socket_command_with_meta(cmd, sub_cmd, params)
+    socket_call_unwrapped_timeout(app, session_gen, cmd, sub_cmd, params, Duration::from_secs(15))
         .await
-        .map_err(|e| (session_gen, e))?;
-    let resp_gen = resp.session_gen;
-    let zcid = (!resp.zcid.is_empty()).then_some(resp.zcid.as_str());
-    let val = unwrap_socket_value(resp.value, zcid).map_err(|e| (resp_gen, e))?;
-    Ok((resp_gen, val))
 }
 
 pub(super) async fn socket_call_checked(
@@ -257,6 +270,24 @@ pub(in crate::rest) async fn socket_checked(
     params: Vec<u8>,
 ) -> Result<Value, Response> {
     match socket_call_checked(app, session_gen, cmd, sub_cmd, params).await {
+        Ok(val) => Ok(val),
+        Err((err_gen, err)) => Err(mobile_error_response(app, err_gen, err).await),
+    }
+}
+
+pub(in crate::rest) async fn socket_checked_timeout(
+    app: &App,
+    session_gen: u64,
+    cmd: i16,
+    sub_cmd: i8,
+    params: Vec<u8>,
+    timeout: Duration,
+) -> Result<Value, Response> {
+    let res = match socket_call_unwrapped_timeout(app, session_gen, cmd, sub_cmd, params, timeout).await {
+        Ok((resp_gen, val)) => check_inner_code(&val).map(|()| val).map_err(|e| (resp_gen, e)),
+        Err(e) => Err(e),
+    };
+    match res {
         Ok(val) => Ok(val),
         Err((err_gen, err)) => Err(mobile_error_response(app, err_gen, err).await),
     }

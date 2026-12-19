@@ -148,7 +148,41 @@ def m7_file_shapes():
     print("PASS M7: hình dạng tệp thực từ máy chủ Zalo giả và header tải Range")
 
 
-def app_shapes(client):
+MOBILE_ONLY_REASON = "Tính năng này chỉ có ở chế độ Điện thoại."
+
+
+def catalog_shape(result, session_mode):
+    """Kiểm hợp đồng /api/svc/catalog theo session_mode ('pc', 'web', 'mobile')."""
+    require(session_mode in ("pc", "web", "mobile"), f"session_mode không hợp lệ: {session_mode!r}")
+    is_mobile = session_mode == "mobile"
+    services = result.get("services")
+    require(type(services) is list, "catalog.services: phải là mảng")
+    for item in services:
+        shape(item, {"action": str, "addon": str, "addon_no": (int, type(None)), "group": str,
+                     "label": str, "desc": str, "status": str, "fields": list, "thread": str,
+                     "danger": bool, "body_unverified": bool, "pc": (str, type(None)),
+                     "mobile_only": bool, "reason": str}, "catalog item")
+        require(item["status"] in ("supported", "manual"), f"catalog.{item['action']}: sai status")
+        if item["mobile_only"]:
+            expected_status = "supported" if is_mobile else "manual"
+            expected_reason = "" if is_mobile else MOBILE_ONLY_REASON
+            require(item["status"] == expected_status and item["reason"] == expected_reason,
+                    f"catalog.{item['action']}: sai trạng thái mobile_only ở chế độ {session_mode}")
+    mobile_only_actions = sorted(s["action"] for s in services if s["mobile_only"])
+    require(mobile_only_actions == ["send_location"], f"catalog: sai danh sách mobile_only {mobile_only_actions!r}")
+    expected_supported = 10 if is_mobile else 9
+    require(sum(s["status"] == "supported" for s in services) == expected_supported,
+            f"catalog: cần {expected_supported} action đã triển khai ở chế độ {session_mode}")
+    counts = result.get("counts")
+    require(type(counts) is dict, "catalog.counts: phải là object JSON")
+    require(type(counts.get("total")) is int and counts["total"] == len(services), "catalog.counts.total: sai")
+    require(type(counts.get("supported")) is int and counts["supported"] == expected_supported,
+            "catalog.counts.supported: sai")
+    require(type(counts.get("manual")) is int and counts["manual"] == len(services) - expected_supported,
+            "catalog.counts.manual: sai")
+
+
+def app_shapes(client, session_mode=None):
     fields = {
         "/api/proxy": {"active": str, "items": list},
         "/api/security": {"app_user": str, "password_source": str, "session_hours": (int, float, type(None)),
@@ -166,11 +200,12 @@ def app_shapes(client):
             for item in result["items"]:
                 shape(item, {"id": str, "name": str, "display": str, "has_auth": bool}, "proxy item")
         if path == "/api/svc/catalog":
-            require(sum(s["status"] == "supported" for s in result["services"]) == 9, "catalog: cần 9 action đã triển khai")
-            for item in result["services"]:
-                shape(item, {"action": str, "addon": str, "addon_no": (int, type(None)), "group": str,
-                             "label": str, "desc": str, "status": str, "fields": list, "thread": str,
-                             "danger": bool, "body_unverified": bool, "pc": (str, type(None)), "reason": str}, "catalog item")
+            mode = session_mode
+            if mode is None:
+                st_code, _, st_body = client.request("GET", "/api/status")
+                require(st_code == 200 and type(st_body) is dict, "/api/status: cần 200")
+                mode = st_body.get("session_mode")
+            catalog_shape(result, mode)
     print(f"PASS M6: {len(fields)} JSON thành công đúng hình dạng")
 
 
